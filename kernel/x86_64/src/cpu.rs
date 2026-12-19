@@ -66,6 +66,19 @@ pub fn read_ss() -> u16 {
     v
 }
 
+pub fn load_kernel_ss() {
+    // SAFETY: selector 0x10 is the flat ring-0 data segment in every GDT the
+    // kernel loads.
+    unsafe { asm!("mov ss, {0:x}", in(reg) 0x10u16, options(nostack, preserves_flags)) };
+}
+
+/// # Safety
+/// `pml4` must be the physical address of page tables that map the running
+/// kernel code, stack and data.
+pub unsafe fn write_cr3(pml4: u64) {
+    asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags));
+}
+
 pub fn invlpg(addr: u64) {
     // SAFETY: invlpg only invalidates a TLB entry; it does not access memory.
     unsafe { asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags)) };

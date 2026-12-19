@@ -50,7 +50,8 @@ pub fn init() {
 
 /// Called from the timer interrupt (vector 32).
 pub fn on_timer() {
-    TICKS.fetch_add(1, Ordering::SeqCst);
+    let now = TICKS.fetch_add(1, Ordering::SeqCst) + 1;
+    crate::deferred::run_timers(now);
 }
 
 /// Acknowledge an interrupt so the PIC will deliver the next one.

@@ -17,12 +17,23 @@ if [ "${2:-}" = "--timeout" ]; then TIMEOUT="$3"; fi
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
 
+# Test disk for C48, next to the boot disk and rewritten on every run.
+DATA_DISK="$(dirname "$DISK")/virtio-test-uefi.img"
+python3 - "$DATA_DISK" <<'PY'
+import sys
+disk = bytearray(2048 * 512)
+disk[:8] = b"RUNUXDSK"
+disk[7 * 512:8 * 512] = bytes((7 * i + 13) % 256 for i in range(512))
+open(sys.argv[1], "wb").write(disk)
+PY
 set +e
 timeout "$TIMEOUT" qemu-system-x86_64 \
-    -machine q35 -m 512 \
+    -machine q35 -m 512 -smp 2 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive file="$DISK",format=raw,if=virtio \
     -nographic -vga none -nic none \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
+    -drive file="$DATA_DISK",format=raw,if=none,id=data -device virtio-blk-pci,drive=data \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot \
     > "$LOG" 2>&1
 EXIT_CODE=$?

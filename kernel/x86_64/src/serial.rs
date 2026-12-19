@@ -1,6 +1,7 @@
 // COM1 16550 UART: console output and a loopback self-test.
 use crate::port::{inb, outb};
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const COM1: u16 = 0x3F8;
 const LSR: u16 = COM1 + 5;
@@ -38,6 +39,14 @@ pub fn write_byte(byte: u8) {
 /// Internal loopback (MCR bit 4): a byte written to THR must come back in RBR.
 /// Returns true if the UART echoes the test byte.
 pub fn loopback_selftest() -> bool {
+    // Another CPU's console output must not enter the loopback.
+    let (flags, held) = console_lock();
+    let echoed = loopback();
+    console_unlock(flags, held);
+    echoed
+}
+
+fn loopback() -> bool {
     const TEST_BYTE: u8 = 0x5A;
     // Console bytes still in the transmit FIFO would be looped back and lost,
     // so let the transmitter drain, then discard anything already received.
@@ -68,44 +77,73 @@ pub fn loopback_selftest() -> bool {
 static LOG: crate::sync::Global<kcore::logring::LogRing<4096>> =
     crate::sync::Global::new(kcore::logring::LogRing::new());
 
+/// Held for one whole message, so CPUs do not interleave their output.
+static CONSOLE: AtomicBool = AtomicBool::new(false);
+
+/// Mask interrupts and take the console. The wait is bounded so that a panic
+/// while printing still reaches the UART; the flag says whether it is held.
+fn console_lock() -> (u64, bool) {
+    let flags = crate::cpu::irq_save();
+    let held = (0..50_000_000u32).any(|_| {
+        core::hint::spin_loop();
+        !CONSOLE.swap(true, Ordering::Acquire)
+    });
+    (flags, held)
+}
+
+fn console_unlock(flags: u64, held: bool) {
+    if held {
+        CONSOLE.store(false, Ordering::Release);
+    }
+    crate::cpu::irq_restore(flags);
+}
+
 /// Whether `needle` is in the retained console output.
 pub fn log_contains(needle: &str) -> bool {
-    let flags = crate::cpu::irq_save();
-    // SAFETY: interrupts masked, single core.
-    let found = unsafe { (*LOG.as_ptr()).contains(needle.as_bytes()) };
-    crate::cpu::irq_restore(flags);
+    let (flags, held) = console_lock();
+    // SAFETY: the console lock is held, so no one is writing the ring.
+    let found = held && unsafe { (*LOG.as_ptr()).contains(needle.as_bytes()) };
+    console_unlock(flags, held);
     found
 }
 
-/// `core::fmt` sink for the serial console.
-pub struct Serial;
+/// `core::fmt` sink for the serial console. `keep` is true only while the
+/// console lock is held.
+struct Serial {
+    keep: bool,
+}
 
 impl fmt::Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for byte in s.bytes() {
             write_byte(byte);
         }
-        let flags = crate::cpu::irq_save();
-        // SAFETY: interrupts masked, single core.
-        unsafe { (*LOG.as_ptr()).push(s.as_bytes()) };
-        crate::cpu::irq_restore(flags);
+        if self.keep {
+            // SAFETY: the console lock is held, so this is the only reference.
+            unsafe { (*LOG.as_ptr()).push(s.as_bytes()) };
+        }
         Ok(())
     }
 }
 
+/// Write one message to the console.
+pub fn print(args: fmt::Arguments) {
+    let (flags, held) = console_lock();
+    let _ = fmt::Write::write_fmt(&mut Serial { keep: held }, args);
+    console_unlock(flags, held);
+}
+
 #[macro_export]
 macro_rules! kprint {
-    ($($arg:tt)*) => {{
-        use core::fmt::Write as _;
-        let _ = write!($crate::serial::Serial, $($arg)*);
-    }};
+    ($($arg:tt)*) => {
+        $crate::serial::print(format_args!($($arg)*))
+    };
 }
 
 #[macro_export]
 macro_rules! kprintln {
     () => { $crate::kprint!("\n") };
-    ($($arg:tt)*) => {{
-        $crate::kprint!($($arg)*);
-        $crate::kprint!("\n");
-    }};
+    ($($arg:tt)*) => {
+        $crate::kprint!("{}\n", format_args!($($arg)*))
+    };
 }

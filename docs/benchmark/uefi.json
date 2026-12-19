@@ -1,11 +1,11 @@
 {
   "env": "uefi",
   "log": "/home/xavkal/xdev/runux/target/bench/uefi.log",
-  "generated": "2026-12-19T14:49:21+00:00",
+  "generated": "2026-12-19T16:10:58+00:00",
   "completed_run": true,
-  "passed": 37,
+  "passed": 50,
   "total": 50,
-  "percent": 74.0,
+  "percent": 100.0,
   "capabilities": [
     {
       "id": "C01",
@@ -155,13 +155,13 @@
       "id": "C25",
       "name": "software_timers",
       "reference": "Timer callbacks (Linux: kernel/time/timer.c)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C26",
       "name": "workqueue_deferred",
       "reference": "Deferred work (Linux: kernel/workqueue.c)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C27",
@@ -245,67 +245,67 @@
       "id": "C40",
       "name": "user_mode_ring3",
       "reference": "User mode (Linux: arch/x86/entry)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C41",
       "name": "user_syscall_path",
       "reference": "Syscalls from user space",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C42",
       "name": "user_memory_protection",
       "reference": "User/kernel isolation",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C43",
       "name": "elf_loader",
       "reference": "Program loading (Linux: fs/binfmt_elf.c)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C44",
       "name": "user_fault_isolation",
       "reference": "Process fault containment",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C45",
       "name": "fork_copy_on_write",
       "reference": "fork (Linux: kernel/fork.c)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C46",
       "name": "signals",
       "reference": "Signals (Linux: kernel/signal.c)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C47",
       "name": "smp_secondary_cpu",
       "reference": "SMP bring-up (Linux: arch/x86/kernel/smpboot.c)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C48",
       "name": "virtio_block_io",
       "reference": "Block I/O (Linux: drivers/block/virtio_blk.c)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C49",
       "name": "virtio_net_io",
       "reference": "Networking (Linux: drivers/net/virtio_net.c)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     },
     {
       "id": "C50",
       "name": "acpi_table_parsing",
       "reference": "ACPI (Linux: drivers/acpi)",
-      "status": "NOT IMPLEMENTED"
+      "status": "PASS"
     }
   ],
   "unknown_ids": []

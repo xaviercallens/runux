@@ -19,4 +19,24 @@ fn main() {
     println!("cargo:rustc-link-arg={}", obj.display());
     println!("cargo:rerun-if-changed=c/twins.c");
     println!("cargo:rerun-if-env-changed=CC");
+    build_user_program(&cc, &out);
+}
+
+/// Link user/init.c into a static ELF64 executable that the kernel embeds
+/// (`env!("RUNUX_USER_ELF")`) and loads into a ring-3 address space.
+fn build_user_program(cc: &str, out: &std::path::Path) {
+    let elf = out.join("init.elf");
+    let status = Command::new(cc)
+        .args(["-O2", "-ffreestanding", "-fno-pie", "-no-pie", "-nostdlib", "-static"])
+        .args(["-mno-red-zone", "-mgeneral-regs-only", "-fno-stack-protector", "-fcf-protection=none"])
+        .args(["-fno-asynchronous-unwind-tables", "-fno-tree-loop-distribute-patterns"])
+        .args(["-Wall", "-Werror", "-s", "-Wl,--build-id=none", "-Wl,-z,max-page-size=4096"])
+        .args(["-Wl,-T,user/user.ld", "user/init.c", "-o"])
+        .arg(&elf)
+        .status()
+        .expect("failed to run the C compiler");
+    assert!(status.success(), "user program build failed");
+    println!("cargo:rustc-env=RUNUX_USER_ELF={}", elf.display());
+    println!("cargo:rerun-if-changed=user/init.c");
+    println!("cargo:rerun-if-changed=user/user.ld");
 }

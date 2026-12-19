@@ -1,7 +1,7 @@
 // Kernel heap: `kcore::heap` (first fit with coalescing, host-tested) over a
-// 1 MiB static arena, with interrupts masked so preempted threads are safe.
-use crate::cpu::{irq_restore, irq_save};
-use crate::sync::Global;
+// 1 MiB static arena, under a spinlock that also masks interrupts, so preempted
+// threads and other CPUs are safe.
+use crate::sync::{Global, SpinLock};
 use core::alloc::{GlobalAlloc, Layout};
 use kcore::heap::Heap;
 
@@ -13,6 +13,14 @@ struct Arena([u8; HEAP_SIZE]);
 static ARENA: Global<Arena> = Global::new(Arena([0; HEAP_SIZE]));
 static HEAP_STATE: Global<Heap> = Global::new(Heap::new());
 
+static LOCK: SpinLock = SpinLock::new();
+
+fn with_heap<R>(f: impl FnOnce(&mut Heap) -> R) -> R {
+    // SAFETY: `LOCK` is held, and after `init` only this function creates a
+    // reference to the heap state, so it is unique for the duration of `f`.
+    LOCK.with(|| f(unsafe { &mut *HEAP_STATE.as_ptr() }))
+}
+
 pub struct KernelHeap;
 
 #[global_allocator]
@@ -23,30 +31,22 @@ pub fn init() {
     unsafe { (*HEAP_STATE.as_ptr()).init(ARENA.as_ptr().cast(), HEAP_SIZE) };
 }
 
-// SAFETY: every access to the heap state happens with interrupts masked on a
-// single core.
+// SAFETY: every access to the heap state happens under `LOCK`.
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.align() > kcore::heap::ALIGN {
             return core::ptr::null_mut();
         }
-        let flags = irq_save();
-        let p = (*HEAP_STATE.as_ptr()).alloc(layout.size());
-        irq_restore(flags);
-        p
+        with_heap(|h| h.alloc(layout.size()))
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        let flags = irq_save();
-        (*HEAP_STATE.as_ptr()).free(ptr);
-        irq_restore(flags);
+        // SAFETY: `GlobalAlloc` callers pass a pointer this heap returned and
+        // that has not been freed since.
+        with_heap(|h| unsafe { h.free(ptr) });
     }
 }
 
 pub fn free_bytes() -> usize {
-    let flags = irq_save();
-    // SAFETY: interrupts masked, single core.
-    let n = unsafe { (*HEAP_STATE.as_ptr()).free_bytes() };
-    irq_restore(flags);
-    n
+    with_heap(|h| h.free_bytes())
 }

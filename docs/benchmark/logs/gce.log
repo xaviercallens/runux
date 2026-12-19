@@ -34,8 +34,8 @@ WARNING: no console will be available to OS
 [CAP] C22 PASS blocking_mutex
 [CAP] C23 PASS counting_semaphore
 [CAP] C24 PASS message_channel_ipc
-[CAP] C25 TODO software_timers
-[CAP] C26 TODO workqueue_deferred
+[CAP] C25 PASS software_timers
+[CAP] C26 PASS workqueue_deferred
 [CAP] C27 PASS page_unmap_tlb
 [CAP] C28 PASS write_protect_fault
 [CAP] C29 PASS no_execute_fault
@@ -50,24 +50,58 @@ WARNING: no console will be available to OS
 [CAP] C37 PASS ramfs_file_io
 [CAP] C38 PASS ramfs_directories
 [CAP] C39 PASS file_descriptor_table
-[CAP] C40 TODO user_mode_ring3
-[CAP] C41 TODO user_syscall_path
-[CAP] C42 TODO user_memory_protection
-[CAP] C43 TODO elf_loader
-[CAP] C44 TODO user_fault_isolation
-[CAP] C45 TODO fork_copy_on_write
-[CAP] C46 TODO signals
-[CAP] C47 TODO smp_secondary_cpu
-[CAP] C48 TODO virtio_block_io
-[CAP] C49 TODO virtio_net_io
-[CAP] C50 TODO acpi_table_parsing
-[SUMMARY] total=50 passed=37 failed=13
+[CAP] C40 PASS user_mode_ring3
+[INFO] pid 1 killed: bad return rip=0x40000667 rsp=0x800000000000
+[CAP] C41 PASS user_syscall_path
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000054f addr=0x155300
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
+[CAP] C42 PASS user_memory_protection
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000724 addr=0x40000000
+[INFO] pid 1 killed: vector=14 error=0x15 rip=0x40002010 addr=0x40002010
+[CAP] C43 PASS elf_loader
+[INFO] pid 3 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000053b addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000714 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x4000070e addr=0x0
+[INFO] pid 1 killed: vector=0 error=0x0 rip=0x40000740 addr=0x0
+[INFO] pid 1 killed: vector=6 error=0x0 rip=0x40000730 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x1a rip=0x40000747 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x102 rip=0x40000534 addr=0x0
+[INFO] pid 1 killed: vector=14 error=0x6 rip=0x4000047a addr=0x7fffbf90
+[CAP] C44 PASS user_fault_isolation
+[CAP] C45 PASS fork_copy_on_write
+[INFO] pid 1 killed: bad return rip=0x117780 rsp=0x40002220
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000a60 addr=0x0
+[INFO] pid 1 killed: bad return rip=0x800000000000 rsp=0x40002220
+[CAP] C46 PASS signals
+[INFO] smp console cpu=0 line=0 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=0 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=1 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=1 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=2 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=2 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=4 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=4 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=5 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=5 abcdefghijklmnopqrstuvwxyz
+[INFO] smp: cpus=2 count=200000 handovers=64196
+[CAP] C47 PASS smp_secondary_cpu
+[INFO] virtio-blk: no test disk found
+[CAP] C48 FAIL virtio_block_io
+[INFO] virtio-net: NoModernInterface
+[INFO] virtio-net: no usable device
+[CAP] C49 FAIL virtio_net_io
+[INFO] acpi: cpus=[0, 1] lapic=0xfee00000 qemu_cpus=Some(2)
+[CAP] C50 PASS acpi_table_parsing
+[SUMMARY] total=50 passed=48 failed=2
 [INFO] bench cpu: Intel(R) Xeon(R) CPU @ 2.20GHz
-[BENCH] frame_alloc_free c=1724493 c_lo=1716312 c_hi=1737542 rust=1082577 rust_lo=1080581 rust_hi=1085045
-[BENCH] heap_8alloc_8free c=145898 c_lo=145878 c_hi=147905 rust=149166 rust_lo=149155 rust_hi=151331
-[BENCH] queue_2push_2pop c=18774 c_lo=18765 c_hi=18797 rust=22033 rust_lo=22032 rust_hi=22053
-[BENCH] page_map_unmap c=828678 c_lo=827443 c_hi=833338 rust=781461 rust_lo=780685 rust_hi=783298
-[BENCH] mem_read_64k c=8620906 c_lo=8612125 c_hi=8726718 rust=7018750 rust_lo=6999656 rust_hi=7063687
-[BENCH] spinlock_lock_unlock c=35099 c_lo=35096 c_hi=35109 rust=35060 rust_lo=35055 rust_hi=35063
+[BENCH] frame_alloc_free c=1185214 c_lo=1181076 c_hi=1189955 rust=893699 rust_lo=893398 rust_hi=897037
+[BENCH] heap_8alloc_8free c=157507 c_lo=156845 c_hi=159292 rust=173639 rust_lo=171824 rust_hi=174386
+[BENCH] queue_2push_2pop c=25704 c_lo=24829 c_hi=26782 rust=29198 rust_lo=29117 rust_hi=29293
+[BENCH] page_map_unmap c=672007 c_lo=668007 c_hi=673062 rust=662431 rust_lo=656806 rust_hi=663629
+[BENCH] mem_read_64k c=13110500 c_lo=12956078 c_hi=13129750 rust=8996000 rust_lo=8995484 rust_hi=9103437
+[BENCH] spinlock_lock_unlock c=46805 c_lo=46795 c_hi=46825 rust=46232 rust_lo=46227 rust_hi=46233
 [SUCCESS] RunuX x86_64 kernel finished its test run
 

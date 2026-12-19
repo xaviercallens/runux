@@ -5,7 +5,16 @@
 extern crate alloc;
 
 pub mod bitmap;
+pub mod elf;
 pub mod heap;
 pub mod logring;
 pub mod queue;
 pub mod ramfs;
+pub mod usermem;
+pub mod cow;
+pub mod signal;
+pub mod timer;
+pub mod workq;
+pub mod acpi;
+pub mod smp;
+pub mod virtio;

@@ -4,3 +4,4 @@ target/
 *.raw
 *.tar.gz
 .DS_Store
+specs/lean4/.lake/

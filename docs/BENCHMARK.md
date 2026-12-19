@@ -76,8 +76,8 @@ small, bounded part of the kernel. A score here does not mean "X% of Linux."
 | C45 | fork_copy_on_write | Child and parent diverge after write | fork (Linux: kernel/fork.c) |
 | C46 | signals | Handler runs in the target | Signals (Linux: kernel/signal.c) |
 | C47 | smp_secondary_cpu | A second CPU executes kernel code | SMP bring-up (Linux: arch/x86/kernel/smpboot.c) |
-| C48 | virtio_block_io | Sector read from a disk | Block I/O (Linux: drivers/block/virtio_blk.c) |
-| C49 | virtio_net_io | A packet is sent and received | Networking (Linux: drivers/net/virtio_net.c) |
+| C48 | virtio_block_io | The known pattern is read from a test disk, a sector is written and read back, and over 2^16 requests complete (virtio-blk; absent on GCE e2) | Block I/O (Linux: drivers/block/virtio_blk.c) |
+| C49 | virtio_net_io | ARP requests to the QEMU user-network gateway get replies (virtio-net 1.x) | Networking (Linux: drivers/net/virtio_net.c) |
 | C50 | acpi_table_parsing | RSDP and MADT checksums verify | ACPI (Linux: drivers/acpi) |
 
 ## Catalogue versions

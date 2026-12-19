@@ -2,8 +2,9 @@
 
 RunuX is an early-stage, open-source kernel written in Rust, with the goal of
 being a memory-safe, readable alternative to kernels that are written in C. It
-is **not production-grade**. It does not yet run user programs, and it has no
-disk filesystem, device drivers for storage or network, or SMP.
+is **not production-grade**. It runs a small embedded ELF64 test program in ring
+3, with `fork` (copy-on-write) and signals, and starts secondary CPUs, but has no
+disk filesystem, network protocol stack, or SMP scheduling.
 
 The kernel is measured against a capability benchmark (see
 [docs/BENCHMARK.md](docs/BENCHMARK.md)). The current scorecard is in
@@ -12,7 +13,7 @@ The kernel is measured against a capability benchmark (see
 ## What the kernel does today
 
 Boots through **GRUB** on BIOS (Multiboot2) or on **UEFI** (GRUB EFI disks), then
-runs a 50-item capability benchmark, of which 37 are implemented and tested:
+runs a 50-item capability benchmark:
 
 - Multiboot2 handoff, bootloader metadata, and memory-map parsing
 - COM1 serial console with a UART loopback self-test
@@ -28,6 +29,15 @@ runs a 50-item capability benchmark, of which 37 are implemented and tested:
 - In-memory filesystem with directories and file descriptors
 - System calls through `int 0x80`
 - PCI configuration-space enumeration
+- Virtio block and network devices over split virtqueues (`src/virtio.rs`)
+- Ring 3: per-process address spaces, a TSS kernel stack per task, an ELF64
+  loader with W^X, checked user pointers, and faults that kill only the
+  faulting program (`src/uspace.rs`, `src/process.rs`, `user/init.c`)
+- `fork` with copy-on-write, `wait`, and signals with handlers and `sigreturn`
+- Software timers and a work queue with a worker thread (`src/deferred.rs`)
+- ACPI table discovery (RSDP, RSDT/XSDT, MADT) (`src/acpi.rs`)
+- Secondary CPU start-up (INIT-SIPI-SIPI); each runs Rust jobs on its own
+  guarded stack (`src/smp.rs`). Threads and processes stay on CPU 0
 
 It runs under QEMU and on Google Compute Engine (UEFI VMs).
 
@@ -35,10 +45,14 @@ It runs under QEMU and on Google Compute Engine (UEFI VMs).
 
 | Area | Status | Checked by |
 |---|---|---|
-| Capability benchmark | 37/50 (74%); [scorecard](docs/benchmark/SCORECARD.md) | `scripts/bench/score.py` |
+| Capability benchmark | 50/50 in QEMU (BIOS, KVM, UEFI); [scorecard](docs/benchmark/SCORECARD.md) | `scripts/bench/score.py` |
 | Rust vs C timing, six hot paths | within +20% per operation; [method and results](docs/PERFORMANCE.md) | `scripts/bench/perf.py` |
-| User mode, processes, ELF loading, signals, `fork` | Not implemented | — |
-| SMP, virtio block and network, ACPI | Not implemented | — |
+| User mode, system calls, ELF loading, user fault isolation | Implemented for up to 7 concurrent programs | C40–C44 |
+| `fork` with copy-on-write, signals | Implemented, on CPU 0 | C45–C46 |
+| Software timers, work queue | Implemented | C25–C26 |
+| ACPI table parsing | RSDP, RSDT/XSDT, MADT only (no AML) | C50 |
+| Secondary CPUs | Up to 3 started and run posted jobs; no SMP scheduling, no TLB shootdown | C47 |
+| Virtio block and network | Polled virtio 1.x PCI drivers: sector read/write, one ARP exchange; no interrupts, no IP stack; no virtio-scsi or legacy-only devices (so expected to fail on GCE e2, not run there) | C48–C49 |
 
 ## Repository layout
 
@@ -104,14 +118,21 @@ python3 scripts/bench/score.py --log serial.log --env my-run --target 60
 
 See [docs/benchmark/SCORECARD.md](docs/benchmark/SCORECARD.md),
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md), and the serial logs they were
-scored from in [docs/benchmark/logs](docs/benchmark/logs). The score is against
+scored from in [docs/benchmark/logs](docs/benchmark/logs). The GCE files there
+are from an earlier kernel without C25–C26 and C40–C50. The score is against
 RunuX's own capability list. It is not a percentage of Linux.
+
+The timing gate depends on the host: with QEMU pinned to the hyperthread
+sibling of a busy core, `queue_2push_2pop` has measured more than 20% slower
+than C.
 
 ## Known limitations
 
-- Single CPU. Everything runs in kernel mode.
+- The scheduler, processes and paging run on CPU 0 only. Secondary CPUs only
+  run posted jobs, and there is no TLB shootdown.
+- Any process may signal any other: there are no users or permissions.
 - Preemption is off by default; tests that need it turn it on.
-- At most 8 kernel threads. The frame allocator manages only the first 1 GiB.
+- At most 8 tasks (kernel threads and processes). The frame allocator manages only the first 1 GiB.
 - The heap is a 1 MiB first-fit list, so allocation time grows with fragmentation.
 - The filesystem lives in memory and is not wired to system calls.
 - `kernel_types` and `driver_pci_core` contain `#![allow(clippy::all, ...)]`.

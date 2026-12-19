@@ -1,7 +1,11 @@
 // Kernel threads with round-robin scheduling: cooperative (`yield_now`),
 // timer-preemptive (`set_preempt`), sleeping and blocking.
 // Task 0 is the boot context. All scheduler state is changed with IF clear.
-use crate::cpu::{irq_disable, irq_enable, irq_restore, irq_save};
+// Every task has its own kernel stack and page-table root; a switch loads both
+// CR3 and TSS.rsp0, so a trap from ring 3 lands on the stack of the task that
+// was running and can be switched away from like any other kernel context.
+use crate::cpu::{self, irq_disable, irq_enable, irq_restore, irq_save};
+use crate::gdt;
 use crate::sync::Global;
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +21,8 @@ enum State {
     Ready,
     Blocked,
     Sleeping(u64),
+    /// Finished, but its slot is held until `reap`.
+    Zombie,
     Done,
 }
 
@@ -25,6 +31,7 @@ struct Task {
     rsp: u64,
     entry: Option<fn()>,
     state: State,
+    cr3: u64,
 }
 
 struct Sched {
@@ -34,7 +41,7 @@ struct Sched {
 }
 
 static SCHED: Global<Sched> = Global::new(Sched {
-    tasks: [Task { rsp: 0, entry: None, state: State::Done }; MAX_TASKS],
+    tasks: [Task { rsp: 0, entry: None, state: State::Done, cr3: 0 }; MAX_TASKS],
     count: 0,
     current: 0,
 });
@@ -77,11 +84,23 @@ pub fn init() {
         (*s).count = 1;
         (*s).current = 0;
         (*s).tasks[0].state = State::Ready;
+        (*s).tasks[0].cr3 = cpu::read_cr3();
     }
+}
+
+/// The page tables of the boot context, used by every kernel thread.
+pub fn kernel_cr3() -> u64 {
+    // SAFETY: written once by `init`.
+    unsafe { (*SCHED.as_ptr()).tasks[0].cr3 }
 }
 
 /// Create a thread; reuses the slot and stack of a finished one.
 pub fn spawn(entry: fn()) -> Option<usize> {
+    spawn_in(entry, kernel_cr3())
+}
+
+/// Create a thread that runs with the page tables at `cr3`.
+pub fn spawn_in(entry: fn(), cr3: u64) -> Option<usize> {
     let flags = irq_save();
     let s = SCHED.as_ptr();
     // SAFETY: interrupts masked; a Done task other than the current one never
@@ -97,7 +116,7 @@ pub fn spawn(entry: fn()) -> Option<usize> {
             for k in 3..=8 {
                 *top.sub(k) = 0;
             }
-            (*s).tasks[idx] = Task { rsp: top as u64 - 64, entry: Some(entry), state: State::Ready };
+            (*s).tasks[idx] = Task { rsp: top as u64 - 64, entry: Some(entry), state: State::Ready, cr3 };
             (*s).count = count.max(idx + 1);
         }
         idx
@@ -109,6 +128,67 @@ pub fn spawn(entry: fn()) -> Option<usize> {
 pub fn current_id() -> usize {
     // SAFETY: single-core read.
     unsafe { (*SCHED.as_ptr()).current }
+}
+
+fn stack_top(id: usize) -> u64 {
+    STACKS.as_ptr() as u64 + ((id + 1) * STACK_SIZE) as u64
+}
+
+/// Whether the task has finished (and so will never be resumed).
+pub fn is_done(id: usize) -> bool {
+    let flags = irq_save();
+    // SAFETY: interrupts masked.
+    let done = unsafe { matches!((*SCHED.as_ptr()).tasks[id].state, State::Done | State::Zombie) };
+    irq_restore(flags);
+    done
+}
+
+/// Move the current task back to the kernel page tables, so that its own can
+/// be freed.
+pub fn leave_address_space() {
+    let kernel = kernel_cr3();
+    // SAFETY: the caller runs with IF clear on a kernel stack, which the
+    // kernel tables map at the same address as every address space does.
+    unsafe {
+        (*SCHED.as_ptr()).tasks[current_id()].cr3 = kernel;
+        cpu::write_cr3(kernel);
+    }
+}
+
+/// Finish the current task. Must be called with IF clear.
+pub fn exit_current() -> ! {
+    set_state(current_id(), State::Done);
+    loop {
+        schedule();
+    }
+}
+
+/// As `exit_current`, but keep the slot until `reap`.
+pub fn exit_zombie() -> ! {
+    set_state(current_id(), State::Zombie);
+    loop {
+        schedule();
+    }
+}
+
+/// Stop another task for good; it must not be the current one. With `zombie`
+/// its slot is held until `reap`.
+pub fn cancel(id: usize, zombie: bool) {
+    let flags = irq_save();
+    if id != current_id() {
+        set_state(id, if zombie { State::Zombie } else { State::Done });
+    }
+    irq_restore(flags);
+}
+
+/// Release a zombie's slot.
+pub fn reap(id: usize) {
+    let flags = irq_save();
+    // SAFETY: interrupts masked.
+    if unsafe { (*SCHED.as_ptr()).tasks[id].state == State::Zombie } {
+        set_state(id, State::Done);
+    }
+    irq_restore(flags);
 }
 
 /// Pick the next ready task after the current one and switch to it. Must be
@@ -134,6 +214,10 @@ fn schedule() {
                 if next != cur {
                     (*s).current = next;
                     let save = core::ptr::addr_of_mut!((*s).tasks[cur].rsp);
+                    gdt::set_kernel_stack(stack_top(next));
+                    if (*s).tasks[next].cr3 != cpu::read_cr3() {
+                        cpu::write_cr3((*s).tasks[next].cr3);
+                    }
                     switch_context(save, (*s).tasks[next].rsp);
                 }
                 return;
@@ -193,9 +277,10 @@ pub fn set_preempt(on: bool) {
     }
 }
 
-/// Called by the timer interrupt, after end-of-interrupt, with IF clear.
-pub fn on_tick() {
-    if PREEMPT.load(Ordering::SeqCst) && !IDLE.load(Ordering::SeqCst) {
+/// Called by the timer interrupt, after end-of-interrupt, with IF clear. A task
+/// interrupted in ring 3 is always preemptible, so it cannot keep the CPU.
+pub fn on_tick(from_user: bool) {
+    if from_user || (PREEMPT.load(Ordering::SeqCst) && !IDLE.load(Ordering::SeqCst)) {
         schedule();
     }
 }
@@ -210,8 +295,5 @@ extern "C" fn thread_trampoline() -> ! {
         f();
     }
     irq_disable();
-    set_state(current_id(), State::Done);
-    loop {
-        schedule();
-    }
+    exit_current()
 }

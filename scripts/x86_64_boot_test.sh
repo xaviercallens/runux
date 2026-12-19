@@ -57,10 +57,21 @@ fi
 echo "[3/3] Booting under QEMU (GRUB -> Multiboot2 -> long mode -> RunuX), timeout ${TIMEOUT}s..."
 QEMU_L_ARGS=()
 if [ -n "${QEMU_DATA_DIR:-}" ]; then QEMU_L_ARGS=(-L "$QEMU_DATA_DIR"); fi
+# Test disk for C48, rewritten on every run (the kernel writes to it).
+DATA_DISK="$TARGET_DIR/virtio-test-bios.img"
+python3 - "$DATA_DISK" <<'PY'
+import sys
+disk = bytearray(2048 * 512)
+disk[:8] = b"RUNUXDSK"
+disk[7 * 512:8 * 512] = bytes((7 * i + 13) % 256 for i in range(512))
+open(sys.argv[1], "wb").write(disk)
+PY
 set +e
 read -r -a QEMU_EXTRA <<< "${QEMU_EXTRA_ARGS:-}"
 timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_L_ARGS[@]}" "${QEMU_EXTRA[@]}" \
-    -cdrom "$ISO_PATH" -nographic -vga none -nic none \
+    -smp 2 -cdrom "$ISO_PATH" -nographic -vga none -nic none \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
+    -drive file="$DATA_DISK",format=raw,if=none,id=data -device virtio-blk-pci,drive=data \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot \
     > "$LOG" 2>&1
 EXIT_CODE=$?

@@ -44,6 +44,42 @@ pub fn map_page(virt: u64, phys: u64, flags: u64) -> bool {
     true
 }
 
+/// Make `[phys, phys + len)` readable at the same virtual address. The boot
+/// code already maps the first GiB; pages above it are mapped with `flags`.
+/// A page that is already mapped keeps its mapping.
+pub fn ensure_identity(phys: u64, len: u64, flags: u64) -> bool {
+    let Some(end) = phys.checked_add(len) else {
+        return false;
+    };
+    if end > 1 << 47 {
+        return false;
+    }
+    let mut page = phys.max(1 << 30) & !0xFFF;
+    while page < end {
+        if !map_page(page, page, flags) && !is_mapped(page) {
+            return false;
+        }
+        page += 4096;
+    }
+    true
+}
+
+fn is_mapped(virt: u64) -> bool {
+    let mut table = (cpu::read_cr3() & ADDR_MASK) as *mut u64;
+    for shift in [39, 30, 21, 12] {
+        // SAFETY: page tables are identity-mapped.
+        let e = unsafe { read_volatile(table.add(((virt >> shift) & 0x1FF) as usize)) };
+        if e & PRESENT == 0 {
+            return false;
+        }
+        if e & HUGE != 0 {
+            return true;
+        }
+        table = (e & ADDR_MASK) as *mut u64;
+    }
+    true
+}
+
 /// Remove a 4 KiB mapping made by `map_page` and flush its TLB entry.
 pub fn unmap_4k(virt: u64) -> bool {
     let mut table = (cpu::read_cr3() & ADDR_MASK) as *mut u64;

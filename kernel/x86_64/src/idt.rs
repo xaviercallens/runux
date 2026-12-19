@@ -7,11 +7,12 @@
 // executes `iretq`, so the dispatcher may edit the frame (rip, rax) to resume
 // at a different place.
 use crate::sync::Global;
-use crate::{cpu, irq, port, syscall};
+use crate::{cpu, irq, port, smp, syscall};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct TrapFrame {
     pub r15: u64,
     pub r14: u64,
@@ -116,6 +117,7 @@ isr_stub_\num:
 .endm
 
 isr_common:
+    cld                     # user code may arrive with DF set
     push rax
     push rbx
     push rcx
@@ -214,6 +216,8 @@ ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
 STUB_NOERR 128
+STUB_NOERR 240
+STUB_NOERR 255
 
 .pushsection .text
 .global probe_read_u8
@@ -250,6 +254,8 @@ probe_landing:
 extern "C" {
     static isr_table: [u64; 48];
     fn isr_stub_128();
+    fn isr_stub_240();
+    fn isr_stub_255();
     fn probe_read_u8(addr: u64) -> u64;
     fn probe_landing();
     fn probe_write_u8(addr: u64) -> u64;
@@ -281,6 +287,13 @@ pub fn install() {
     }
     set_gate(VECTOR_SYSCALL as usize, isr_stub_128 as usize as u64, GATE_USER_INT);
 
+    set_gate(usize::from(smp::WAKE_VECTOR), isr_stub_240 as *const () as u64, GATE_KERNEL_INT);
+    set_gate(usize::from(smp::SPURIOUS_VECTOR), isr_stub_255 as *const () as u64, GATE_KERNEL_INT);
+    load();
+}
+
+/// Point this CPU at the shared IDT.
+pub fn load() {
     let idtr = Idtr {
         limit: (VECTORS * core::mem::size_of::<Gate>() - 1) as u16,
         base: IDT.as_ptr() as u64,
@@ -344,6 +357,12 @@ pub extern "C" fn trap_dispatch(frame: *mut TrapFrame) {
     // SAFETY: `isr_common` passes a pointer to the frame it just built on
     // the current stack; it is valid and exclusively ours for this call.
     let f = unsafe { &mut *frame };
+    if f.cs & 3 == 3 {
+        // The CPU loaded a null SS on the way in from ring 3.
+        cpu::load_kernel_ss();
+        crate::process::user_trap(f);
+        return;
+    }
     match f.vector {
         EXCEPTION_BREAKPOINT => {
             BREAKPOINT_HITS.fetch_add(1, Ordering::SeqCst);
@@ -359,17 +378,19 @@ pub extern "C" fn trap_dispatch(frame: *mut TrapFrame) {
         VECTOR_TIMER => {
             irq::on_timer();
             irq::eoi(VECTOR_TIMER as u8);
-            crate::sched::on_tick();
+            crate::sched::on_tick(false);
         }
         32..=47 => irq::eoi(f.vector as u8),
         VECTOR_SYSCALL => {
             f.rax = syscall::dispatch(f.rax, f.rdi);
         }
+        v if v == u64::from(smp::WAKE_VECTOR) => smp::eoi(),
+        v if v == u64::from(smp::SPURIOUS_VECTOR) => {}
         _ => fatal(f),
     }
 }
 
-fn fatal(f: &TrapFrame) -> ! {
+pub fn fatal(f: &TrapFrame) -> ! {
     kprintln!(
         "[FATAL] exception vector={} error={:#x} rip={:#x} cr2={:#x}",
         f.vector,

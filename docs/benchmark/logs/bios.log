@@ -1,5 +1,8 @@
 rom: file kvmvapic.bin        : error Failed to open file “kvmvapic.bin”: No such file or directory
 c[?7l[2J[0mSeaBIOS (version 1.17.0-debian-1.17.0-1ubuntu1)
+Booting from Hard Disk...
+Boot failed: not a bootable disk
+
 Booting from Floppy...
 Boot failed: could not read the boot disk
 
@@ -29,8 +32,8 @@ Booting from DVD/CD...
 [CAP] C22 PASS blocking_mutex
 [CAP] C23 PASS counting_semaphore
 [CAP] C24 PASS message_channel_ipc
-[CAP] C25 TODO software_timers
-[CAP] C26 TODO workqueue_deferred
+[CAP] C25 PASS software_timers
+[CAP] C26 PASS workqueue_deferred
 [CAP] C27 PASS page_unmap_tlb
 [CAP] C28 PASS write_protect_fault
 [CAP] C29 PASS no_execute_fault
@@ -45,23 +48,56 @@ Booting from DVD/CD...
 [CAP] C37 PASS ramfs_file_io
 [CAP] C38 PASS ramfs_directories
 [CAP] C39 PASS file_descriptor_table
-[CAP] C40 TODO user_mode_ring3
-[CAP] C41 TODO user_syscall_path
-[CAP] C42 TODO user_memory_protection
-[CAP] C43 TODO elf_loader
-[CAP] C44 TODO user_fault_isolation
-[CAP] C45 TODO fork_copy_on_write
-[CAP] C46 TODO signals
-[CAP] C47 TODO smp_secondary_cpu
-[CAP] C48 TODO virtio_block_io
-[CAP] C49 TODO virtio_net_io
-[CAP] C50 TODO acpi_table_parsing
-[SUMMARY] total=50 passed=37 failed=13
+[CAP] C40 PASS user_mode_ring3
+[INFO] pid 1 killed: bad return rip=0x40000667 rsp=0x800000000000
+[CAP] C41 PASS user_syscall_path
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000054f addr=0x155300
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
+[CAP] C42 PASS user_memory_protection
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000724 addr=0x40000000
+[INFO] pid 1 killed: vector=14 error=0x15 rip=0x40002010 addr=0x40002010
+[CAP] C43 PASS elf_loader
+[INFO] pid 3 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000053b addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000714 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x4000070e addr=0x0
+[INFO] pid 1 killed: vector=0 error=0x0 rip=0x40000740 addr=0x0
+[INFO] pid 1 killed: vector=6 error=0x0 rip=0x40000730 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x1a rip=0x40000747 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x102 rip=0x40000534 addr=0x0
+[INFO] pid 1 killed: vector=14 error=0x6 rip=0x4000047a addr=0x7fffbf90
+[CAP] C44 PASS user_fault_isolation
+[CAP] C45 PASS fork_copy_on_write
+[INFO] pid 1 killed: bad return rip=0x117780 rsp=0x40002220
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000a60 addr=0x0
+[INFO] pid 1 killed: bad return rip=0x800000000000 rsp=0x40002220
+[CAP] C46 PASS signals
+[INFO] smp console cpu=0 line=0 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=0 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=1 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=1 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=2 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=2 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=4 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=4 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=5 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=5 abcdefghijklmnopqrstuvwxyz
+[INFO] smp: cpus=2 count=200000 handovers=14714
+[CAP] C47 PASS smp_secondary_cpu
+[INFO] virtio-blk: capacity=2048 queued=2 requests=65600 free=8/8
+[CAP] C48 PASS virtio_block_io
+[INFO] virtio-net: mac=[52, 54, 00, 12, 34, 56] 12 ARP replies from 10.0.2.2
+[CAP] C49 PASS virtio_net_io
+[INFO] acpi: cpus=[0, 1] lapic=0xfee00000 qemu_cpus=Some(2)
+[CAP] C50 PASS acpi_table_parsing
+[SUMMARY] total=50 passed=50 failed=0
 [INFO] bench cpu: QEMU Virtual CPU version 2.5+
-[BENCH] frame_alloc_free c=38503544 c_lo=38257744 c_hi=39087260 rust=26728064 rust_lo=26596468 rust_hi=27205218
-[BENCH] heap_8alloc_8free c=6042586 c_lo=6025656 c_hi=6090368 rust=7010044 rust_lo=6922434 rust_hi=7153354
-[BENCH] queue_2push_2pop c=783900 c_lo=768600 c_hi=785378 rust=2404058 rust_lo=2354944 rust_hi=2414140
-[BENCH] page_map_unmap c=9226204 c_lo=9178352 c_hi=9297044 rust=7979828 rust_lo=7929728 rust_hi=8061254
-[BENCH] mem_read_64k c=172257687 c_lo=171950500 c_hi=173956250 rust=114825000 rust_lo=114248312 rust_hi=116433500
-[BENCH] spinlock_lock_unlock c=136006 c_lo=135754 c_hi=174604 rust=387016 rust_lo=386460 rust_hi=390662
+[BENCH] frame_alloc_free c=39831014 c_lo=38915800 c_hi=40602998 rust=27861592 rust_lo=27403662 rust_hi=28956020
+[BENCH] heap_8alloc_8free c=10404880 c_lo=10281780 c_hi=10546376 rust=6735464 rust_lo=6688136 rust_hi=6794440
+[BENCH] queue_2push_2pop c=784804 c_lo=769380 c_hi=860126 rust=1159264 rust_lo=1123790 rust_hi=1176182
+[BENCH] page_map_unmap c=9161914 c_lo=9092714 c_hi=9236364 rust=8968560 rust_lo=8907758 rust_hi=9049054
+[BENCH] mem_read_64k c=178204125 c_lo=174227062 c_hi=182250437 rust=117024500 rust_lo=114238312 rust_hi=122623875
+[BENCH] spinlock_lock_unlock c=252342 c_lo=251228 c_hi=265572 rust=257050 rust_lo=256584 rust_hi=265922
 [SUCCESS] RunuX x86_64 kernel finished its test run

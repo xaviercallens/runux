@@ -1,14 +1,17 @@
-// Kernel synchronisation primitives, plus an interior-mutable global for single-core kernel state.
+// Kernel synchronisation primitives, plus an interior-mutable global.
 //
-// RunuX runs on one CPU. The timer interrupt can preempt a thread and switch
-// to another, so state shared between threads must be accessed with interrupts
-// masked (`cpu::irq_save`). Callers of `as_ptr` must keep accesses
-// non-overlapping.
+// `SpinLock` is correct across CPUs. The other state here is not: threads,
+// `Semaphore`, `Mutex` and `Channel` belong to CPU 0, where the timer can
+// preempt a thread, so they mask interrupts (`cpu::irq_save`). State that an
+// application processor may reach (console, frame allocator, heap, the job
+// mailbox) is behind a `SpinLock`; see `smp.rs`. Callers of `as_ptr` must keep
+// accesses non-overlapping.
 use core::cell::UnsafeCell;
 
 pub struct Global<T>(UnsafeCell<T>);
 
-// SAFETY: RunuX is single-core; see the module comment for the access rule.
+// SAFETY: every user serialises access itself, by a `SpinLock` or by staying
+// on CPU 0 with interrupts masked; see the module comment.
 unsafe impl<T> Sync for Global<T> {}
 
 impl<T> Global<T> {

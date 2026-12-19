@@ -5,6 +5,8 @@ pub const BOOTLOADER_MAGIC: u32 = 0x36D7_6289;
 const TAG_END: u32 = 0;
 const TAG_BOOTLOADER_NAME: u32 = 2;
 const TAG_MEMORY_MAP: u32 = 6;
+const TAG_ACPI_OLD: u32 = 14;
+const TAG_ACPI_NEW: u32 = 15;
 const MEMORY_AVAILABLE: u32 = 1;
 
 extern "C" {
@@ -103,6 +105,32 @@ pub fn bootloader_name() -> Option<&'static str> {
         }
     });
     name
+}
+
+/// The bootloader's copy of the ACPI RSDP: the ACPI 2.0 tag if present,
+/// otherwise the 1.0 one.
+pub fn rsdp() -> Option<&'static [u8]> {
+    let (mut old, mut new) = (None, None);
+    let end = info_addr() as usize + total_size() as usize;
+    for_each_tag(|ty, p| {
+        if ty != TAG_ACPI_OLD && ty != TAG_ACPI_NEW {
+            return;
+        }
+        let size = read_u32(p + 4) as usize;
+        if p + size > end {
+            return;
+        }
+        // SAFETY: the `size - 8` payload bytes (`size >= 8` is checked by the
+        // tag walk) lie inside the info block, which stays mapped and which
+        // the frame allocator reserves.
+        let bytes = unsafe { core::slice::from_raw_parts((p + 8) as *const u8, size - 8) };
+        if ty == TAG_ACPI_NEW {
+            new = Some(bytes);
+        } else {
+            old = Some(bytes);
+        }
+    });
+    new.or(old)
 }
 
 pub const AVAILABLE: u32 = MEMORY_AVAILABLE;

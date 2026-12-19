@@ -1,25 +1,46 @@
 // Physical page-frame allocator over the first 1 GiB (identity-mapped).
 // The bit bookkeeping lives in `kcore::bitmap`, which is unit-tested on the host.
 use crate::mb2;
-use crate::sync::Global;
+use crate::sync::{Global, SpinLock};
 use kcore::bitmap::Bitmap;
+use kcore::cow::Shares;
 
 pub const PAGE: u64 = 4096;
 const MAX_FRAMES: u64 = 1 << 18;
 const LOW_RESERVED: u64 = 0x10_0000;
 
 static MAP: Global<Bitmap<4096>> = Global::new(Bitmap::new());
+/// Extra owners of frames shared copy-on-write.
+static SHARES: Global<Shares<{ MAX_FRAMES as usize }>> = Global::new(Shares::new());
+/// Guards `MAP` and `SHARES` together, against interrupts and other CPUs.
+static LOCK: SpinLock = SpinLock::new();
+
+type State<'a> = (&'a mut Bitmap<4096>, &'a mut Shares<{ MAX_FRAMES as usize }>);
+
+fn with_state<R>(f: impl FnOnce(State) -> R) -> R {
+    // SAFETY: `LOCK` is held, and only this function creates references to
+    // the two statics, so they are unique for the duration of `f`.
+    LOCK.with(|| f(unsafe { (&mut *MAP.as_ptr(), &mut *SHARES.as_ptr()) }))
+}
+
+/// Add an owner to an allocated frame; `free` then drops one owner at a time.
+pub fn share(addr: u64) -> bool {
+    let i = (addr / PAGE) as usize;
+    with_state(|(m, s)| m.is_used(i) && s.share(i))
+}
+
+/// Number of owners: 0 for a free frame.
+pub fn refs(addr: u64) -> usize {
+    let i = (addr / PAGE) as usize;
+    with_state(|(m, s)| if m.is_used(i) { 1 + s.extra(i) } else { 0 })
+}
 
 extern "C" {
     static __kernel_end: u8;
 }
 
 fn with_map<R>(f: impl FnOnce(&mut Bitmap<4096>) -> R) -> R {
-    let flags = crate::cpu::irq_save();
-    // SAFETY: single-core with interrupts off, so this is the only reference.
-    let r = f(unsafe { &mut *MAP.as_ptr() });
-    crate::cpu::irq_restore(flags);
-    r
+    with_state(|(m, _)| f(m))
 }
 
 fn kernel_end() -> u64 {
@@ -61,9 +82,18 @@ pub fn alloc_contiguous(n: usize) -> Option<u64> {
     with_map(|m| m.alloc_contiguous(n)).map(|i| i as u64 * PAGE)
 }
 
+pub fn free_count() -> usize {
+    with_map(|m| m.free_count())
+}
+
 pub fn free(addr: u64) {
+    let i = (addr / PAGE) as usize;
     if addr % PAGE == 0 {
-        with_map(|m| m.release((addr / PAGE) as usize));
+        with_state(|(m, s)| {
+            if s.release(i) {
+                m.release(i);
+            }
+        });
     }
 }
 

@@ -1,7 +1,7 @@
-# RunuX capability scorecard: 74.0% (37/50)
+# RunuX capability scorecard: 96.0% (48/50)
 
 - Environment: `gce`
-- Generated: 2026-12-19T14:49:21+00:00
+- Generated: 2026-12-19T16:10:59+00:00
 - Test run completed: yes
 - Target: 60% -> **MEETS** target
 
@@ -31,8 +31,8 @@
 | C22 | blocking_mutex | PASS | Mutex (Linux: kernel/locking/mutex.c) |
 | C23 | counting_semaphore | PASS | Semaphore (Linux: kernel/locking/semaphore.c) |
 | C24 | message_channel_ipc | PASS | IPC queue (Linux: ipc/, fs/pipe.c) |
-| C25 | software_timers | NOT IMPLEMENTED | Timer callbacks (Linux: kernel/time/timer.c) |
-| C26 | workqueue_deferred | NOT IMPLEMENTED | Deferred work (Linux: kernel/workqueue.c) |
+| C25 | software_timers | PASS | Timer callbacks (Linux: kernel/time/timer.c) |
+| C26 | workqueue_deferred | PASS | Deferred work (Linux: kernel/workqueue.c) |
 | C27 | page_unmap_tlb | PASS | Unmap and TLB flush (Linux: mm/memory.c) |
 | C28 | write_protect_fault | PASS | Read-only pages (Linux: arch/x86/mm/fault.c) |
 | C29 | no_execute_fault | PASS | NX / W^X (Linux: arch/x86/mm/setup_nx.c) |
@@ -46,14 +46,14 @@
 | C37 | ramfs_file_io | PASS | In-memory filesystem (Linux: fs/ramfs) |
 | C38 | ramfs_directories | PASS | Path lookup (Linux: fs/namei.c) |
 | C39 | file_descriptor_table | PASS | File descriptors (Linux: fs/file.c) |
-| C40 | user_mode_ring3 | NOT IMPLEMENTED | User mode (Linux: arch/x86/entry) |
-| C41 | user_syscall_path | NOT IMPLEMENTED | Syscalls from user space |
-| C42 | user_memory_protection | NOT IMPLEMENTED | User/kernel isolation |
-| C43 | elf_loader | NOT IMPLEMENTED | Program loading (Linux: fs/binfmt_elf.c) |
-| C44 | user_fault_isolation | NOT IMPLEMENTED | Process fault containment |
-| C45 | fork_copy_on_write | NOT IMPLEMENTED | fork (Linux: kernel/fork.c) |
-| C46 | signals | NOT IMPLEMENTED | Signals (Linux: kernel/signal.c) |
-| C47 | smp_secondary_cpu | NOT IMPLEMENTED | SMP bring-up (Linux: arch/x86/kernel/smpboot.c) |
-| C48 | virtio_block_io | NOT IMPLEMENTED | Block I/O (Linux: drivers/block/virtio_blk.c) |
-| C49 | virtio_net_io | NOT IMPLEMENTED | Networking (Linux: drivers/net/virtio_net.c) |
-| C50 | acpi_table_parsing | NOT IMPLEMENTED | ACPI (Linux: drivers/acpi) |
+| C40 | user_mode_ring3 | PASS | User mode (Linux: arch/x86/entry) |
+| C41 | user_syscall_path | PASS | Syscalls from user space |
+| C42 | user_memory_protection | PASS | User/kernel isolation |
+| C43 | elf_loader | PASS | Program loading (Linux: fs/binfmt_elf.c) |
+| C44 | user_fault_isolation | PASS | Process fault containment |
+| C45 | fork_copy_on_write | PASS | fork (Linux: kernel/fork.c) |
+| C46 | signals | PASS | Signals (Linux: kernel/signal.c) |
+| C47 | smp_secondary_cpu | PASS | SMP bring-up (Linux: arch/x86/kernel/smpboot.c) |
+| C48 | virtio_block_io | FAIL | Block I/O (Linux: drivers/block/virtio_blk.c) |
+| C49 | virtio_net_io | FAIL | Networking (Linux: drivers/net/virtio_net.c) |
+| C50 | acpi_table_parsing | PASS | ACPI (Linux: drivers/acpi) |

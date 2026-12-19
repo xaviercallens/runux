@@ -41,3 +41,16 @@ jobs:
         run: |
           python3 scripts/bench/score.py --log "$RUNNER_TEMP/bios.log" --env github-qemu-bios --target 60
           python3 scripts/bench/score.py --log "$RUNNER_TEMP/uefi.log" --env github-qemu-uefi --target 60
+
+  specs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build the Lean specifications (warnings, including sorry, fail)
+        working-directory: specs/lean4
+        run: lake build --wfail

@@ -10,9 +10,12 @@ extern crate alloc;
 
 #[macro_use]
 mod serial;
+mod acpi;
 mod bench;
 mod cpu;
+mod deferred;
 mod frames;
+mod gdt;
 mod heap;
 mod idt;
 mod irq;
@@ -20,13 +23,23 @@ mod mb2;
 mod mem;
 mod paging;
 mod port;
+mod process;
 mod sched;
+mod smp;
 mod sync;
 mod syscall;
 mod testing;
 mod tests;
+mod tests_acpi;
+mod tests_deferred;
+mod tests_fork;
+mod tests_smp;
+mod tests_user;
 mod tests_v2;
+mod tests_virtio;
 mod time;
+mod uspace;
+mod virtio;
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
@@ -175,6 +188,7 @@ pub extern "C" fn kmain() -> ! {
     kprintln!("[INFO] RunuX x86_64 kernel: long mode, Multiboot2 handoff");
 
     cpu::enable_page_protection();
+    gdt::install();
     heap::init();
     frames::init();
     idt::install();

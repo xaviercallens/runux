@@ -1,0 +1,176 @@
+// The runtime GDT and task-state segment. It replaces the boot GDT, keeping
+// kernel code at 0x08 and kernel data at 0x10 and adding ring-3 segments and
+// the TSS, whose rsp0 is the stack the CPU loads on a trap from ring 3.
+use crate::sync::Global;
+use core::arch::{asm, global_asm};
+use core::ptr::addr_of_mut;
+
+const USER_DATA: u64 = 0x18 | 3;
+const USER_CODE: u64 = 0x20 | 3;
+const TSS_SELECTOR: u16 = 0x28;
+
+#[repr(C, packed)]
+struct Tss {
+    reserved0: u32,
+    rsp: [u64; 3],
+    reserved1: u64,
+    ist: [u64; 7],
+    reserved2: u64,
+    reserved3: u16,
+    /// Equal to the TSS size: there is no I/O bitmap, so ring 3 has no ports.
+    iomap_base: u16,
+}
+
+const TSS_SIZE: usize = core::mem::size_of::<Tss>();
+
+static TSS: Global<Tss> = Global::new(Tss {
+    reserved0: 0,
+    rsp: [0; 3],
+    reserved1: 0,
+    ist: [0; 7],
+    reserved2: 0,
+    reserved3: 0,
+    iomap_base: TSS_SIZE as u16,
+});
+
+static GDT: Global<[u64; 7]> = Global::new([
+    0,
+    0x00AF_9A00_0000_FFFF, // 0x08 kernel code
+    0x00AF_9200_0000_FFFF, // 0x10 kernel data
+    0x00AF_F200_0000_FFFF, // 0x18 user data
+    0x00AF_FA00_0000_FFFF, // 0x20 user code
+    0,                     // 0x28 TSS, low half
+    0,                     //      TSS, high half
+]);
+
+#[repr(C, packed)]
+struct Gdtr {
+    limit: u16,
+    base: u64,
+}
+
+/// Load the GDT and the task register. Call once, with interrupts off.
+pub fn install() {
+    let base = TSS.as_ptr() as u64;
+    let limit = TSS_SIZE as u64 - 1;
+    // Present, type 9 (available 64-bit TSS).
+    let low = limit
+        | (base & 0x00FF_FFFF) << 16
+        | 0x89 << 40
+        | ((base >> 24) & 0xFF) << 56;
+    let gdtr = Gdtr { limit: 7 * 8 - 1, base: GDT.as_ptr() as u64 };
+    // SAFETY: single-core boot code is the only user of the GDT; it is a
+    // static, so it outlives the load. Selectors 0x08 and 0x10 describe the
+    // same segments as in the boot GDT, so the loaded CS and SS stay valid.
+    unsafe {
+        (*GDT.as_ptr())[5] = low;
+        (*GDT.as_ptr())[6] = base >> 32;
+        asm!("lgdt [{}]", in(reg) &gdtr as *const Gdtr, options(readonly, nostack, preserves_flags));
+        asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags));
+    }
+}
+
+/// Load the kernel GDT on an application processor. It runs ring-0 code only,
+/// so it takes no task register; CS (0x08) and SS (0x10) describe the same
+/// segments as in its start-up GDT.
+pub fn load_on_secondary() {
+    let gdtr = Gdtr { limit: 7 * 8 - 1, base: GDT.as_ptr() as u64 };
+    // SAFETY: the GDT is a static that CPU 0 finished writing in `install`.
+    unsafe {
+        asm!("lgdt [{}]", in(reg) &gdtr as *const Gdtr, options(readonly, nostack, preserves_flags));
+    }
+}
+
+/// Set the stack used by the next trap from ring 3.
+pub fn set_kernel_stack(top: u64) {
+    // SAFETY: interrupts are off on a single core; `rsp` is inside the static
+    // TSS but unaligned, hence the unaligned write through a raw pointer.
+    unsafe { addr_of_mut!((*TSS.as_ptr()).rsp).cast::<u64>().write_unaligned(top) };
+}
+
+// enter_user(rip, rsp, arg0, arg1): drop to ring 3 with a clean register file.
+global_asm!(
+    r#"
+.pushsection .data
+.balign 16
+user_fpu_init:
+    .word 0x037F            # x87 control word: all exceptions masked
+    .zero 22
+    .long 0x1F80            # MXCSR: all exceptions masked
+    .zero 484
+.popsection
+.pushsection .text
+.global enter_user
+enter_user:
+    fxrstor64 [rip + user_fpu_init]
+    mov ax, {data}
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    push {data}             # ss
+    push rsi                # rsp
+    push 0x202              # rflags: IF
+    push {code}             # cs
+    push rdi                # rip
+    mov rdi, rdx
+    mov rsi, rcx
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edx, edx
+    xor ebp, ebp
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+    iretq
+
+# resume_user(frame, fpu): return to ring 3 with a full saved register file.
+.global resume_user
+resume_user:
+    fxrstor64 [rsi]
+    mov ax, {data}
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov rsp, rdi
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16             # discard vector and error code
+    iretq
+.popsection
+"#,
+    data = const USER_DATA,
+    code = const USER_CODE,
+);
+
+extern "C" {
+    /// # Safety
+    /// Interrupts must be off, CR3 must hold the user address space and
+    /// TSS.rsp0 the current task's kernel stack. The current stack is
+    /// abandoned.
+    pub fn enter_user(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> !;
+    /// # Safety
+    /// As for `enter_user`; `frame` must hold a ring-3 frame (user CS and SS)
+    /// and `fpu` a 16-byte aligned FXSAVE image.
+    pub fn resume_user(frame: *const crate::idt::TrapFrame, fpu: *const u8) -> !;
+}

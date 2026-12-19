@@ -5,11 +5,11 @@ Positive difference means Rust is slower.
 
 | Operation | C (gcc -O2) | RunuX Rust | Difference | Within limit |
 |---|---|---|---|---|
-| frame_alloc_free | 2625.1 [2624.1, 2628.3] | 1975.3 [1973.0, 2011.4] | -24.8% | yes |
-| heap_8alloc_8free | 339.4 [339.0, 377.4] | 383.7 [382.5, 385.1] | +13.1% | yes |
-| queue_2push_2pop | 65.7 [65.7, 65.8] | 65.0 [64.9, 65.0] | -1.2% | yes |
-| page_map_unmap | 2271.9 [2236.6, 2278.0] | 2154.2 [2152.6, 2155.5] | -5.2% | yes |
-| mem_read_64k | 26279.1 [26261.1, 26403.1] | 20375.1 [20357.7, 20485.0] | -22.5% | yes |
-| spinlock_lock_unlock | 119.5 [82.2, 119.9] | 119.2 [81.5, 119.5] | -0.3% | yes |
+| frame_alloc_free | 2756.5 [2690.5, 2869.0] | 2040.3 [2029.0, 2490.0] | -26.0% | yes |
+| heap_8alloc_8free | 378.1 [350.4, 381.6] | 388.7 [388.2, 397.9] | +2.8% | yes |
+| queue_2push_2pop | 65.8 [65.8, 65.9] | 65.1 [65.0, 69.5] | -1.1% | yes |
+| page_map_unmap | 2157.9 [2102.6, 2345.7] | 2158.9 [2151.2, 2333.8] | +0.0% | yes |
+| mem_read_64k | 28643.9 [27063.0, 30180.8] | 20596.6 [20406.0, 21733.9] | -28.1% | yes |
+| spinlock_lock_unlock | 119.4 [83.2, 119.9] | 116.7 [82.7, 119.6] | -2.3% | yes |
 
-Geometric mean: -7.7%. Worst: +13.1%. Limit: +20% per operation. **PASS**
+Geometric mean: -10.1%. Worst: +2.8%. Limit: +20% per operation. **PASS**

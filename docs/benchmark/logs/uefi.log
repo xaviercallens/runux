@@ -1,6 +1,7 @@
 rom: file kvmvapic.bin        : error Failed to open file “kvmvapic.bin”: No such file or directory
-[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: loading Boot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x1,0x0)
-BdsDxe: starting Boot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x1,0x0)
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: failed to load Boot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0): Not Found
+BdsDxe: loading Boot0003 "UEFI Misc Device 2" from PciRoot(0x0)/Pci(0x3,0x0)
+BdsDxe: starting Boot0003 "UEFI Misc Device 2" from PciRoot(0x0)/Pci(0x3,0x0)
 WARNING: no console will be available to OS
 error: no suitable video mode found.
 [INFO] RunuX x86_64 kernel: long mode, Multiboot2 handoff
@@ -28,8 +29,8 @@ WARNING: no console will be available to OS
 [CAP] C22 PASS blocking_mutex
 [CAP] C23 PASS counting_semaphore
 [CAP] C24 PASS message_channel_ipc
-[CAP] C25 TODO software_timers
-[CAP] C26 TODO workqueue_deferred
+[CAP] C25 PASS software_timers
+[CAP] C26 PASS workqueue_deferred
 [CAP] C27 PASS page_unmap_tlb
 [CAP] C28 PASS write_protect_fault
 [CAP] C29 PASS no_execute_fault
@@ -44,23 +45,56 @@ WARNING: no console will be available to OS
 [CAP] C37 PASS ramfs_file_io
 [CAP] C38 PASS ramfs_directories
 [CAP] C39 PASS file_descriptor_table
-[CAP] C40 TODO user_mode_ring3
-[CAP] C41 TODO user_syscall_path
-[CAP] C42 TODO user_memory_protection
-[CAP] C43 TODO elf_loader
-[CAP] C44 TODO user_fault_isolation
-[CAP] C45 TODO fork_copy_on_write
-[CAP] C46 TODO signals
-[CAP] C47 TODO smp_secondary_cpu
-[CAP] C48 TODO virtio_block_io
-[CAP] C49 TODO virtio_net_io
-[CAP] C50 TODO acpi_table_parsing
-[SUMMARY] total=50 passed=37 failed=13
+[CAP] C40 PASS user_mode_ring3
+[INFO] pid 1 killed: bad return rip=0x40000667 rsp=0x800000000000
+[CAP] C41 PASS user_syscall_path
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000054f addr=0x155300
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
+[CAP] C42 PASS user_memory_protection
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000724 addr=0x40000000
+[INFO] pid 1 killed: vector=14 error=0x15 rip=0x40002010 addr=0x40002010
+[CAP] C43 PASS elf_loader
+[INFO] pid 3 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000053b addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000714 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x4000070e addr=0x0
+[INFO] pid 1 killed: vector=0 error=0x0 rip=0x40000740 addr=0x0
+[INFO] pid 1 killed: vector=6 error=0x0 rip=0x40000730 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x1a rip=0x40000747 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x102 rip=0x40000534 addr=0x0
+[INFO] pid 1 killed: vector=14 error=0x6 rip=0x4000047a addr=0x7fffbf90
+[CAP] C44 PASS user_fault_isolation
+[CAP] C45 PASS fork_copy_on_write
+[INFO] pid 1 killed: bad return rip=0x117780 rsp=0x40002220
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000a60 addr=0x0
+[INFO] pid 1 killed: bad return rip=0x800000000000 rsp=0x40002220
+[CAP] C46 PASS signals
+[INFO] smp console cpu=1 line=0 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=1 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=2 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=0 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=1 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=2 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=4 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=4 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=5 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=5 abcdefghijklmnopqrstuvwxyz
+[INFO] smp: cpus=2 count=200000 handovers=3216
+[CAP] C47 PASS smp_secondary_cpu
+[INFO] virtio-blk: capacity=2048 queued=2 requests=65600 free=8/8
+[CAP] C48 PASS virtio_block_io
+[INFO] virtio-net: mac=[52, 54, 00, 12, 34, 56] 12 ARP replies from 10.0.2.2
+[CAP] C49 PASS virtio_net_io
+[INFO] acpi: cpus=[0, 1] lapic=0xfee00000 qemu_cpus=Some(2)
+[CAP] C50 PASS acpi_table_parsing
+[SUMMARY] total=50 passed=50 failed=0
 [INFO] bench cpu: QEMU Virtual CPU version 2.5+
-[BENCH] frame_alloc_free c=37805500 c_lo=37684914 c_hi=38187696 rust=26262954 rust_lo=26178630 rust_hi=26478566
-[BENCH] heap_8alloc_8free c=6023190 c_lo=5968640 c_hi=6212316 rust=6728814 rust_lo=6678996 rust_hi=6805100
-[BENCH] queue_2push_2pop c=778004 c_lo=768848 c_hi=833428 rust=3190492 rust_lo=3137538 rust_hi=3396594
-[BENCH] page_map_unmap c=9359662 c_lo=9305704 c_hi=9425060 rust=8308760 rust_lo=8231048 rust_hi=8379274
-[BENCH] mem_read_64k c=171759750 c_lo=169896250 c_hi=173773375 rust=114733562 rust_lo=114275000 rust_hi=116605687
-[BENCH] spinlock_lock_unlock c=135728 c_lo=135694 c_hi=136128 rust=386808 rust_lo=386350 rust_hi=387856
+[BENCH] frame_alloc_free c=37955524 c_lo=37886652 c_hi=38755964 rust=26674770 rust_lo=26487920 rust_hi=26982900
+[BENCH] heap_8alloc_8free c=10265132 c_lo=10215270 c_hi=10284646 rust=6437312 rust_lo=6416746 rust_hi=6493984
+[BENCH] queue_2push_2pop c=772242 c_lo=738012 c_hi=775754 rust=1114482 rust_lo=1113000 rust_hi=1154074
+[BENCH] page_map_unmap c=9408274 c_lo=9357392 c_hi=9573026 rust=9107886 rust_lo=9062042 rust_hi=9157694
+[BENCH] mem_read_64k c=170551750 c_lo=169880812 c_hi=172168750 rust=114680312 rust_lo=112702375 rust_hi=115188687
+[BENCH] spinlock_lock_unlock c=252440 c_lo=252074 c_hi=252544 rust=256434 rust_lo=256146 rust_hi=256514
 [SUCCESS] RunuX x86_64 kernel finished its test run
