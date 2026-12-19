@@ -39,9 +39,41 @@ CATALOGUE = [
     ("C16", "heap_stress_1000_cycles", "Allocator under churn (Linux: kselftest/mm style)"),
     ("C17", "fpu_sse_enabled", "FPU/SSE state (Linux: arch/x86/kernel/fpu)"),
     ("C18", "bootloader_identity_tag", "Bootloader handoff metadata (Linux: boot_params / Multiboot2 tags)"),
+    ("C19", "preemptive_scheduling", "Timer preemption (Linux: kernel/sched/core.c)"),
+    ("C20", "timed_sleep", "Timed blocking (Linux: kernel/time/sleeptimeout)"),
+    ("C21", "irq_safe_spinlock", "Spinlocks (Linux: kernel/locking)"),
+    ("C22", "blocking_mutex", "Mutex (Linux: kernel/locking/mutex.c)"),
+    ("C23", "counting_semaphore", "Semaphore (Linux: kernel/locking/semaphore.c)"),
+    ("C24", "message_channel_ipc", "IPC queue (Linux: ipc/, fs/pipe.c)"),
+    ("C25", "software_timers", "Timer callbacks (Linux: kernel/time/timer.c)"),
+    ("C26", "workqueue_deferred", "Deferred work (Linux: kernel/workqueue.c)"),
+    ("C27", "page_unmap_tlb", "Unmap and TLB flush (Linux: mm/memory.c)"),
+    ("C28", "write_protect_fault", "Read-only pages (Linux: arch/x86/mm/fault.c)"),
+    ("C29", "no_execute_fault", "NX / W^X (Linux: arch/x86/mm/setup_nx.c)"),
+    ("C30", "heap_coalescing", "Free-block merging (Linux: mm/slub.c)"),
+    ("C31", "contiguous_frames", "Multi-page allocation (Linux: mm/page_alloc.c)"),
+    ("C32", "divide_error_recovery", "#DE handling (Linux: arch/x86/kernel/traps.c)"),
+    ("C33", "invalid_opcode_recovery", "#UD handling (Linux: arch/x86/kernel/traps.c)"),
+    ("C34", "tsc_clock", "High-resolution clock (Linux: arch/x86/kernel/tsc.c)"),
+    ("C35", "rtc_wall_clock", "Wall-clock time (Linux: drivers/rtc)"),
+    ("C36", "kernel_log_ring", "Kernel log buffer (Linux: kernel/printk)"),
+    ("C37", "ramfs_file_io", "In-memory filesystem (Linux: fs/ramfs)"),
+    ("C38", "ramfs_directories", "Path lookup (Linux: fs/namei.c)"),
+    ("C39", "file_descriptor_table", "File descriptors (Linux: fs/file.c)"),
+    ("C40", "user_mode_ring3", "User mode (Linux: arch/x86/entry)"),
+    ("C41", "user_syscall_path", "Syscalls from user space"),
+    ("C42", "user_memory_protection", "User/kernel isolation"),
+    ("C43", "elf_loader", "Program loading (Linux: fs/binfmt_elf.c)"),
+    ("C44", "user_fault_isolation", "Process fault containment"),
+    ("C45", "fork_copy_on_write", "fork (Linux: kernel/fork.c)"),
+    ("C46", "signals", "Signals (Linux: kernel/signal.c)"),
+    ("C47", "smp_secondary_cpu", "SMP bring-up (Linux: arch/x86/kernel/smpboot.c)"),
+    ("C48", "virtio_block_io", "Block I/O (Linux: drivers/block/virtio_blk.c)"),
+    ("C49", "virtio_net_io", "Networking (Linux: drivers/net/virtio_net.c)"),
+    ("C50", "acpi_table_parsing", "ACPI (Linux: drivers/acpi)"),
 ]
 
-CAP_LINE = re.compile(r"\[CAP\] (C\d{2}) (PASS|FAIL) (\S+)")
+CAP_LINE = re.compile(r"\[CAP\] (C\d{2}) (PASS|FAIL|TODO) (\S+)")
 
 
 def parse(log_text: str):
@@ -52,7 +84,7 @@ def parse(log_text: str):
         if cap_id not in {c[0] for c in CATALOGUE}:
             unknown.append(cap_id)
             continue
-        results[cap_id] = status == "PASS"
+        results[cap_id] = status
     return results, unknown
 
 
@@ -65,7 +97,7 @@ def build_record(env: str, log_path: Path):
         if cap_id not in results:
             status = "NOT RUN"
         else:
-            status = "PASS" if results[cap_id] else "FAIL"
+            status = "NOT IMPLEMENTED" if results[cap_id] == "TODO" else results[cap_id]
         rows.append({"id": cap_id, "name": name, "reference": reference, "status": status})
     passed = sum(1 for r in rows if r["status"] == "PASS")
     total = len(CATALOGUE)

@@ -7,23 +7,23 @@
 pub struct Case {
     pub id: &'static str,
     pub name: &'static str,
-    pub run: fn() -> bool,
+    /// None = capability not implemented yet (reported TODO, scored as failed).
+    pub run: Option<fn() -> bool>,
 }
 
 /// Run every case in order. Returns (passed, failed).
 pub fn run_all(cases: &[Case]) -> (usize, usize) {
     let mut passed = 0;
     for case in cases {
-        let ok = (case.run)();
-        if ok {
-            passed += 1;
-        }
-        kprintln!(
-            "[CAP] {} {} {}",
-            case.id,
-            if ok { "PASS" } else { "FAIL" },
-            case.name
-        );
+        let status = match case.run {
+            Some(run) if run() => {
+                passed += 1;
+                "PASS"
+            }
+            Some(_) => "FAIL",
+            None => "TODO",
+        };
+        kprintln!("[CAP] {} {} {}", case.id, status, case.name);
     }
     let total = cases.len();
     kprintln!("[SUMMARY] total={} passed={} failed={}", total, passed, total - passed);

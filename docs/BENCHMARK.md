@@ -1,7 +1,7 @@
 # RunuX capability benchmark
 
 This document defines how RunuX measures "working kernel functionality". The
-score is the fraction of 18 capabilities whose in-kernel test passes, measured
+score is the fraction of 50 capabilities whose in-kernel test passes, measured
 on QEMU (BIOS and UEFI) and on a Google Compute Engine VM.
 
 ## Reference
@@ -21,7 +21,7 @@ small, bounded part of the kernel. A score here does not mean "X% of Linux."
   page). Fixed return values do not count.
 - The kernel prints `[CAP] Cxx PASS|FAIL name` for every test and a
   `[SUMMARY]` line. A capability missing from the log counts as not passed.
-- The score is `passed / 18`. The target is **60%**, which means at least 11
+- The score is `passed / 50`. The target is **60%**, which means at least 30
   capabilities pass. `scripts/bench/score.py` computes it from the serial log.
 - A run counts only if the kernel reaches `[SUCCESS] ... finished its test run`.
 
@@ -47,16 +47,45 @@ small, bounded part of the kernel. A score here does not mean "X% of Linux."
 | C16 | Allocator under churn | 1000 allocate/fill/sum cycles with mixed sizes produce correct data | kselftest `mm` style |
 | C17 | FPU/SSE enabled | `CR0.EM=0`, `CR0.MP=1`, `CR4.OSFXSR=1`; an `f64` multiply executes | `arch/x86/kernel/fpu` |
 | C18 | Bootloader metadata | The Multiboot2 bootloader-name tag is present and starts with `GRUB` | `boot_params` / Multiboot2 tags |
+| C19 | preemptive_scheduling | Two threads that never yield both make progress | Timer preemption (Linux: kernel/sched/core.c) |
+| C20 | timed_sleep | sleep(n) returns after at least n ticks while another thread runs | Timed blocking (Linux: kernel/time/sleeptimeout) |
+| C21 | irq_safe_spinlock | Preempted threads increment under the lock without lost updates | Spinlocks (Linux: kernel/locking) |
+| C22 | blocking_mutex | Contending thread blocks, is woken, and totals are exact | Mutex (Linux: kernel/locking/mutex.c) |
+| C23 | counting_semaphore | At most N holders at once | Semaphore (Linux: kernel/locking/semaphore.c) |
+| C24 | message_channel_ipc | Bounded channel delivers 100 messages in order with blocking | IPC queue (Linux: ipc/, fs/pipe.c) |
+| C25 | software_timers | Callbacks fire in deadline order | Timer callbacks (Linux: kernel/time/timer.c) |
+| C26 | workqueue_deferred | Queued work runs on a worker thread | Deferred work (Linux: kernel/workqueue.c) |
+| C27 | page_unmap_tlb | Access after unmap faults | Unmap and TLB flush (Linux: mm/memory.c) |
+| C28 | write_protect_fault | Write to a read-only page faults with P and W set | Read-only pages (Linux: arch/x86/mm/fault.c) |
+| C29 | no_execute_fault | Instruction fetch from an NX page faults | NX / W^X (Linux: arch/x86/mm/setup_nx.c) |
+| C30 | heap_coalescing | A large block fits in space freed by small neighbours | Free-block merging (Linux: mm/slub.c) |
+| C31 | contiguous_frames | 16 physically contiguous frames | Multi-page allocation (Linux: mm/page_alloc.c) |
+| C32 | divide_error_recovery | Divide by zero is caught and execution continues | #DE handling (Linux: arch/x86/kernel/traps.c) |
+| C33 | invalid_opcode_recovery | ud2 is caught and execution continues | #UD handling (Linux: arch/x86/kernel/traps.c) |
+| C34 | tsc_clock | TSC is monotonic and calibrates against the PIT | High-resolution clock (Linux: arch/x86/kernel/tsc.c) |
+| C35 | rtc_wall_clock | CMOS date is valid | Wall-clock time (Linux: drivers/rtc) |
+| C36 | kernel_log_ring | Printed text can be read back from memory | Kernel log buffer (Linux: kernel/printk) |
+| C37 | ramfs_file_io | Create, write, read, unlink | In-memory filesystem (Linux: fs/ramfs) |
+| C38 | ramfs_directories | Nested directories, readdir, non-empty rmdir refused | Path lookup (Linux: fs/namei.c) |
+| C39 | file_descriptor_table | open/read/write/close with offsets and EBADF | File descriptors (Linux: fs/file.c) |
+| C40 | user_mode_ring3 | Code runs at CPL 3 and returns | User mode (Linux: arch/x86/entry) |
+| C41 | user_syscall_path | User program calls into the kernel and gets results | Syscalls from user space |
+| C42 | user_memory_protection | User access to kernel memory faults | User/kernel isolation |
+| C43 | elf_loader | An ELF64 image is loaded and run | Program loading (Linux: fs/binfmt_elf.c) |
+| C44 | user_fault_isolation | A faulting user program is killed, kernel continues | Process fault containment |
+| C45 | fork_copy_on_write | Child and parent diverge after write | fork (Linux: kernel/fork.c) |
+| C46 | signals | Handler runs in the target | Signals (Linux: kernel/signal.c) |
+| C47 | smp_secondary_cpu | A second CPU executes kernel code | SMP bring-up (Linux: arch/x86/kernel/smpboot.c) |
+| C48 | virtio_block_io | Sector read from a disk | Block I/O (Linux: drivers/block/virtio_blk.c) |
+| C49 | virtio_net_io | A packet is sent and received | Networking (Linux: drivers/net/virtio_net.c) |
+| C50 | acpi_table_parsing | RSDP and MADT checksums verify | ACPI (Linux: drivers/acpi) |
 
-## What the benchmark does not cover
+## Catalogue versions
 
-- User mode (ring 3), process isolation, and `exec`.
-- Preemptive scheduling (threads switch only at `yield_now`).
-- Virtual memory for user space, copy-on-write, and page reclaim.
-- Filesystems, block and network drivers, and SMP.
-- Suspend, power management, and ACPI.
+- **v1** (C01-C18) covered only what the first kernel already did, so it scored
+  100% and said little. Its scores are not comparable with v2.
+- **v2** (C01-C50) was fixed before the new capabilities were written. A
+  capability without an implementation prints `TODO` and counts as failed.
 
-Adding a capability means adding a test that measures it, a line in
-`tests.rs`, a row in this table, and an entry in `CATALOGUE` in
-`scripts/bench/score.py`. Scores are compared only when the catalogue is
-the same.
+Still outside the catalogue: page reclaim, permissions and credentials, USB,
+power management, and most of what makes Linux large.
