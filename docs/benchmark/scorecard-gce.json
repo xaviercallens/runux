@@ -1,0 +1,120 @@
+{
+  "env": "gce",
+  "log": "docs/benchmark/logs/gce.log",
+  "generated": "2026-12-19T14:03:19+00:00",
+  "completed_run": true,
+  "passed": 18,
+  "total": 18,
+  "percent": 100.0,
+  "capabilities": [
+    {
+      "id": "C01",
+      "name": "multiboot2_handoff",
+      "reference": "Boot handoff (Linux: arch/x86/boot, Multiboot2 info)",
+      "status": "PASS"
+    },
+    {
+      "id": "C02",
+      "name": "serial_uart_loopback",
+      "reference": "Early console (Linux: drivers/tty/serial/8250)",
+      "status": "PASS"
+    },
+    {
+      "id": "C03",
+      "name": "cpu_identification",
+      "reference": "CPU feature detection (Linux: arch/x86/kernel/cpu)",
+      "status": "PASS"
+    },
+    {
+      "id": "C04",
+      "name": "memory_map_parsing",
+      "reference": "Firmware memory map (Linux: arch/x86/kernel/e820.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C05",
+      "name": "physical_frame_allocator",
+      "reference": "Page allocator (Linux: mm/page_alloc.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C06",
+      "name": "kernel_heap",
+      "reference": "Kernel object allocator (Linux: mm/slub.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C07",
+      "name": "paging_map_new_page",
+      "reference": "Page-table management (Linux: arch/x86/mm/pgtable.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C08",
+      "name": "segment_registers",
+      "reference": "Segmentation / GDT state (Linux: arch/x86/kernel/cpu/common.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C09",
+      "name": "idt_breakpoint_roundtrip",
+      "reference": "Trap entry and return (Linux: arch/x86/entry)",
+      "status": "PASS"
+    },
+    {
+      "id": "C10",
+      "name": "page_fault_handler",
+      "reference": "Page-fault exception path (Linux: arch/x86/mm/fault.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C11",
+      "name": "pit_timer_interrupt",
+      "reference": "Timer interrupt (Linux: kernel/time, arch/x86/kernel/i8259.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C12",
+      "name": "context_switch_state",
+      "reference": "Context switch (Linux: arch/x86/entry/entry_64.S switch_to)",
+      "status": "PASS"
+    },
+    {
+      "id": "C13",
+      "name": "round_robin_scheduler",
+      "reference": "Scheduler fairness (Linux: kernel/sched)",
+      "status": "PASS"
+    },
+    {
+      "id": "C14",
+      "name": "syscall_int80_dispatch",
+      "reference": "System-call dispatch (Linux: arch/x86/entry/syscall_32.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C15",
+      "name": "pci_config_enumeration",
+      "reference": "PCI bus enumeration (Linux: drivers/pci/probe.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C16",
+      "name": "heap_stress_1000_cycles",
+      "reference": "Allocator under churn (Linux: kselftest/mm style)",
+      "status": "PASS"
+    },
+    {
+      "id": "C17",
+      "name": "fpu_sse_enabled",
+      "reference": "FPU/SSE state (Linux: arch/x86/kernel/fpu)",
+      "status": "PASS"
+    },
+    {
+      "id": "C18",
+      "name": "bootloader_identity_tag",
+      "reference": "Bootloader handoff metadata (Linux: boot_params / Multiboot2 tags)",
+      "status": "PASS"
+    }
+  ],
+  "unknown_ids": []
+}

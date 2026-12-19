@@ -1,0 +1,33 @@
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HCSM BBS Table full.
+BdsDxe: loading Boot0001 "UEFI Google PersistentDisk " from PciRoot(0x0)/Pci(0x3,0x0)/Scsi(0x1,0x0)
+BdsDxe: starting Boot0001 "UEFI Google PersistentDisk " from PciRoot(0x0)/Pci(0x3,0x0)/Scsi(0x1,0x0)
+
+UEFI: Attempting to start image.
+Description: UEFI Google PersistentDisk 
+FilePath: PciRoot(0x0)/Pci(0x3,0x0)/Scsi(0x1,0x0)
+OptionNumber: 1.
+
+WARNING: no console will be available to OS
+error: no suitable video mode found.
+[INFO] RunuX x86_64 kernel: long mode, Multiboot2 handoff
+[CAP] C01 PASS multiboot2_handoff
+[CAP] C02 PASS serial_uart_loopback
+[CAP] C03 PASS cpu_identification
+[CAP] C04 PASS memory_map_parsing
+[CAP] C05 PASS physical_frame_allocator
+[CAP] C06 PASS kernel_heap
+[CAP] C07 PASS paging_map_new_page
+[CAP] C08 PASS segment_registers
+[CAP] C09 PASS idt_breakpoint_roundtrip
+[CAP] C10 PASS page_fault_handler
+[CAP] C11 PASS pit_timer_interrupt
+[CAP] C12 PASS context_switch_state
+[CAP] C13 PASS round_robin_scheduler
+[CAP] C14 PASS syscall_int80_dispatch
+[CAP] C15 PASS pci_config_enumeration
+[CAP] C16 PASS heap_stress_1000_cycles
+[CAP] C17 PASS fpu_sse_enabled
+[CAP] C18 PASS bootloader_identity_tag
+[SUMMARY] total=18 passed=18 failed=0
+[SUCCESS] RunuX x86_64 kernel finished its test run
+

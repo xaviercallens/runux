@@ -1,14 +1,31 @@
-// Real x86_64 long-mode boot harness: Multiboot2 entry (CPU starts in
-// 32-bit protected mode per the Multiboot spec, regardless of the
-// kernel ELF's own bitness) sets up identity-mapped page tables,
-// enables PAE + long mode (EFER.LME) + paging, far-jumps into a 64-bit
-// code segment, then hands off to genuine 64-bit Rust which exercises a
-// real workspace type (`kernel_types::SafePageFrame`) before shutting
-// QEMU down cleanly via the isa-debug-exit device.
+// RunuX x86_64 kernel. Multiboot2 entry (BIOS or UEFI via GRUB) clears .bss,
+// records the Multiboot2 handoff, builds identity-mapped page tables, enters
+// 64-bit long mode and calls `kmain`. `kmain` brings up the subsystems and then
+// runs the in-kernel capability tests (see docs/BENCHMARK.md), printing one
+// `[CAP] Cxx PASS|FAIL` line per capability and a `[SUMMARY]` line.
 #![no_std]
 #![no_main]
 
-use core::arch::{asm, global_asm};
+extern crate alloc;
+
+#[macro_use]
+mod serial;
+mod cpu;
+mod frames;
+mod heap;
+mod idt;
+mod irq;
+mod mb2;
+mod mem;
+mod paging;
+mod port;
+mod sched;
+mod sync;
+mod syscall;
+mod testing;
+mod tests;
+
+use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 #[no_mangle]
@@ -30,6 +47,13 @@ mb2_header_start:
 mb2_header_end:
 
 .section .bss
+.align 4
+.global mb2_magic
+mb2_magic:
+    .skip 4
+.global mb2_info_ptr
+mb2_info_ptr:
+    .skip 4
 .align 4096
 pml4_table:
     .skip 4096
@@ -59,6 +83,20 @@ gdt64_ptr:
 _start:
     cli
     mov esp, offset stack_top
+
+    # Keep the Multiboot2 handoff registers before .bss is cleared.
+    mov edx, eax            # magic (0x36D76289)
+    mov esi, ebx            # physical address of the Multiboot2 info block
+
+    # Zero .bss (page tables, stacks, heap, kernel statics).
+    mov edi, offset __bss_start
+    mov ecx, offset __bss_end
+    sub ecx, edi
+    xor eax, eax
+    rep stosb
+
+    mov dword ptr [mb2_magic], edx
+    mov dword ptr [mb2_info_ptr], esi
 
     # PML4[0] = &pdpt_table | PRESENT|WRITABLE
     mov eax, offset pdpt_table
@@ -127,206 +165,24 @@ long_mode_entry:
 "#
 );
 
-fn outb(port: u16, val: u8) {
-    // SAFETY: `out` to an I/O port is only observable by hardware (the
-    // 16550 UART / QEMU debug-exit device), touches no Rust-managed
-    // memory, and `options(nomem, nostack, preserves_flags)` accurately
-    // describes its effects, so it cannot violate any Rust aliasing or
-    // memory-safety invariant.
-    unsafe {
-        asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
-    }
-}
-
-const COM1: u16 = 0x3F8;
-const COM1_LSR: u16 = COM1 + 5;
-
-fn inb(port: u16) -> u8 {
-    let val: u8;
-    // SAFETY: `in al, dx` reads an I/O port; it touches no Rust-managed
-    // memory and has no effect beyond the hardware register read.
-    unsafe {
-        asm!("in al, dx", out("al") val, in("dx") port, options(nomem, nostack, preserves_flags));
-    }
-    val
-}
-
-/// Program COM1 as a 16550 UART: 38400 baud, 8N1, FIFO enabled and cleared,
-/// interrupts masked. Firmware may leave the UART in a state that garbles
-/// raw writes (observed on GCE), so the harness sets it explicitly.
-fn serial_init() {
-    outb(COM1 + 1, 0x00); // mask all UART interrupts
-    outb(COM1 + 3, 0x80); // DLAB on: next two writes set the baud divisor
-    outb(COM1, 0x03); // divisor low  (115200 / 3 = 38400 baud)
-    outb(COM1 + 1, 0x00); // divisor high
-    outb(COM1 + 3, 0x03); // DLAB off, 8 data bits, no parity, 1 stop bit
-    outb(COM1 + 2, 0xC7); // enable + clear FIFO, 14-byte trigger level
-    outb(COM1 + 4, 0x0B); // DTR, RTS, OUT2
-}
-
-/// Send one byte, waiting (bounded) until the transmit holding register is
-/// empty (LSR bit 5). Dropping a byte after the bound is preferable to hanging
-/// the kernel when no UART answers.
-fn serial_write_byte(byte: u8) {
-    let mut spins: u32 = 0;
-    while inb(COM1_LSR) & 0x20 == 0 {
-        spins += 1;
-        if spins > 1_000_000 {
-            return;
-        }
-    }
-    outb(COM1, byte);
-}
-
-fn serial_print(text: &str) {
-    for byte in text.bytes() {
-        serial_write_byte(byte);
-    }
-}
-
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-/// Print `val`'s low `nibbles * 4` bits as lowercase hex over serial,
-/// with no allocator and no `core::fmt` machinery -- this harness has
-/// neither.
-fn serial_print_hex(val: u32, nibbles: u32) {
-    for i in (0..nibbles).rev() {
-        let nibble = ((val >> (i * 4)) & 0xF) as usize;
-        serial_write_byte(HEX_DIGITS[nibble]);
-    }
-}
-
-/// QEMU's isa-debug-exit device: exit code = (value << 1) | 1.
-/// value=0x00 -> exit code 1 (success sentinel used by this harness).
-/// value=0x11 -> exit code 35 (panic sentinel).
-fn qemu_exit(value: u8) -> ! {
-    outb(0xF4, value);
-    loop {
-        // SAFETY: `hlt` only stops the CPU until the next interrupt; it
-        // takes no operands, touches no memory, and this loop is
-        // reachable only after the isa-debug-exit write above, which
-        // terminates QEMU before `hlt` is ever actually needed to run.
-        unsafe { asm!("hlt") };
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn kmain() -> ! {
-    serial_init();
-    serial_print("[INFO] Booting RunuX x86_64 QEMU Harness (long mode)...\n");
-    serial_print("[INFO] PAE + EFER.LME + CR0.PG enabled, identity-mapped first 1GiB\n");
+    serial::init();
+    cpu::enable_sse();
+    kprintln!("[INFO] RunuX x86_64 kernel: long mode, Multiboot2 handoff");
 
-    // Exercise a real workspace type, not just print statements: the
-    // RAII newtype wrapper AGENTS.md requires for page-frame handling
-    // (invariant #2: "SafePageFrame"). This is genuine kernel_types
-    // code, not a stub -- both the null-rejection and the valid-pointer
-    // path run for real here.
-    let mut sample: u64 = 0xC0FFEE;
-    let ptr = &mut sample as *mut u64 as *mut core::ffi::c_void;
+    frames::init();
+    idt::install();
+    irq::init();
+    sched::init();
 
-    match kernel_types::SafePageFrame::new(ptr, 0) {
-        Some(_frame) => serial_print("[PASS] SafePageFrame::new(valid_ptr) -> Some\n"),
-        None => qemu_exit(0x11),
-    }
-
-    match kernel_types::SafePageFrame::new(core::ptr::null_mut(), 0) {
-        None => serial_print("[PASS] SafePageFrame::new(null) -> None (rejected as required)\n"),
-        Some(_) => qemu_exit(0x11),
-    }
-
-    // Real PCI bus enumeration (Configuration Mechanism #1, I/O ports
-    // 0xCF8/0xCFC), genuinely reading hardware config space on every
-    // call. A "1af4:1050" line below means this code actually saw
-    // QEMU's virtio-gpu device on the bus, not an assertion that it
-    // should be there.
-    serial_print("[INFO] Enumerating PCI bus (Configuration Mechanism #1)...\n");
-    let mut devices = [driver_pci_core::PciDeviceInfo {
-        address: driver_pci_core::PciAddress { bus: 0, device: 0, function: 0 },
-        vendor_id: 0,
-        device_id: 0,
-        class: 0,
-        subclass: 0,
-        header_type: 0,
-        multi_function: false,
-    }; driver_pci_probe::MAX_ENUMERATED_DEVICES];
-    // SAFETY: this harness runs at CPL0 in long mode with full I/O port
-    // access (no TSS I/O bitmap restricting it), matching pci_enumerate's
-    // precondition; called exactly once, after boot, before any other
-    // code depends on PCI state.
-    let device_count = unsafe { driver_pci_probe::pci_enumerate(&driver_pci_access::HardwareIo, &mut devices) };
-
-    serial_print("[INFO] PCI devices found: ");
-    serial_print_hex(device_count as u32, 2);
-    serial_print("\n");
-
-    let mut found_gpu = false;
-    for dev in &devices[..device_count] {
-        serial_print("  ");
-        serial_print_hex(u32::from(dev.address.bus), 2);
-        serial_print(":");
-        serial_print_hex(u32::from(dev.address.device), 2);
-        serial_print(".");
-        serial_print_hex(u32::from(dev.address.function), 1);
-        serial_print(" vendor=");
-        serial_print_hex(u32::from(dev.vendor_id), 4);
-        serial_print(" device=");
-        serial_print_hex(u32::from(dev.device_id), 4);
-        serial_print(" class=");
-        serial_print_hex(u32::from(dev.class), 2);
-        serial_print(" subclass=");
-        serial_print_hex(u32::from(dev.subclass), 2);
-
-        let is_known_gpu = driver_pci_core::known_gpu_name(dev.vendor_id, dev.device_id);
-        if let Some(name) = is_known_gpu {
-            serial_print(" -- ");
-            serial_print(name);
-            found_gpu = true;
-        } else if dev.is_display_controller() {
-            serial_print(" -- unrecognized display controller");
-            found_gpu = true;
-        }
-        serial_print("\n");
-
-        if is_known_gpu.is_some() || dev.is_display_controller() {
-            // Real BAR-size probe (write all-1s, read back the size
-            // mask, restore original) against this specific device --
-            // the groundwork any real VRAM/MMIO mapping eventually
-            // needs, exercised here against a real (if virtual) GPU.
-            for (i, bar_offset) in [0x10u8, 0x14, 0x18, 0x1C, 0x20, 0x24].iter().enumerate() {
-                // SAFETY: same precondition as pci_enumerate above --
-                // CPL0, full I/O port access, called after enumeration
-                // has already read this exact device successfully.
-                let size = unsafe {
-                    driver_pci_access::pci_bar_size(
-                        dev.address.bus,
-                        dev.address.device,
-                        dev.address.function,
-                        *bar_offset,
-                    )
-                };
-                if size > 0 {
-                    serial_print("    BAR");
-                    serial_print_hex(i as u32, 1);
-                    serial_print(" size=0x");
-                    serial_print_hex(size as u32, 8);
-                    serial_print(" bytes\n");
-                }
-            }
-        }
-    }
-
-    if found_gpu {
-        serial_print("[PASS] At least one display/GPU-class PCI device was enumerated for real\n");
-    } else {
-        serial_print("[INFO] No display/GPU-class PCI device present on this bus (expected without -device virtio-gpu-pci)\n");
-    }
-
-    serial_print("[SUCCESS] RunuX x86_64 booted successfully inside QEMU (long mode)!\n");
-    qemu_exit(0x00)
+    let (_passed, _failed) = testing::run_all(tests::ALL);
+    kprintln!("[SUCCESS] RunuX x86_64 kernel finished its test run");
+    port::qemu_exit(0x00)
 }
 
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    serial_print("\n[ERROR] KERNEL PANIC!\n");
-    qemu_exit(0x11)
+fn panic(info: &PanicInfo) -> ! {
+    kprintln!("\n[PANIC] {}", info);
+    port::qemu_exit(0x11)
 }

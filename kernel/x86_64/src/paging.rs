@@ -1,0 +1,60 @@
+// 4 KiB page mapping on top of the boot page tables. The boot code maps the
+// first 1 GiB identity-mapped with 2 MiB pages; `map_4k` adds mappings
+// anywhere else, allocating intermediate tables from the frame allocator.
+use crate::{cpu, frames};
+use core::ptr::{read_volatile, write_volatile};
+
+const PRESENT: u64 = 1 << 0;
+const WRITABLE: u64 = 1 << 1;
+const HUGE: u64 = 1 << 7;
+const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Map virtual page `virt` to physical frame `phys` (both 4 KiB aligned).
+/// Returns false if the mapping cannot be made (no frames, or the walk hits
+/// a huge page). Fails rather than overwriting an existing mapping.
+pub fn map_4k(virt: u64, phys: u64) -> bool {
+    let idx = [
+        ((virt >> 39) & 0x1FF) as usize,
+        ((virt >> 30) & 0x1FF) as usize,
+        ((virt >> 21) & 0x1FF) as usize,
+        ((virt >> 12) & 0x1FF) as usize,
+    ];
+    let mut table = (cpu::read_cr3() & ADDR_MASK) as *mut u64;
+    for &i in &idx[..3] {
+        match next_table(table, i) {
+            Some(t) => table = t,
+            None => return false,
+        }
+    }
+    // SAFETY: `table` is now a level-1 page table in identity-mapped memory.
+    unsafe {
+        let slot = table.add(idx[3]);
+        if read_volatile(slot) & PRESENT != 0 {
+            return false;
+        }
+        write_volatile(slot, (phys & ADDR_MASK) | PRESENT | WRITABLE);
+    }
+    cpu::invlpg(virt);
+    true
+}
+
+/// Descend one level. Allocates and zeroes a new table when the entry is absent.
+fn next_table(table: *mut u64, i: usize) -> Option<*mut u64> {
+    // SAFETY: `table` points at a page table in identity-mapped memory.
+    let entry = unsafe { read_volatile(table.add(i)) };
+    if entry & PRESENT != 0 {
+        if entry & HUGE != 0 {
+            return None;
+        }
+        return Some((entry & ADDR_MASK) as *mut u64);
+    }
+    let frame = frames::alloc()?;
+    // SAFETY: `frame` is a freshly allocated, identity-mapped 4 KiB frame.
+    unsafe {
+        for k in 0..512 {
+            write_volatile((frame as *mut u64).add(k), 0);
+        }
+        write_volatile(table.add(i), frame | PRESENT | WRITABLE);
+    }
+    Some(frame as *mut u64)
+}

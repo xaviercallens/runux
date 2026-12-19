@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# One iteration of the RunuX improvement loop ("measure" step).
+#
+#   1. host unit tests           cargo test --workspace
+#   2. kernel BIOS boot + tests  QEMU, GRUB Multiboot2          -> target/bench/bios.log
+#   3. kernel UEFI boot + tests  QEMU + OVMF, GPT/ESP disk      -> target/bench/uefi.log
+#   4. kernel on GCE (optional)  small VM, serial console       -> target/bench/gce.log
+#   5. score every log against the capability benchmark (docs/BENCHMARK.md)
+#
+# The loop passes when the primary environment (GCE if run, else UEFI QEMU)
+# scores at or above the target. Improvement happens between iterations: read
+# the FAIL rows in docs/benchmark/SCORECARD.md, fix one capability, run again.
+#
+# Usage:
+#   scripts/loop/kernel_loop.sh [--gce] [--target 60]
+# Environment (optional):
+#   OVMF_CODE       path to OVMF firmware (default /usr/share/OVMF/OVMF_CODE_4M.fd)
+#   QEMU_DATA_DIR   directory with SeaBIOS data files, when QEMU is not installed system-wide
+#   GCE_ZONE        Compute Engine zone for --gce (default us-central1-a)
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$REPO_ROOT"
+
+RUN_GCE=0
+TARGET=60
+GCE_ZONE="${GCE_ZONE:-us-central1-a}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --gce) RUN_GCE=1; shift ;;
+        --target) TARGET="$2"; shift 2 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
+BENCH_DIR="$REPO_ROOT/target/bench"
+SCORE_DIR="$REPO_ROOT/docs/benchmark"
+mkdir -p "$BENCH_DIR" "$SCORE_DIR"
+STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+STATUS=0
+
+step() { echo; echo "=== $* ==="; }
+
+step "1. host unit tests"
+if cargo test --workspace > "$BENCH_DIR/host-tests.log" 2>&1; then
+    echo "host tests: PASS ($(grep -c '^test .* ok$' "$BENCH_DIR/host-tests.log") tests)"
+else
+    echo "host tests: FAIL (see $BENCH_DIR/host-tests.log)"
+    STATUS=1
+fi
+
+step "2. BIOS boot (QEMU, GRUB Multiboot2)"
+SERIAL_OUT="$BENCH_DIR/bios.log" bash scripts/x86_64_boot_test.sh > "$BENCH_DIR/bios-build.log" 2>&1
+echo "bios boot script exit: $? (log: $BENCH_DIR/bios.log)"
+
+step "3. UEFI boot (QEMU + OVMF)"
+if [ -f "$OVMF_CODE" ]; then
+    bash scripts/gce/build_uefi_disk.sh "$BENCH_DIR/uefi-disk" > "$BENCH_DIR/uefi-build.log" 2>&1
+    if [ $? -eq 0 ]; then
+        SERIAL_OUT="$BENCH_DIR/uefi.log" OVMF_CODE="$OVMF_CODE" \
+            bash scripts/gce/uefi_boot_test.sh "$BENCH_DIR/uefi-disk/work/disk.raw" --timeout 90 \
+            > "$BENCH_DIR/uefi-test.log" 2>&1
+        echo "uefi boot script exit: $? (log: $BENCH_DIR/uefi.log)"
+    else
+        echo "uefi disk build failed (see $BENCH_DIR/uefi-build.log)"
+    fi
+else
+    echo "skipped: OVMF firmware not found at $OVMF_CODE"
+fi
+
+if [ "$RUN_GCE" -eq 1 ]; then
+    step "4. Google Compute Engine"
+    bash scripts/gce/build_uefi_disk.sh "$BENCH_DIR/uefi-disk" > "$BENCH_DIR/uefi-build.log" 2>&1
+    SERIAL_OUT="$BENCH_DIR/gce.log" bash scripts/gce/gce_boot_test.sh \
+        "$BENCH_DIR/uefi-disk/runux-disk.tar.gz" --zone "$GCE_ZONE" > "$BENCH_DIR/gce-test.log" 2>&1
+    echo "gce boot script exit: $? (log: $BENCH_DIR/gce.log)"
+fi
+
+step "5. score"
+PRIMARY=""
+for env in bios uefi gce; do
+    log="$BENCH_DIR/$env.log"
+    [ -f "$log" ] || continue
+    python3 scripts/bench/score.py --log "$log" --env "$env" --target "$TARGET" \
+        --md "$SCORE_DIR/scorecard-$env.md" --json "$BENCH_DIR/$env.json" > /dev/null || true
+    python3 -c "import json,sys; r=json.load(open('$BENCH_DIR/$env.json')); print(f\"{'$env':5s} {r['passed']}/{r['total']} = {r['percent']}%  completed={r['completed_run']}\")"
+    PRIMARY="$env"
+    echo "$STAMP $env $(python3 -c "import json; print(json.load(open('$BENCH_DIR/$env.json'))['percent'])")" >> "$BENCH_DIR/history.txt"
+done
+
+if [ -z "$PRIMARY" ]; then
+    echo "no kernel logs produced; nothing to score" >&2
+    exit 1
+fi
+
+# The primary environment is the most realistic one that ran: GCE over UEFI QEMU over BIOS.
+for env in gce uefi bios; do
+    if [ -f "$BENCH_DIR/$env.log" ]; then PRIMARY="$env"; break; fi
+done
+cp "$SCORE_DIR/scorecard-$PRIMARY.md" "$SCORE_DIR/SCORECARD.md"
+echo
+echo "primary environment: $PRIMARY (scorecard: docs/benchmark/SCORECARD.md)"
+
+python3 scripts/bench/score.py --log "$BENCH_DIR/$PRIMARY.log" --env "$PRIMARY" --target "$TARGET" > /dev/null
+PRIMARY_STATUS=$?
+if [ "$PRIMARY_STATUS" -ne 0 ]; then
+    echo "LOOP: BELOW TARGET ($TARGET%) on $PRIMARY"
+    STATUS=1
+else
+    echo "LOOP: MEETS TARGET ($TARGET%) on $PRIMARY"
+fi
+exit "$STATUS"

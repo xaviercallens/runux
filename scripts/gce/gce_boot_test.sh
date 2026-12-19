@@ -60,23 +60,28 @@ gcloud compute instances create "$VM" --project "$PROJECT" --zone "$ZONE" \
     --no-shielded-secure-boot \
     --metadata serial-port-enable=TRUE || exit 1
 
-echo "== waiting for RunuX banner on serial port 1"
+echo "== waiting for the kernel's test summary on serial port 1"
 PASS=0
 for i in $(seq 1 30); do
     sleep 10
     gcloud compute instances get-serial-port-output "$VM" --zone "$ZONE" --project "$PROJECT" > "$LOG" 2>/dev/null
-    if grep -qF "RunuX x86_64 booted successfully inside QEMU" "$LOG" || grep -qF "[SUCCESS] RunuX" "$LOG"; then
+    if grep -qF "[SUCCESS] RunuX x86_64 kernel finished its test run" "$LOG"; then
         PASS=1
         break
     fi
 done
 
+if [ -n "${SERIAL_OUT:-}" ]; then
+    cp "$LOG" "$SERIAL_OUT"
+    echo "serial log saved to $SERIAL_OUT"
+fi
+
 echo "== serial output (tail)"
-tail -60 "$LOG"
+tail -40 "$LOG"
 
 if [ "$PASS" -eq 1 ]; then
-    echo "PASS: RunuX booted on Compute Engine (UEFI, serial banner observed)"
+    echo "PASS: RunuX completed its test run on Compute Engine (UEFI)"
     exit 0
 fi
-echo "FAIL: no RunuX banner on the serial console after 5 minutes" >&2
+echo "FAIL: no test-run completion on the serial console after 5 minutes" >&2
 exit 1

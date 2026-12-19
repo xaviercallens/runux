@@ -32,17 +32,17 @@ cat "$LOG"
 
 FAIL=0
 for needle in \
-    "Booting RunuX x86_64 QEMU Harness" \
-    "PAE + EFER.LME + CR0.PG enabled" \
-    "SafePageFrame::new(valid_ptr) -> Some" \
-    "SafePageFrame::new(null) -> None" \
-    "RunuX x86_64 booted successfully inside QEMU"
+    "RunuX x86_64 kernel: long mode" \
+    "[SUMMARY] total=" \
+    "[SUCCESS] RunuX x86_64 kernel finished its test run"
 do
     if ! grep -qF "$needle" "$LOG"; then
-        echo "MISSING banner line: $needle" >&2
+        echo "MISSING output line: $needle" >&2
         FAIL=1
     fi
 done
+
+if [ -n "${SERIAL_OUT:-}" ]; then cp "$LOG" "$SERIAL_OUT"; fi
 
 if [ "$EXIT_CODE" -ne 1 ]; then
     echo "FAIL: QEMU exited $EXIT_CODE (expected 1 -- the isa-debug-exit success sentinel)" >&2

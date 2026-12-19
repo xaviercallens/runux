@@ -25,6 +25,12 @@ SECTIONS {
 
     .bss :
     {
+        __bss_start = .;
         *(.bss .bss.*)
+        *(COMMON)
+        __bss_end = .;
     }
+
+    /* First byte after the kernel image and its .bss (frame allocator base). */
+    __kernel_end = .;
 }

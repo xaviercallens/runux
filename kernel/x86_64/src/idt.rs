@@ -1,0 +1,324 @@
+// Interrupt Descriptor Table, trap entry stubs, and the trap dispatcher.
+//
+// Every vector 0..=47 and 0x80 gets an assembly stub that pushes a dummy or
+// CPU-supplied error code and the vector number, then jumps to `isr_common`,
+// which saves all general-purpose registers into a `TrapFrame` and calls
+// `trap_dispatch`. Returning from `trap_dispatch` restores registers and
+// executes `iretq`, so the dispatcher may edit the frame (rip, rax) to resume
+// at a different place.
+use crate::sync::Global;
+use crate::{cpu, irq, port, syscall};
+use core::arch::{asm, global_asm};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[repr(C)]
+pub struct TrapFrame {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub r11: u64,
+    pub r10: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Gate {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+impl Gate {
+    const EMPTY: Gate = Gate {
+        offset_low: 0,
+        selector: 0,
+        ist: 0,
+        type_attr: 0,
+        offset_mid: 0,
+        offset_high: 0,
+        reserved: 0,
+    };
+}
+
+#[repr(C, packed)]
+struct Idtr {
+    limit: u16,
+    base: u64,
+}
+
+const KERNEL_CODE_SELECTOR: u16 = 0x08;
+const GATE_KERNEL_INT: u8 = 0x8E; // present, DPL 0, 64-bit interrupt gate
+const GATE_USER_INT: u8 = 0xEE; // present, DPL 3 (callable from user mode)
+const VECTORS: usize = 256;
+const EXCEPTION_BREAKPOINT: u64 = 3;
+const EXCEPTION_PAGE_FAULT: u64 = 14;
+const VECTOR_TIMER: u64 = 32;
+const VECTOR_SYSCALL: u64 = 0x80;
+
+static IDT: Global<[Gate; VECTORS]> = Global::new([Gate::EMPTY; VECTORS]);
+
+pub static BREAKPOINT_HITS: AtomicU64 = AtomicU64::new(0);
+static PROBE_ARMED: AtomicBool = AtomicBool::new(false);
+static LAST_FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
+static LAST_FAULT_ERROR: AtomicU64 = AtomicU64::new(0);
+
+global_asm!(
+    r#"
+.pushsection .text
+.macro STUB_NOERR num
+    .global isr_stub_\num
+    .type isr_stub_\num, @function
+isr_stub_\num:
+    push 0
+    push \num
+    jmp isr_common
+.endm
+.macro STUB_ERR num
+    .global isr_stub_\num
+    .type isr_stub_\num, @function
+isr_stub_\num:
+    push \num
+    jmp isr_common
+.endm
+.macro TABLE_ENTRY num
+    .pushsection .rodata
+    .quad isr_stub_\num
+    .popsection
+.endm
+.macro ISR_NOERR num
+    STUB_NOERR \num
+    TABLE_ENTRY \num
+.endm
+.macro ISR_ERR num
+    STUB_ERR \num
+    TABLE_ENTRY \num
+.endm
+
+isr_common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rsp            # callee-saved: keeps the frame pointer across the call
+    mov rdi, rsp            # first argument: &mut TrapFrame
+    and rsp, -16
+    call trap_dispatch
+    mov rsp, rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16             # discard vector and error code
+    iretq
+
+.popsection
+
+.pushsection .rodata
+.balign 8
+.global isr_table
+isr_table:
+.popsection
+
+ISR_NOERR 0
+ISR_NOERR 1
+ISR_NOERR 2
+ISR_NOERR 3
+ISR_NOERR 4
+ISR_NOERR 5
+ISR_NOERR 6
+ISR_NOERR 7
+ISR_ERR 8
+ISR_NOERR 9
+ISR_ERR 10
+ISR_ERR 11
+ISR_ERR 12
+ISR_ERR 13
+ISR_ERR 14
+ISR_NOERR 15
+ISR_NOERR 16
+ISR_ERR 17
+ISR_NOERR 18
+ISR_NOERR 19
+ISR_NOERR 20
+ISR_NOERR 21
+ISR_NOERR 22
+ISR_NOERR 23
+ISR_NOERR 24
+ISR_NOERR 25
+ISR_NOERR 26
+ISR_NOERR 27
+ISR_NOERR 28
+ISR_NOERR 29
+ISR_ERR 30
+ISR_NOERR 31
+ISR_NOERR 32
+ISR_NOERR 33
+ISR_NOERR 34
+ISR_NOERR 35
+ISR_NOERR 36
+ISR_NOERR 37
+ISR_NOERR 38
+ISR_NOERR 39
+ISR_NOERR 40
+ISR_NOERR 41
+ISR_NOERR 42
+ISR_NOERR 43
+ISR_NOERR 44
+ISR_NOERR 45
+ISR_NOERR 46
+ISR_NOERR 47
+STUB_NOERR 128
+
+.pushsection .text
+.global probe_read_u8
+probe_read_u8:
+    movzx eax, byte ptr [rdi]
+    ret
+.global probe_landing
+probe_landing:
+    ret
+.popsection
+"#
+);
+
+extern "C" {
+    static isr_table: [u64; 48];
+    fn isr_stub_128();
+    fn probe_read_u8(addr: u64) -> u64;
+    fn probe_landing();
+}
+
+fn set_gate(vector: usize, handler: u64, attr: u8) {
+    let gate = Gate {
+        offset_low: handler as u16,
+        selector: KERNEL_CODE_SELECTOR,
+        ist: 0,
+        type_attr: attr,
+        offset_mid: (handler >> 16) as u16,
+        offset_high: (handler >> 32) as u32,
+        reserved: 0,
+    };
+    // SAFETY: single-core; vector < VECTORS by construction.
+    unsafe { (*IDT.as_ptr())[vector] = gate };
+}
+
+/// Install the IDT: vectors 0..=47 to their stubs, 0x80 (syscalls) to its stub.
+pub fn install() {
+    for vector in 0..48 {
+        // SAFETY: read of the linker-emitted stub address table.
+        let handler = unsafe { isr_table[vector] };
+        set_gate(vector, handler, GATE_KERNEL_INT);
+    }
+    set_gate(VECTOR_SYSCALL as usize, isr_stub_128 as usize as u64, GATE_USER_INT);
+
+    let idtr = Idtr {
+        limit: (VECTORS * core::mem::size_of::<Gate>() - 1) as u16,
+        base: IDT.as_ptr() as u64,
+    };
+    // SAFETY: `idtr` lives on the stack for the duration of the lidt; the IDT
+    // it points at is a static that is never moved.
+    unsafe {
+        asm!("lidt [{}]", in(reg) &idtr as *const Idtr, options(readonly, nostack, preserves_flags));
+    }
+}
+
+/// Arm the probe: the next page fault is recorded and resumed, not fatal.
+/// Returns the value `probe_read_u8` yields when the read faulted (0x100).
+pub fn probe_read(addr: u64) -> u64 {
+    PROBE_ARMED.store(true, Ordering::SeqCst);
+    // SAFETY: the address is only read by the probe routine. An unmapped
+    // address raises #PF, which the dispatcher resumes at `probe_landing`.
+    let value = unsafe { probe_read_u8(addr) };
+    PROBE_ARMED.store(false, Ordering::SeqCst);
+    value
+}
+
+pub fn last_fault_addr() -> u64 {
+    LAST_FAULT_ADDR.load(Ordering::SeqCst)
+}
+
+pub fn last_fault_error() -> u64 {
+    LAST_FAULT_ERROR.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn trap_dispatch(frame: *mut TrapFrame) {
+    // SAFETY: `isr_common` passes a pointer to the frame it just built on
+    // the current stack; it is valid and exclusively ours for this call.
+    let f = unsafe { &mut *frame };
+    match f.vector {
+        EXCEPTION_BREAKPOINT => {
+            BREAKPOINT_HITS.fetch_add(1, Ordering::SeqCst);
+        }
+        EXCEPTION_PAGE_FAULT if PROBE_ARMED.swap(false, Ordering::SeqCst) => {
+            LAST_FAULT_ADDR.store(cpu::read_cr2(), Ordering::SeqCst);
+            LAST_FAULT_ERROR.store(f.error, Ordering::SeqCst);
+            f.rip = probe_landing as usize as u64;
+            f.rax = 0x100;
+        }
+        0..=31 => fatal(f),
+        VECTOR_TIMER => {
+            irq::on_timer();
+            irq::eoi(VECTOR_TIMER as u8);
+        }
+        32..=47 => irq::eoi(f.vector as u8),
+        VECTOR_SYSCALL => {
+            f.rax = syscall::dispatch(f.rax, f.rdi);
+        }
+        _ => fatal(f),
+    }
+}
+
+fn fatal(f: &TrapFrame) -> ! {
+    kprintln!(
+        "[FATAL] exception vector={} error={:#x} rip={:#x} cr2={:#x}",
+        f.vector,
+        f.error,
+        f.rip,
+        cpu::read_cr2()
+    );
+    port::qemu_exit(0x11)
+}

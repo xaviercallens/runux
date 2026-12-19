@@ -2,32 +2,40 @@
 
 RunuX is an early-stage, open-source kernel written in Rust, with the goal of
 being a memory-safe, readable alternative to kernels that are written in C. It
-is **not production-grade**, and it does not yet do the things an operating
-system needs (scheduling, virtual memory management, syscalls, filesystems).
+is **not production-grade**. It does not yet run user programs, and it has no
+filesystems, network stack, or SMP.
 
-What exists today is a small, bootable x86_64 kernel that:
+The kernel is measured against a capability benchmark (see
+[docs/BENCHMARK.md](docs/BENCHMARK.md)). The current scorecard is in
+[docs/benchmark/SCORECARD.md](docs/benchmark/SCORECARD.md).
 
-- boots through **GRUB** on BIOS (Multiboot2) or **UEFI** (GRUB EFI) disks,
-- switches the CPU from 32-bit protected mode into **64-bit long mode** with
-  identity-mapped page tables,
-- writes diagnostics to the **COM1 serial port**, programmed as a 16550 UART,
-- exercises a `no_std` Rust type (`kernel_types::SafePageFrame`) that rejects
-  null pointers,
-- enumerates the **PCI bus** through configuration mechanism #1 (ports
-  `0xCF8`/`0xCFC`) and prints the devices it finds.
+## What the kernel does today
+
+Boots through **GRUB** on BIOS (Multiboot2) or on **UEFI** (GRUB EFI disks), then
+runs 18 in-kernel capability tests on real hardware state:
+
+- Multiboot2 handoff, bootloader metadata, and memory-map parsing
+- COM1 serial console with a UART loopback self-test
+- CPU identification (`cpuid`), long mode, segment registers, FPU/SSE enablement
+- Physical frame allocator and a 1 MiB kernel heap (`alloc` crate)
+- Paging: a new 4 KiB mapping created outside the identity map
+- IDT and trap dispatch: breakpoint round-trip and page-fault recovery (CR2)
+- PIC remap and PIT timer at 100 Hz, with end-of-interrupt handling
+- Cooperative kernel threads with a real context switch and round-robin scheduling
+- System calls through `int 0x80`
+- PCI configuration-space enumeration
 
 It runs under QEMU and on Google Compute Engine (UEFI VMs).
 
 ## Status
 
-| Area | Status | How it is checked |
+| Area | Status | Checked by |
 |---|---|---|
-| Long-mode boot via GRUB Multiboot2 (BIOS) | Works | `scripts/x86_64_boot_test.sh` (QEMU) |
-| Boot from a UEFI GPT disk | Works | `scripts/gce/build_uefi_disk.sh` + `scripts/gce/uefi_boot_test.sh` (QEMU + OVMF) |
-| Boot on Compute Engine (UEFI, `e2-micro`) | See [Measured results](#measured-results) | `scripts/gce/gce_boot_test.sh` |
-| Serial console (16550 UART) | Works | Banner lines in the boot tests |
-| PCI config-space enumeration | Works on QEMU and GCE | Banner lines; `driver_pci_*` unit tests |
-| Scheduler, virtual memory, syscalls, filesystems | **Not implemented** | — |
+| Capability benchmark | **18/18** on QEMU BIOS, QEMU UEFI, and GCE | `scripts/loop/kernel_loop.sh`, `scripts/bench/score.py` |
+| Host unit tests | 21 pass | `cargo test --workspace` |
+| User mode (ring 3), processes, `exec` | Not implemented | — |
+| Preemptive scheduling | Not implemented (threads yield) | — |
+| Filesystems, block and network drivers, SMP | Not implemented | — |
 
 ## Repository layout
 
@@ -38,74 +46,83 @@ crates/
   driver_pci_core/         PCI address and device types
   driver_pci_access/       configuration-space access (ports 0xCF8/0xCFC)
   driver_pci_probe/        bus enumeration logic and replay tests
-kernel/x86_64/             the bootable kernel (standalone crate, own linker script)
+kernel/x86_64/             the kernel (standalone crate, own linker script)
+  src/main.rs              Multiboot2 entry, boot page tables, kmain
+  src/tests.rs             the 18 capability tests
+  src/idt.rs, irq.rs       traps, PIC/PIT timer
+  src/frames.rs, heap.rs   physical frames, kernel heap
+  src/paging.rs            page mapping
+  src/sched.rs, syscall.rs threads and system calls
+docs/
+  BENCHMARK.md             what each capability means and how it is scored
+  LOOP.md                  the measure / improve loop
+  benchmark/               scorecards and the serial logs they were scored from
 scripts/
   x86_64_boot_test.sh      build ISO, boot under QEMU (BIOS/Multiboot2)
   gce/build_uefi_disk.sh   build a UEFI GPT disk image (for QEMU and GCE)
   gce/uefi_boot_test.sh    boot that disk under QEMU + OVMF
-  gce/gce_boot_test.sh     import the disk to GCE, boot a VM, read serial, clean up
+  gce/gce_boot_test.sh     import the disk to GCE, boot a VM, save serial, clean up
+  bench/score.py           score a serial log against the benchmark
+  loop/kernel_loop.sh      one full measure iteration (host, BIOS, UEFI, optional GCE)
+.github/workflows/ci.yml   host tests, QEMU boots, and the 60% benchmark gate
 ```
 
 ## Building and testing
 
 Requirements (Debian/Ubuntu): a Rust toolchain, `qemu-system-x86`,
 `grub-pc-bin`, `grub-efi-amd64-bin`, `grub-common`, `xorriso`, `mtools`,
-`gdisk`, `dosfstools`, and `ovmf` for the UEFI test.
+`gdisk`, `dosfstools`, `python3`, and `ovmf` for the UEFI run.
 
 ```bash
-# Library tests
-cargo test --workspace
+# Measure everything the loop measures (QEMU only)
+scripts/loop/kernel_loop.sh
 
-# Kernel + BIOS boot test under QEMU
-bash scripts/x86_64_boot_test.sh
-
-# UEFI disk image and boot test under QEMU + OVMF
-(cd kernel/x86_64 && CARGO_TARGET_DIR=$PWD/../../target cargo build --release)
-bash scripts/gce/build_uefi_disk.sh out
-OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd \
-  bash scripts/gce/uefi_boot_test.sh out/work/disk.raw --timeout 90
+# Same, and also boot on a small Compute Engine VM (creates and deletes its own resources)
+scripts/loop/kernel_loop.sh --gce --target 60
 ```
 
-To run on Google Cloud, you need a project with billing enabled and `gcloud`
-authenticated. The script creates a bucket, a custom image, and a VM, reads the
-serial log, and deletes all three on exit:
+Single steps:
 
 ```bash
+cargo test --workspace                       # host unit tests
+bash scripts/x86_64_boot_test.sh            # BIOS boot + capability tests (QEMU)
+bash scripts/gce/build_uefi_disk.sh out     # UEFI disk image
+OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  bash scripts/gce/uefi_boot_test.sh out/work/disk.raw --timeout 90
 bash scripts/gce/gce_boot_test.sh out/runux-disk.tar.gz --zone us-central1-a
+python3 scripts/bench/score.py --log serial.log --env my-run --target 60
 ```
 
 ## Measured results
 
-Measured on 2026-12-19 on the commit that introduced this repository.
+All runs use the same kernel commit. Logs are in
+[docs/benchmark/logs](docs/benchmark/logs).
 
-- `cargo test --workspace`: 21 tests pass (`kernel_types` 5 unit + 7
-  integration; `driver_pci_core` 5; `driver_pci_access` 2; `driver_pci_probe`
-  replay 2).
-- BIOS boot under QEMU 10.2.1 + SeaBIOS: **pass** (exit code 1, all banner
-  lines present).
-- UEFI boot under QEMU 10.2.1 + OVMF: **pass** (exit code 1, all banner lines
-  present).
-- Google Compute Engine (`e2-micro`, `us-central1-a`, UEFI image imported
-  from `runux-disk.tar.gz`, 2.6 MB): **pass**. The serial console shows the
-  GRUB/firmware lines, then the RunuX banner, the two `SafePageFrame` checks,
-  the PCI enumeration (7 devices on the Google VM), and the success line. The
-  script deleted the instance, image, and bucket afterwards.
+| Environment | Result | Log |
+|---|---|---|
+| QEMU 10.2.1 + SeaBIOS (GRUB Multiboot2) | 18/18 (100%) | `docs/benchmark/logs/bios.log` |
+| QEMU 10.2.1 + OVMF (GRUB EFI, GPT disk) | 18/18 (100%) | `docs/benchmark/logs/uefi.log` |
+| Google Compute Engine `e2-micro`, `us-central1-a`, UEFI | 18/18 (100%) | `docs/benchmark/logs/gce.log` |
 
-An earlier GCE run produced garbled serial output, because the kernel wrote to
-the UART without configuring it. The current harness programs the UART first
-and waits for the transmit register before each byte; the same disk booted
-cleanly on the second run.
+The GCE run imported the disk as a custom image, booted it, read the serial
+console, and deleted the instance, image, and bucket afterwards.
+
+The 100% result measures the 18-capability proxy in
+[docs/BENCHMARK.md](docs/BENCHMARK.md). It is not 100% of Linux, and it is not a
+measure of production readiness. The benchmark is small on purpose, and it is
+meant to grow.
 
 ## Known limitations
 
-- The identity map covers the first 1 GiB only.
-- On real hardware the kernel stops with `hlt` after printing its banner; the
-  success exit code is only meaningful under QEMU's `isa-debug-exit` device.
-- `kernel_types` contains `#![allow(clippy::all, clippy::pedantic)]`, and the
-  workspace suppresses rustc warnings in `.cargo/config.toml`. Both should be
-  removed and the warnings fixed.
-- Only the PCI code path is exercised by the kernel; `kernel_types` contains
-  checked wrappers that are tested in isolation, not in a running kernel.
+- Threads switch only when they call `yield_now`. There is no timer preemption.
+- The identity map covers the first 1 GiB. The frame allocator manages only that range.
+- The heap does not coalesce freed blocks, and it is not interrupt-safe.
+- Exceptions other than breakpoint and page fault stop the kernel with a `FATAL` line.
+- `kernel_types` and `driver_pci_core` contain `#![allow(clippy::all, ...)]`,
+  and `.cargo/config.toml` suppresses rustc warnings. Both should be removed
+  and the warnings fixed.
+- `kernel_types/src/verus_proofs.rs` is an orphaned leftover that is not
+  compiled and is not in the repository.
 
 ## Contributing
 
