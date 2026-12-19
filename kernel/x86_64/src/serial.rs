@@ -126,6 +126,17 @@ impl fmt::Write for Serial {
     }
 }
 
+/// Write raw bytes, such as a program's output, to the console.
+pub fn write_bytes(bytes: &[u8]) {
+    let (flags, held) = console_lock();
+    bytes.iter().for_each(|&b| write_byte(b));
+    if held {
+        // SAFETY: the console lock is held, so this is the only reference.
+        unsafe { (*LOG.as_ptr()).push(bytes) };
+    }
+    console_unlock(flags, held);
+}
+
 /// Write one message to the console.
 pub fn print(args: fmt::Arguments) {
     let (flags, held) = console_lock();

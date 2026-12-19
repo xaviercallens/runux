@@ -5,7 +5,7 @@ use crate::cpu::{self, irq_disable, irq_restore, irq_save};
 use crate::idt::TrapFrame;
 use crate::sync::Global;
 use crate::uspace::{self, AddressSpace, LoadError, USER_BASE, USER_TOP};
-use crate::{gdt, irq, port, sched, syscall};
+use crate::{gdt, irq, linux, port, sched, syscall};
 use kcore::signal::{self, Action, Signals, SIGKILL};
 use kcore::usermem;
 
@@ -39,6 +39,7 @@ pub mod mode {
     pub const SIG_DEFAULT: u64 = 22;
     pub const SIG_FORGE_RIP: u64 = 23;
     pub const SIG_FORGE_FLAGS: u64 = 24;
+    pub const SYSCALL_INSN: u64 = 25;
 }
 
 const REPORTS: usize = 12;
@@ -116,10 +117,10 @@ static TABLE: Global<[Record; sched::MAX_TASKS]> = Global::new([EMPTY; sched::MA
 /// An FXSAVE image.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
-struct Fpu([u8; 512]);
+pub(crate) struct Fpu(pub [u8; 512]);
 
 /// The image of a process that has not used the FPU: all exceptions masked.
-const FPU_INIT: Fpu = {
+pub(crate) const FPU_INIT: Fpu = {
     let mut b = [0u8; 512];
     b[0] = 0x7F; // x87 control word 0x037F
     b[1] = 0x03;
@@ -140,7 +141,7 @@ static SAVED: Global<[Saved; sched::MAX_TASKS]> =
 
 /// The FXSAVE area `isr_common` made for the trap whose frame is `f`; the CPU's
 /// FPU is reloaded from it when the trap returns.
-fn trap_fpu(f: &mut TrapFrame) -> *mut Fpu {
+pub(crate) fn trap_fpu(f: &mut TrapFrame) -> *mut Fpu {
     (((f as *mut TrapFrame as usize) & !15) - 512) as *mut Fpu
 }
 
@@ -230,6 +231,17 @@ fn terminate(status: Status) -> ! {
     } else {
         sched::exit_current()
     }
+}
+
+/// `syscall` from a process that uses `int 0x80`: the same invalid-opcode
+/// death as before the instruction was enabled.
+pub fn illegal_syscall() -> ! {
+    terminate(Status::Faulted { vector: 6, addr: 0, error: 0 })
+}
+
+/// Drop what is left of an ended process whose task slot is being reused.
+pub fn forget(pid: usize) {
+    with(pid, |p| *p = EMPTY);
 }
 
 /// Kill a process that is not running now (used when a test times out).
@@ -366,6 +378,10 @@ fn sigreturn(pid: usize, f: &mut TrapFrame) {
 
 /// Every trap taken in ring 3, with interrupts off, on the task's kernel stack.
 pub fn user_trap(f: &mut TrapFrame) {
+    if linux::is_current() {
+        linux::user_trap(f);
+        return;
+    }
     let pid = sched::current_id();
     match f.vector {
         32 => {

@@ -1,7 +1,7 @@
 # RunuX capability scorecard: 96.0% (48/50)
 
 - Environment: `gce`
-- Generated: 2026-12-19T16:10:59+00:00
+- Generated: 2026-12-19T19:11:06+00:00
 - Test run completed: yes
 - Target: 60% -> **MEETS** target
 

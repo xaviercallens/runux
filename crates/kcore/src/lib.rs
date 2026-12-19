@@ -18,3 +18,4 @@ pub mod workq;
 pub mod acpi;
 pub mod smp;
 pub mod virtio;
+pub mod linux;

@@ -128,6 +128,21 @@ impl Page {
         Ok(Self(addr))
     }
 
+    /// `N` frames, or none: a partial allocation is given back.
+    fn many<const N: usize>() -> Result<[Self; N], Error> {
+        let mut pages = [Self(0); N];
+        for i in 0..N {
+            match Self::new() {
+                Ok(page) => pages[i] = page,
+                Err(e) => {
+                    pages[..i].iter().for_each(|p| frames::free(p.0));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(pages)
+    }
+
     fn put<T: Copy>(&self, offset: usize, value: T) {
         assert!(offset + size_of::<T>() <= 4096 && offset % align_of::<T>() == 0);
         // SAFETY: in bounds and aligned (asserted) inside a frame this value
@@ -276,7 +291,7 @@ impl Device {
         if notify_at + 2 > self.notify.len {
             return Err(Error::NoQueue);
         }
-        let (desc, avail, used) = (Page::new()?, Page::new()?, Page::new()?);
+        let [desc, avail, used] = Page::many()?;
         // VIRTQ_AVAIL_F_NO_INTERRUPT: completions are polled.
         avail.put::<u16>(0, 1);
         for (reg, page) in [(0x20, desc), (0x28, avail), (0x30, used)] {
@@ -321,7 +336,7 @@ impl Block {
     pub fn open(a: PciAddress) -> Result<Self, Error> {
         let device = Device::open(a, 0)?;
         let queue = device.queue(0)?;
-        let (control, data) = (Page::new()?, Page::new()?);
+        let [control, data] = Page::many().inspect_err(|_| device.close(&[&queue], &[]))?;
         let low = device.config.read::<u32>(0);
         let capacity = u64::from(device.config.read::<u32>(4)) << 32 | u64::from(low);
         device.start();
@@ -425,13 +440,12 @@ impl Net {
     pub fn open(a: PciAddress) -> Result<Self, Error> {
         let device = Device::open(a, NET_MAC)?;
         let rx = device.queue(0)?;
-        let tx = device.queue(1)?;
+        let tx = device.queue(1).inspect_err(|_| device.close(&[&rx], &[]))?;
+        let pages: [Page; RX_BUFFERS + 1] = Page::many().inspect_err(|_| device.close(&[&rx, &tx], &[]))?;
         let mut buffers = [Page(0); RX_BUFFERS];
-        for b in &mut buffers {
-            *b = Page::new()?;
-        }
+        buffers.copy_from_slice(&pages[..RX_BUFFERS]);
         let mac = core::array::from_fn(|i| device.config.read::<u8>(i));
-        let mut net = Self { device, rx, tx, buffers, heads: [0; RX_BUFFERS], send_buffer: Page::new()?, mac };
+        let mut net = Self { device, rx, tx, buffers, heads: [0; RX_BUFFERS], send_buffer: pages[RX_BUFFERS], mac };
         net.device.start();
         for i in 0..RX_BUFFERS {
             net.post(i)?;

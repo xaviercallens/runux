@@ -28,6 +28,9 @@ runs a 50-item capability benchmark:
 - TSC, CMOS clock, kernel log ring
 - In-memory filesystem with directories and file descriptors
 - System calls through `int 0x80`
+- A subset of the Linux x86_64 system-call ABI through `syscall`, enough for a
+  static, freestanding Linux executable linked at the usual address
+  (`src/linux.rs`, `src/entry.rs`, `user/linux.c`; see below)
 - PCI configuration-space enumeration
 - Virtio block and network devices over split virtqueues (`src/virtio.rs`)
 - Ring 3: per-process address spaces, a TSS kernel stack per task, an ELF64
@@ -49,10 +52,35 @@ It runs under QEMU and on Google Compute Engine (UEFI VMs).
 | Rust vs C timing, six hot paths | within +20% per operation; [method and results](docs/PERFORMANCE.md) | `scripts/bench/perf.py` |
 | User mode, system calls, ELF loading, user fault isolation | Implemented for up to 7 concurrent programs | C40–C44 |
 | `fork` with copy-on-write, signals | Implemented, on CPU 0 | C45–C46 |
+| Linux x86_64 ABI subset | `user/linux.c` passes its 83 checks on Linux and on RunuX under QEMU; limits below | `[LINUX]` lines at boot (not part of the score) |
 | Software timers, work queue | Implemented | C25–C26 |
 | ACPI table parsing | RSDP, RSDT/XSDT, MADT only (no AML) | C50 |
 | Secondary CPUs | Up to 3 started and run posted jobs; no SMP scheduling, no TLB shootdown | C47 |
 | Virtio block and network | Polled virtio 1.x PCI drivers: sector read/write, one ARP exchange; no interrupts, no IP stack; no virtio-scsi or legacy-only devices (both fail on GCE e2-micro, measured: 48/50 there) | C48–C49 |
+
+## Linux programs
+
+Supported calls: `read`, `write`, `open`, `openat`, `close`, `fstat`, `lseek`,
+`mmap`, `munmap`, `pipe`, `pipe2`, `fork`, `execve`, `wait4`, `exit`,
+`exit_group`, `getpid`, `getppid`, `kill`, `rt_sigaction`, `rt_sigreturn`,
+`clock_gettime`, `sched_yield`. Anything else returns `ENOSYS`.
+[`LinuxAbi.lean`](specs/lean4/RunuxSpec/LinuxAbi.lean) specifies the rules; it
+is a model, not a proof about the Rust code.
+
+This runs small static programs, not Linux distributions. Known differences:
+
+- No dynamic linking, libc support (`arch_prctl`, `brk`, TLS), threads, vDSO,
+  directories listing, `unlink`, sockets or process groups. The executable is
+  embedded in the kernel and installed in the in-memory filesystem.
+- At most 7 processes, 16 descriptors each, 32 open files, 8 pipes of 4 KiB,
+  files of 64 KiB, a 128 KiB stack that does not grow, 128-byte paths.
+- `mmap` is private only (files are copied), without `MAP_FIXED` or
+  writable-and-executable pages. `wait4` refuses `rusage`.
+- Faults kill the process even if it has a handler for the signal; stop signals
+  are ignored.
+- Only the first GiB from 4 MiB and the second GiB are user space, and programs
+  run on CPU 0. NMIs have no separate stack, including between the last
+  instructions before `sysretq`.
 
 ## Repository layout
 
@@ -126,6 +154,9 @@ The timing gate depends on the host: with QEMU pinned to the hyperthread
 sibling of a busy core, `queue_2push_2pop` has measured more than 20% slower
 than C.
 
+Line coverage of the kernel by host and boot tests is 97.9% (3117/3185 lines);
+what that does and does not include is in [docs/COVERAGE.md](docs/COVERAGE.md).
+
 ## Known limitations
 
 - The scheduler, processes and paging run on CPU 0 only. Secondary CPUs only
@@ -134,7 +165,7 @@ than C.
 - Preemption is off by default; tests that need it turn it on.
 - At most 8 tasks (kernel threads and processes). The frame allocator manages only the first 1 GiB.
 - The heap is a 1 MiB first-fit list, so allocation time grows with fragmentation.
-- The filesystem lives in memory and is not wired to system calls.
+- The filesystem lives in memory only, with no directories.
 - `kernel_types` and `driver_pci_core` contain `#![allow(clippy::all, ...)]`.
   It should be removed and the warnings fixed.
 
@@ -147,3 +178,13 @@ include the command and its output when you report that something works. See
 ## License
 
 MIT License with Citation Requirement. See [LICENSE](LICENSE).
+
+## Comparison with Linux
+
+`scripts/bench/linux_compare.sh` runs one lmbench-style binary
+(`bench/user/lmbench_lite.c`; it is not lmbench) on RunuX and on a distribution
+Linux kernel under the same QEMU/KVM settings. Results, and what Linux does in
+each operation that RunuX does not, are in
+[docs/LINUX_COMPARISON.md](docs/LINUX_COMPARISON.md), with a single Compute Engine
+run in [docs/LINUX_COMPARISON_GCE.md](docs/LINUX_COMPARISON_GCE.md). RunuX runs the benchmark
+when its command line contains `lmbench`.

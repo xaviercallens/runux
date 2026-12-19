@@ -33,4 +33,6 @@ SECTIONS {
 
     /* First byte after the kernel image and its .bss (frame allocator base). */
     __kernel_end = .;
+    /* Linux programs are loaded from 4 MiB up (src/uspace.rs, LINUX_BASE). */
+    ASSERT(__kernel_end <= 4M, "kernel image reaches the Linux program area")
 }

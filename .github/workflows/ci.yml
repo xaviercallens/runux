@@ -42,6 +42,21 @@ jobs:
           python3 scripts/bench/score.py --log "$RUNNER_TEMP/bios.log" --env github-qemu-bios --target 60
           python3 scripts/bench/score.py --log "$RUNNER_TEMP/uefi.log" --env github-qemu-uefi --target 60
 
+  coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools-preview
+      - name: Install QEMU, firmware and disk tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools ovmf gdisk dosfstools binutils
+      - name: Line coverage gate (90%)
+        run: OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd scripts/bench/coverage.sh --min 90
+
   specs:
     runs-on: ubuntu-24.04
     steps:

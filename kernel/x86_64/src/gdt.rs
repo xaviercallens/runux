@@ -86,6 +86,8 @@ pub fn set_kernel_stack(top: u64) {
     // SAFETY: interrupts are off on a single core; `rsp` is inside the static
     // TSS but unaligned, hence the unaligned write through a raw pointer.
     unsafe { addr_of_mut!((*TSS.as_ptr()).rsp).cast::<u64>().write_unaligned(top) };
+    // `syscall` does not read the TSS; its entry stub loads this instead.
+    crate::entry::SYSCALL_KERNEL_RSP.store(top, core::sync::atomic::Ordering::Relaxed);
 }
 
 // enter_user(rip, rsp, arg0, arg1): drop to ring 3 with a clean register file.

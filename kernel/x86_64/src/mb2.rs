@@ -3,6 +3,7 @@ use core::ptr::{addr_of, read_volatile};
 
 pub const BOOTLOADER_MAGIC: u32 = 0x36D7_6289;
 const TAG_END: u32 = 0;
+const TAG_CMDLINE: u32 = 1;
 const TAG_BOOTLOADER_NAME: u32 = 2;
 const TAG_MEMORY_MAP: u32 = 6;
 const TAG_ACPI_OLD: u32 = 14;
@@ -86,9 +87,19 @@ pub fn for_each_region(mut f: impl FnMut(u64, u64, u32)) {
 
 /// Name of the bootloader (Multiboot2 tag 2), if present.
 pub fn bootloader_name() -> Option<&'static str> {
+    tag_string(TAG_BOOTLOADER_NAME)
+}
+
+/// The kernel command line (Multiboot2 tag 1), if present.
+pub fn command_line() -> Option<&'static str> {
+    tag_string(TAG_CMDLINE)
+}
+
+/// The string payload of the first tag of type `wanted`.
+fn tag_string(wanted: u32) -> Option<&'static str> {
     let mut name = None;
     for_each_tag(|ty, p| {
-        if ty != TAG_BOOTLOADER_NAME || name.is_some() {
+        if ty != wanted || name.is_some() {
             return;
         }
         let size = read_u32(p + 4) as usize;

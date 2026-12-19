@@ -145,3 +145,25 @@ pub fn enable_page_protection() {
         asm!("mov cr0, {}", in(reg) read_cr0() | (1 << 16), options(nostack));
     }
 }
+
+/// # Safety
+/// `msr` must exist on this CPU.
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    u64::from(hi) << 32 | u64::from(lo)
+}
+
+/// # Safety
+/// `msr` must exist on this CPU and `value` must be valid for it; the new value
+/// takes effect at once.
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags));
+}
+
+/// Open a one-instruction interrupt window, then mask again.
+pub fn irq_window() {
+    // SAFETY: only called after the IDT is installed, with no lock held; `sti`
+    // defers interrupts by one instruction, so `nop` is where they arrive.
+    unsafe { asm!("sti", "nop", "cli", options(nostack)) };
+}

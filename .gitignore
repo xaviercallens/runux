@@ -5,3 +5,4 @@ target/
 *.tar.gz
 .DS_Store
 specs/lean4/.lake/
+__pycache__/

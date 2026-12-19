@@ -14,11 +14,13 @@ mod acpi;
 mod bench;
 mod cpu;
 mod deferred;
+mod entry;
 mod frames;
 mod gdt;
 mod heap;
 mod idt;
 mod irq;
+mod linux;
 mod mb2;
 mod mem;
 mod paging;
@@ -32,7 +34,9 @@ mod testing;
 mod tests;
 mod tests_acpi;
 mod tests_deferred;
+mod tests_errors;
 mod tests_fork;
+mod tests_linux;
 mod tests_smp;
 mod tests_user;
 mod tests_v2;
@@ -189,6 +193,7 @@ pub extern "C" fn kmain() -> ! {
 
     cpu::enable_page_protection();
     gdt::install();
+    entry::install();
     heap::init();
     frames::init();
     idt::install();
@@ -197,6 +202,18 @@ pub extern "C" fn kmain() -> ! {
 
     let (_passed, _failed) = testing::run_all(tests::ALL);
     bench::run();
+    // A failure here fails the whole boot: the success line is never printed.
+    if !tests_linux::run_all() {
+        port::qemu_exit(0x11);
+    }
+    if !tests_errors::run_all() {
+        port::qemu_exit(0x11);
+    }
+    // Only on request: `multiboot2 <kernel> lmbench`.
+    let requested = mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "lmbench"));
+    if requested && !tests_linux::lmbench() {
+        port::qemu_exit(0x11);
+    }
     kprintln!("[SUCCESS] RunuX x86_64 kernel finished its test run");
     port::qemu_exit(0x00)
 }

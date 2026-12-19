@@ -1,0 +1,1274 @@
+// Linux x86_64 processes: the system calls, signals and faults of an unmodified
+// static executable. Rules mirror specs/lean4/RunuxSpec/LinuxAbi.lean; the
+// hardware-independent parts are in `kcore::linux`.
+//
+// A Linux process is a scheduler task whose kernel side always runs on the
+// kernel page tables: `user_trap` loads them on entry and the program's own on
+// return. Interrupts stay masked in the kernel, and only CPU 0 runs processes,
+// so no closure passed to `proc` or `io` can be re-entered.
+use crate::cpu::{self, irq_disable, irq_restore, irq_save};
+use crate::idt::TrapFrame;
+use crate::process::{self, Fpu, FPU_INIT};
+use crate::sync::Global;
+use crate::uspace::{self, AddressSpace, LoadError, LINUX_BASE, USER_TOP};
+use crate::{entry, frames, gdt, heap, irq, port, sched, serial, time};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use kcore::linux::{self as abi, err_ret, errno, Delivery, Fd, FdTable, Files, Pipe, SigAction, SigState};
+use kcore::ramfs::{FsError, RamFs, MAX_FILE};
+use kcore::{signal, usermem};
+
+const MAX_FILES: usize = 32;
+const MAX_PIPES: usize = 8;
+const CONSOLE: usize = 1024;
+const CHUNK: usize = 512;
+const PATH_MAX: usize = 128;
+/// Total bytes of `execve` argument and environment strings, and their number.
+const ARG_BYTES: usize = 1024;
+const ARG_COUNT: usize = 16;
+/// Files and directories the in-memory filesystem may hold.
+const MAX_NODES: usize = 32;
+const HEAP_HEADROOM: usize = 256 << 10;
+const MMAP_LO: u64 = 0x1000_0000;
+const MMAP_HI: u64 = 0x3000_0000;
+const MMAP_MAX: u64 = 64 << 20;
+const PAGE: u64 = frames::PAGE;
+
+type Sys = Result<u64, u64>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Free,
+    Running,
+    /// Ended, waiting for the parent; holds the `wait4` status.
+    Zombie(u32),
+}
+
+#[derive(Clone, Copy)]
+struct Proc {
+    state: State,
+    parent: Option<usize>,
+    space: Option<AddressSpace>,
+    fds: FdTable,
+    signals: SigState,
+    /// `wait4` status of the last process that left this slot.
+    last_status: u32,
+}
+
+const EMPTY: Proc = Proc {
+    state: State::Free,
+    parent: None,
+    space: None,
+    fds: FdTable::EMPTY,
+    signals: SigState::new(),
+    last_status: 0,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Console,
+    Null,
+    Zero,
+    /// A `RamFs` handle and the `open` flags.
+    File { handle: usize, flags: u64 },
+    PipeRead(usize),
+    PipeWrite(usize),
+}
+
+struct Io {
+    files: Files<Kind, MAX_FILES>,
+    pipes: [Pipe; MAX_PIPES],
+    fs: Option<RamFs>,
+    console: [u8; CONSOLE],
+    console_len: usize,
+}
+
+static TABLE: Global<[Proc; sched::MAX_TASKS]> = Global::new([EMPTY; sched::MAX_TASKS]);
+/// The registers a new task enters ring 3 with.
+static START: Global<[Option<(TrapFrame, Fpu)>; sched::MAX_TASKS]> = Global::new([None; sched::MAX_TASKS]);
+static IO: Global<Io> = Global::new(Io {
+    files: Files::new(),
+    pipes: [const { Pipe::new() }; MAX_PIPES],
+    fs: None,
+    console: [0; CONSOLE],
+    console_len: 0,
+});
+static TSC_PER_SECOND: AtomicU64 = AtomicU64::new(0);
+static TSC_BOOT: AtomicU64 = AtomicU64::new(0);
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// System calls served, by either entry.
+pub static SYSCALLS: AtomicU64 = AtomicU64::new(0);
+pub static PREEMPTIONS: AtomicU64 = AtomicU64::new(0);
+
+fn proc<R>(pid: usize, f: impl FnOnce(&mut Proc) -> R) -> R {
+    let flags = irq_save();
+    // SAFETY: interrupts are masked on the only CPU that runs processes; `f`
+    // does not yield or call `proc`, so this is the only reference.
+    let r = f(unsafe { &mut (*TABLE.as_ptr())[pid] });
+    irq_restore(flags);
+    r
+}
+
+fn io<R>(f: impl FnOnce(&mut Io) -> R) -> R {
+    let flags = irq_save();
+    // SAFETY: as in `proc`; `f` does not yield or call `io`.
+    let r = f(unsafe { &mut *IO.as_ptr() });
+    irq_restore(flags);
+    r
+}
+
+fn set_start(pid: usize, value: Option<(TrapFrame, Fpu)>) {
+    // SAFETY: interrupts are masked and only the new task reads its slot.
+    unsafe { (*START.as_ptr())[pid] = value };
+}
+
+/// Calibrate the clock. Call once before the first process.
+pub fn init() {
+    // A delay (port exits, a busy host) only lengthens an interval, so the
+    // shortest one is closest to 10 ms.
+    let mut shortest = u64::MAX;
+    for _ in 0..5 {
+        let start = cpu::rdtsc();
+        time::pit_wait_10ms();
+        shortest = shortest.min(cpu::rdtsc() - start);
+    }
+    TSC_PER_SECOND.store((shortest * 100).max(1), Ordering::Relaxed);
+    TSC_BOOT.store(cpu::rdtsc(), Ordering::Relaxed);
+    EPOCH.store(time::rtc_unix_seconds(), Ordering::Relaxed);
+}
+
+/// (seconds, nanoseconds) since `init`.
+fn monotonic() -> (u64, u64) {
+    let hz = TSC_PER_SECOND.load(Ordering::Relaxed).max(1);
+    let ticks = cpu::rdtsc().wrapping_sub(TSC_BOOT.load(Ordering::Relaxed));
+    let nanos = (u128::from(ticks % hz) * 1_000_000_000 / u128::from(hz)) as u64;
+    (ticks / hz, nanos)
+}
+
+/// Create the in-memory filesystem with `/tmp` and an executable at
+/// `/bin/name`. False if it does not fit.
+pub fn install(name: &str, program: &[u8]) -> bool {
+    io(|io| {
+        let fs = io.fs.get_or_insert_with(RamFs::new);
+        let _ = (fs.mkdir("/tmp"), fs.mkdir("/bin"));
+        let mut path = [0u8; PATH_MAX];
+        let full = [b"/bin/".as_slice(), name.as_bytes()];
+        let mut len = 0;
+        for part in full {
+            let Some(slot) = path.get_mut(len..len + part.len()) else {
+                return false;
+            };
+            slot.copy_from_slice(part);
+            len += part.len();
+        }
+        // Both parts are UTF-8.
+        let path = core::str::from_utf8(&path[..len]).unwrap_or("");
+        let _ = fs.create(path);
+        let Ok(h) = fs.open(path) else {
+            return false;
+        };
+        let written = fs.truncate(h).is_ok() && fs.write(h, program) == Ok(program.len());
+        fs.close(h).is_ok() && written
+    })
+}
+
+// ---- process life cycle ------------------------------------------------
+
+fn initial_frame(entry: u64, sp: u64) -> TrapFrame {
+    TrapFrame {
+        r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+        rbp: 0, rdi: 0, rsi: 0, rdx: 0, rcx: 0, rbx: 0, rax: 0,
+        vector: 0,
+        error: 0,
+        rip: entry,
+        cs: 0x23,
+        rflags: 0x202,
+        rsp: sp,
+        ss: 0x1B,
+    }
+}
+
+/// Discard the in-memory filesystem. False while a process holds a file.
+pub fn reset_fs() -> bool {
+    io(|io| {
+        let held = io.files.any(|k| matches!(k, Kind::File { .. }));
+        if !held {
+            io.fs = None;
+        }
+        !held
+    })
+}
+
+/// Start a static Linux executable with `args`; descriptors 0..=2 are the
+/// console. Returns Ok(None) when no task slot or file is free.
+pub fn spawn(elf: &[u8], args: &[&[u8]]) -> Result<Option<usize>, LoadError> {
+    let (space, entry, sp) = uspace::load_linux(elf, args, &[])?;
+    let flags = irq_save();
+    let pid = io(|io| io.files.open(Kind::Console)).and_then(|console| {
+        let pid = sched::spawn_in(start, sched::kernel_cr3());
+        if pid.is_none() {
+            io(|io| io.files.release(console));
+        }
+        pid.map(|pid| (pid, console))
+    });
+    match pid {
+        Some((pid, console)) => {
+            process::forget(pid);
+            let mut fds = FdTable::EMPTY;
+            for i in 0..3 {
+                if i > 0 {
+                    io(|io| io.files.retain(console));
+                }
+                fds.insert(Fd { file: console, cloexec: false });
+            }
+            set_start(pid, Some((initial_frame(entry, sp), FPU_INIT)));
+            proc(pid, |p| *p = Proc { state: State::Running, space: Some(space), fds, ..EMPTY });
+        }
+        None => space.destroy(),
+    }
+    irq_restore(flags);
+    Ok(pid.map(|p| p.0))
+}
+
+/// First code of a process's task: leave for ring 3.
+fn start() {
+    irq_disable();
+    let pid = sched::current_id();
+    // SAFETY: interrupts are off and only this task takes its slot.
+    let start = unsafe { (*START.as_ptr())[pid].take() };
+    let (Some((frame, fpu)), Some(space)) = (start, proc(pid, |p| p.space)) else {
+        return;
+    };
+    // SAFETY: the space maps the kernel image, which holds this code, stack,
+    // the GDT and `frame`.
+    unsafe { cpu::write_cr3(space.cr3()) };
+    // SAFETY: interrupts are off, this task's address space and kernel stack are
+    // loaded, and `frame` is a ring-3 frame.
+    unsafe { gdt::resume_user(&frame, fpu.0.as_ptr()) };
+}
+
+pub fn is_current() -> bool {
+    proc(sched::current_id(), |p| p.state == State::Running)
+}
+
+pub fn is_running(pid: usize) -> bool {
+    proc(pid, |p| p.state == State::Running)
+}
+
+/// `wait4` status of the last process that ran in slot `pid`.
+pub fn last_status(pid: usize) -> u32 {
+    proc(pid, |p| p.last_status)
+}
+
+/// What processes have written to the console since `clear_console`.
+pub fn console(out: &mut [u8]) -> usize {
+    io(|io| {
+        let n = out.len().min(io.console_len);
+        out[..n].copy_from_slice(&io.console[..n]);
+        n
+    })
+}
+
+pub fn clear_console() {
+    io(|io| io.console_len = 0);
+}
+
+/// Open-file descriptions in use.
+pub fn open_files() -> usize {
+    io(|io| io.files.count())
+}
+
+fn drop_file(file: usize) {
+    io(|io| {
+        if let Some(Kind::File { handle, .. }) = io.files.release(file) {
+            if let Some(fs) = io.fs.as_mut() {
+                let _ = fs.close(handle);
+            }
+        }
+    });
+}
+
+/// Close everything, free the address space, orphan the children and either
+/// become a zombie for the parent or free the slot. Returns true for a zombie.
+fn release(pid: usize, status: u32) -> bool {
+    let (fds, space, parent) = proc(pid, |p| {
+        p.last_status = status;
+        (core::mem::replace(&mut p.fds, FdTable::EMPTY), p.space.take(), p.parent)
+    });
+    fds.0.iter().flatten().for_each(|fd| drop_file(fd.file));
+    if let Some(space) = space {
+        space.destroy();
+    }
+    for child in 1..sched::MAX_TASKS {
+        let dead = proc(child, |c| {
+            if c.parent != Some(pid) || c.state == State::Free {
+                return false;
+            }
+            c.parent = None;
+            let dead = matches!(c.state, State::Zombie(_));
+            if dead {
+                c.state = State::Free;
+            }
+            dead
+        });
+        if dead {
+            sched::reap(child);
+        }
+    }
+    proc(pid, |p| p.state = parent.map_or(State::Free, |_| State::Zombie(status)));
+    if let Some(parent) = parent {
+        proc(parent, |p| p.signals.send(abi::SIGCHLD));
+    }
+    parent.is_some()
+}
+
+/// End the current process. Never returns; called with IF clear, on the kernel
+/// page tables.
+fn terminate(status: u32) -> ! {
+    if release(sched::current_id(), status) {
+        sched::exit_zombie()
+    } else {
+        sched::exit_current()
+    }
+}
+
+/// Kill every Linux process (used when a test ends or times out).
+pub fn abort_all() {
+    let flags = irq_save();
+    for pid in 1..sched::MAX_TASKS {
+        if is_running(pid) && pid != sched::current_id() {
+            proc(pid, |p| p.parent = None);
+            sched::cancel(pid, false);
+            release(pid, abi::signal_status(abi::SIGKILL));
+        }
+    }
+    irq_restore(flags);
+}
+
+// ---- traps -------------------------------------------------------------
+
+/// Every trap from ring 3, with interrupts off, on the task's kernel stack.
+/// Returns true if the frame may be resumed with `sysretq`.
+pub fn user_trap(f: &mut TrapFrame) -> bool {
+    // SAFETY: the kernel tables map the kernel image, this code and stack
+    // included, at the same addresses as the process's tables.
+    unsafe { cpu::write_cr3(sched::kernel_cr3()) };
+    let pid = sched::current_id();
+    match f.vector {
+        entry::VECTOR => system_call(pid, f),
+        // `int 0x80` is the 32-bit Linux ABI, which is not provided.
+        0x80 => f.rax = err_ret(errno::ENOSYS),
+        32 => {
+            irq::on_timer();
+            irq::eoi(32);
+            PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+            sched::on_tick(true);
+        }
+        33..=47 => irq::eoi(f.vector as u8),
+        14 if f.error & 3 == 3 && space(pid).break_cow(cpu::read_cr2()).is_some() => {}
+        2 | 8 | 18 => crate::idt::fatal(f),
+        0..=31 => {
+            // `int3` goes through a kernel-only gate, so from ring 3 it raises
+            // a protection fault naming vector 3: still a breakpoint to Linux.
+            let sig = match f.vector {
+                13 if f.error == (3 << 3 | 2) => abi::SIGTRAP,
+                0 | 16 | 19 => abi::SIGFPE,
+                1 | 3 => abi::SIGTRAP,
+                6 => abi::SIGILL,
+                _ => abi::SIGSEGV,
+            };
+            kprintln!("[INFO] linux pid {} signal {}: vector={} rip={:#x}", pid, sig, f.vector, f.rip);
+            terminate(abi::signal_status(sig));
+        }
+        _ => {
+            kprintln!("[PANIC] unexpected vector {} from ring 3", f.vector);
+            port::qemu_exit(0x11)
+        }
+    }
+    deliver(pid, f);
+    if !usermem::sys_return_ok(LINUX_BASE, USER_TOP, f.rip, f.rsp) {
+        kprintln!("[INFO] linux pid {} killed: bad return rip={:#x} rsp={:#x}", pid, f.rip, f.rsp);
+        terminate(abi::signal_status(abi::SIGSEGV));
+    }
+    // SAFETY: as in `start`; `execve` may have replaced the space.
+    unsafe { cpu::write_cr3(space(pid).cr3()) };
+    abi::sysret_ok(LINUX_BASE, USER_TOP, f.rip, f.rcx, f.rflags, f.r11)
+}
+
+fn space(pid: usize) -> AddressSpace {
+    match proc(pid, |p| p.space) {
+        Some(space) => space,
+        None => terminate(abi::signal_status(abi::SIGKILL)),
+    }
+}
+
+fn system_call(pid: usize, f: &mut TrapFrame) {
+    SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    let (nr, a) = (f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
+    let result = match nr {
+        0 => read(pid, a[0], a[1], a[2]),
+        1 => write(pid, a[0], a[1], a[2]),
+        2 => open(pid, a[0], a[1]),
+        3 => close(pid, a[0]),
+        5 => fstat(pid, a[0], a[1]),
+        8 => lseek(pid, a[0], a[1], a[2]),
+        9 => mmap(pid, a[1], a[2], a[3], a[4], a[5]),
+        11 => munmap(pid, a[0], a[1]),
+        13 => sigaction(pid, a[0], a[1], a[2], a[3]),
+        15 => {
+            sigreturn(pid, f);
+            return;
+        }
+        22 => pipe(pid, a[0], 0),
+        24 => {
+            sched::yield_now();
+            cpu::irq_window();
+            Ok(0)
+        }
+        39 => Ok(pid as u64),
+        57 => fork(pid, f),
+        59 => match execve(pid, a[0], a[1], a[2], f) {
+            Ok(()) => return,
+            Err(e) => Err(e),
+        },
+        60 | 231 => terminate(abi::exit_status(a[0])),
+        61 => wait4(pid, a[0], a[1], a[2], a[3]),
+        62 => kill(a[0], a[1]),
+        110 => Ok(proc(pid, |p| p.parent).unwrap_or(0) as u64),
+        228 => clock_gettime(pid, a[0], a[1]),
+        257 => openat(pid, a[0], a[1], a[2]),
+        293 => pipe(pid, a[0], a[1]),
+        _ => Err(errno::ENOSYS),
+    };
+    match result {
+        Ok(v) => f.rax = v,
+        Err(RESTART) => {
+            // Re-execute the two-byte `syscall` (rax still holds the number)
+            // after the handler, or report EINTR without SA_RESTART.
+            let restart = proc(pid, |p| p.signals.peek().is_some_and(|a| a.flags & abi::SA_RESTART != 0));
+            if restart {
+                f.rip -= 2;
+            } else {
+                f.rax = err_ret(errno::EINTR);
+            }
+        }
+        Err(e) => f.rax = err_ret(e),
+    }
+}
+
+/// Internal: a signal interrupted a blocked call. Not a Linux errno.
+const RESTART: u64 = 512;
+
+/// Give up the CPU while a call cannot progress.
+fn block(pid: usize) -> Result<(), u64> {
+    if proc(pid, |p| p.signals.kill_pending()) {
+        terminate(abi::signal_status(abi::SIGKILL));
+    }
+    if proc(pid, |p| p.signals.peek().is_some()) {
+        return Err(RESTART);
+    }
+    sched::yield_now();
+    // Lets the timer tick even when every task is blocked in the kernel.
+    cpu::irq_window();
+    Ok(())
+}
+
+// ---- files -------------------------------------------------------------
+
+const O_ACCMODE: u64 = 3;
+const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0o100;
+const O_EXCL: u64 = 0o200;
+const O_TRUNC: u64 = 0o1000;
+const O_APPEND: u64 = 0o2000;
+const O_CLOEXEC: u64 = 0o2000000;
+const AT_FDCWD: u32 = -100i32 as u32;
+
+fn fs_errno(e: FsError) -> u64 {
+    match e {
+        FsError::NotFound => errno::ENOENT,
+        FsError::Exists => errno::EEXIST,
+        FsError::NotDir => errno::ENOTDIR,
+        FsError::IsDir => errno::EISDIR,
+        FsError::BadFd => errno::EBADF,
+        FsError::NoSpace => errno::ENOSPC,
+        FsError::NotEmpty | FsError::Invalid => errno::EINVAL,
+    }
+}
+
+/// The description behind `fd`.
+fn lookup(pid: usize, fd: u64) -> Result<(usize, Kind), u64> {
+    let file = proc(pid, |p| p.fds.get(fd)).ok_or(errno::EBADF)?.file;
+    let kind = io(|io| io.files.get(file)).ok_or(errno::EBADF)?;
+    Ok((file, kind))
+}
+
+/// Copy the NUL-terminated string at `ptr` into `out`; returns its length.
+fn user_string(space: &AddressSpace, ptr: u64, out: &mut [u8]) -> Result<usize, u64> {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let at = ptr.checked_add(i as u64).ok_or(errno::EFAULT)?;
+        let mut b = [0];
+        space.copy_from_user(at, 1, &mut b).ok_or(errno::EFAULT)?;
+        if b[0] == 0 {
+            return Ok(i);
+        }
+        *slot = b[0];
+    }
+    Err(errno::ENAMETOOLONG)
+}
+
+/// The absolute form of the path at `ptr` (the working directory is `/`).
+fn user_path(pid: usize, ptr: u64, out: &mut [u8; PATH_MAX]) -> Result<&str, u64> {
+    let n = user_string(&space(pid), ptr, &mut out[1..])?;
+    if n == 0 {
+        return Err(errno::ENOENT);
+    }
+    out[0] = b'/';
+    let start = usize::from(out[1] == b'/');
+    core::str::from_utf8(&out[start..=n]).map_err(|_| errno::ENOENT)
+}
+
+fn add_fd(pid: usize, kind: Kind, cloexec: bool) -> Result<u64, u64> {
+    let file = io(|io| {
+        let file = io.files.open(kind);
+        if let (None, Kind::File { handle, .. }, Some(fs)) = (file, kind, io.fs.as_mut()) {
+            let _ = fs.close(handle);
+        }
+        file
+    })
+    .ok_or(errno::ENFILE)?;
+    match proc(pid, |p| p.fds.insert(Fd { file, cloexec })) {
+        Some(fd) => Ok(fd as u64),
+        None => {
+            drop_file(file);
+            Err(errno::EMFILE)
+        }
+    }
+}
+
+fn open(pid: usize, path: u64, flags: u64) -> Sys {
+    let mut buf = [0u8; PATH_MAX];
+    let path = user_path(pid, path, &mut buf)?;
+    if flags & O_ACCMODE == O_ACCMODE {
+        return Err(errno::EINVAL);
+    }
+    let kind = match path {
+        "/dev/null" => Kind::Null,
+        "/dev/zero" => Kind::Zero,
+        _ => io(|io| {
+            let fs = io.fs.get_or_insert_with(RamFs::new);
+            if flags & O_CREAT != 0 {
+                // A full store still opens the files it already has.
+                let full = fs.node_count() >= MAX_NODES || !heap_has(0);
+                let created = if full {
+                    match fs.open(path) {
+                        Ok(h) => fs.close(h).and(Err(FsError::Exists)),
+                        Err(FsError::NotFound) => Err(FsError::NoSpace),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    fs.create(path)
+                };
+                match created {
+                    Ok(()) => {}
+                    Err(FsError::Exists) if flags & O_EXCL == 0 => {}
+                    Err(e) => return Err(fs_errno(e)),
+                }
+            }
+            let handle = fs.open(path).map_err(fs_errno)?;
+            if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
+                fs.truncate(handle).map_err(fs_errno)?;
+            }
+            Ok(Kind::File { handle, flags })
+        })?,
+    };
+    add_fd(pid, kind, flags & O_CLOEXEC != 0)
+}
+
+/// Whether `extra` bytes of file data fit while leaving the rest of the kernel
+/// its share of the heap, which panics when exhausted.
+fn heap_has(extra: usize) -> bool {
+    heap::free_bytes() >= HEAP_HEADROOM + extra
+}
+
+fn openat(pid: usize, dir: u64, path: u64, flags: u64) -> Sys {
+    let mut first = [0];
+    space(pid).copy_from_user(path, 1, &mut first).ok_or(errno::EFAULT)?;
+    // No directory descriptors: only the working directory or absolute paths.
+    if dir as u32 != AT_FDCWD && first[0] != b'/' {
+        return Err(if lookup(pid, dir).is_ok() { errno::ENOTDIR } else { errno::EBADF });
+    }
+    open(pid, path, flags)
+}
+
+fn close(pid: usize, fd: u64) -> Sys {
+    let fd = proc(pid, |p| p.fds.remove(fd)).ok_or(errno::EBADF)?;
+    drop_file(fd.file);
+    Ok(0)
+}
+
+fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
+    let (_, kind) = lookup(pid, fd)?;
+    let space = space(pid);
+    let mut buf = [0u8; CHUNK];
+    let readable = match kind {
+        Kind::File { flags, .. } => flags & O_ACCMODE != O_WRONLY,
+        Kind::PipeWrite(_) => false,
+        _ => true,
+    };
+    if !readable {
+        return Err(errno::EBADF);
+    }
+    if !space.check(ptr, len, true) {
+        return Err(errno::EFAULT);
+    }
+    let mut done = 0;
+    match kind {
+        Kind::Console | Kind::Null => {}
+        Kind::Zero => {
+            while done < len {
+                let n = (len - done).min(CHUNK as u64);
+                if !space.copy_to_user(ptr + done, &buf[..n as usize]) {
+                    return Err(errno::EFAULT);
+                }
+                done += n;
+            }
+        }
+        Kind::File { handle, .. } => {
+            while done < len {
+                let want = (len - done).min(CHUNK as u64) as usize;
+                let n = io(|io| io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.read(handle, &mut buf[..want])))
+                    .map_err(fs_errno)?;
+                if n == 0 {
+                    break;
+                }
+                if !space.copy_to_user(ptr + done, &buf[..n]) {
+                    return Err(errno::EFAULT);
+                }
+                done += n as u64;
+            }
+        }
+        Kind::PipeRead(pipe) if len > 0 => loop {
+            while done < len {
+                let want = (len - done).min(CHUNK as u64) as usize;
+                let n = io(|io| io.pipes[pipe].read(&mut buf[..want]));
+                if n == 0 {
+                    break;
+                }
+                if !space.copy_to_user(ptr + done, &buf[..n]) {
+                    return Err(errno::EFAULT);
+                }
+                done += n as u64;
+            }
+            if done > 0 || !io(|io| io.files.any(|k| k == Kind::PipeWrite(pipe))) {
+                break;
+            }
+            block(pid)?;
+        },
+        Kind::PipeRead(_) | Kind::PipeWrite(_) => {}
+    }
+    Ok(done)
+}
+
+fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
+    let (_, kind) = lookup(pid, fd)?;
+    let space = space(pid);
+    let writable = match kind {
+        Kind::File { flags, .. } => matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR),
+        Kind::PipeRead(_) => false,
+        _ => true,
+    };
+    if !writable {
+        return Err(errno::EBADF);
+    }
+    if !space.check(ptr, len, false) {
+        return Err(errno::EFAULT);
+    }
+    let mut buf = [0u8; CHUNK];
+    let mut done = 0;
+    if matches!(kind, Kind::Null | Kind::Zero) {
+        return Ok(len);
+    }
+    if let Kind::File { handle, flags } = kind {
+        if flags & O_APPEND != 0 {
+            io(|io| {
+                let fs = io.fs.as_mut().ok_or(FsError::BadFd)?;
+                let size = fs.stat(handle)?.1;
+                fs.seek(handle, size)
+            })
+            .map_err(fs_errno)?;
+        }
+    }
+    while done < len {
+        let want = (len - done).min(CHUNK as u64) as usize;
+        space.copy_from_user(ptr + done, want as u64, &mut buf).ok_or(errno::EFAULT)?;
+        let chunk = &buf[..want];
+        let n = match kind {
+            Kind::Console => {
+                serial::write_bytes(chunk);
+                io(|io| {
+                    let n = chunk.len().min(CONSOLE - io.console_len);
+                    io.console[io.console_len..io.console_len + n].copy_from_slice(&chunk[..n]);
+                    io.console_len += n;
+                });
+                want
+            }
+            Kind::File { handle, .. } => {
+                // A growing `Vec` may briefly need both its old and new blocks.
+                if !heap_has(2 * MAX_FILE) {
+                    if done > 0 {
+                        break;
+                    }
+                    return Err(errno::ENOSPC);
+                }
+                match io(|io| io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.write(handle, chunk))) {
+                    Ok(n) => n,
+                    Err(e) if done == 0 => return Err(fs_errno(e)),
+                    Err(_) => break,
+                }
+            }
+            Kind::PipeWrite(pipe) => {
+                if !io(|io| io.files.any(|k| k == Kind::PipeRead(pipe))) {
+                    proc(pid, |p| p.signals.send(abi::SIGPIPE));
+                    return if done > 0 { Ok(done) } else { Err(errno::EPIPE) };
+                }
+                // Up to PIPE_BUF bytes go in as one piece.
+                let whole = len <= abi::PIPE_SIZE as u64;
+                let n = io(|io| {
+                    let p = &mut io.pipes[pipe];
+                    if whole && done == 0 && (p.space() as u64) < len {
+                        0
+                    } else {
+                        p.write(chunk)
+                    }
+                });
+                if n == 0 {
+                    match block(pid) {
+                        Ok(()) => continue,
+                        Err(e) if done == 0 => return Err(e),
+                        Err(_) => break,
+                    }
+                }
+                n
+            }
+            Kind::Null | Kind::Zero | Kind::PipeRead(_) => want,
+        };
+        done += n as u64;
+    }
+    Ok(done)
+}
+
+fn fstat(pid: usize, fd: u64, out: u64) -> Sys {
+    const FIFO: u32 = 0o010_000;
+    const CHARACTER: u32 = 0o020_000;
+    const REGULAR: u32 = 0o100_000;
+    let (file, kind) = lookup(pid, fd)?;
+    let (ino, size, mode) = match kind {
+        Kind::File { handle, .. } => {
+            let (ino, size, _) =
+                io(|io| io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.stat(handle))).map_err(fs_errno)?;
+            (ino, size, REGULAR | 0o644)
+        }
+        Kind::PipeRead(p) | Kind::PipeWrite(p) => (p, 0, FIFO | 0o600),
+        Kind::Console | Kind::Null | Kind::Zero => (file, 0, CHARACTER | 0o666),
+    };
+    // struct stat of x86_64: ino 8, nlink 16, mode 24, size 48, blksize 56,
+    // blocks 64; owner, device and times are zero.
+    let mut st = [0u8; 144];
+    st[8..16].copy_from_slice(&(ino as u64 + 1).to_le_bytes());
+    st[16..24].copy_from_slice(&1u64.to_le_bytes());
+    st[24..28].copy_from_slice(&mode.to_le_bytes());
+    st[48..56].copy_from_slice(&(size as u64).to_le_bytes());
+    st[56..64].copy_from_slice(&PAGE.to_le_bytes());
+    st[64..72].copy_from_slice(&(size as u64).div_ceil(512).to_le_bytes());
+    if space(pid).copy_to_user(out, &st) {
+        Ok(0)
+    } else {
+        Err(errno::EFAULT)
+    }
+}
+
+fn lseek(pid: usize, fd: u64, offset: u64, whence: u64) -> Sys {
+    let (_, kind) = lookup(pid, fd)?;
+    let handle = match kind {
+        Kind::File { handle, .. } => handle,
+        Kind::Null | Kind::Zero => return Ok(0),
+        _ => return Err(errno::ESPIPE),
+    };
+    io(|io| {
+        let fs = io.fs.as_mut().ok_or(errno::EBADF)?;
+        let (_, size, at) = fs.stat(handle).map_err(fs_errno)?;
+        let from = match whence {
+            0 => 0,
+            1 => at,
+            2 => size,
+            _ => return Err(errno::EINVAL),
+        };
+        let to = (from as i64).checked_add(offset as i64).and_then(|v| usize::try_from(v).ok());
+        let to = to.filter(|&v| v <= MAX_FILE).ok_or(errno::EINVAL)?;
+        fs.seek(handle, to).map_err(fs_errno)?;
+        Ok(to as u64)
+    })
+}
+
+fn pipe(pid: usize, out: u64, flags: u64) -> Sys {
+    let space = space(pid);
+    if flags & !O_CLOEXEC != 0 {
+        return Err(errno::EINVAL);
+    }
+    if !space.check(out, 8, true) {
+        return Err(errno::EFAULT);
+    }
+    let pipe = io(|io| {
+        let free = (0..MAX_PIPES).find(|&i| !io.files.any(|k| k == Kind::PipeRead(i) || k == Kind::PipeWrite(i)));
+        if let Some(i) = free {
+            io.pipes[i].clear();
+        }
+        free
+    })
+    .ok_or(errno::ENFILE)?;
+    let cloexec = flags & O_CLOEXEC != 0;
+    let r = add_fd(pid, Kind::PipeRead(pipe), cloexec)?;
+    let w = match add_fd(pid, Kind::PipeWrite(pipe), cloexec) {
+        Ok(w) => w,
+        Err(e) => {
+            close(pid, r)?;
+            return Err(e);
+        }
+    };
+    let mut fds = [0u8; 8];
+    fds[..4].copy_from_slice(&(r as u32).to_le_bytes());
+    fds[4..].copy_from_slice(&(w as u32).to_le_bytes());
+    if space.copy_to_user(out, &fds) {
+        Ok(0)
+    } else {
+        Err(errno::EFAULT)
+    }
+}
+
+// ---- memory ------------------------------------------------------------
+
+fn mmap(pid: usize, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Sys {
+    const PROT_WRITE: u64 = 2;
+    const PROT_EXEC: u64 = 4;
+    const MAP_PRIVATE: u64 = 2;
+    const MAP_TYPE: u64 = 3;
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    // Private mappings only; the address hint is ignored.
+    if len == 0 || offset % PAGE != 0 || flags & MAP_TYPE != MAP_PRIVATE || flags & MAP_FIXED != 0 || prot > 7 {
+        return Err(errno::EINVAL);
+    }
+    let (write, exec) = (prot & PROT_WRITE != 0, prot & PROT_EXEC != 0);
+    if write && exec {
+        return Err(errno::EACCES);
+    }
+    let handle = if flags & MAP_ANONYMOUS != 0 {
+        None
+    } else {
+        match lookup(pid, fd)?.1 {
+            Kind::File { handle, flags } if flags & O_ACCMODE != O_WRONLY => Some(handle),
+            Kind::File { .. } => return Err(errno::EACCES),
+            _ => return Err(errno::ENODEV),
+        }
+    };
+    if len > MMAP_MAX {
+        return Err(errno::ENOMEM);
+    }
+    let pages = len.div_ceil(PAGE);
+    let space = space(pid);
+    // A file is copied in before the protection is applied.
+    let fill = handle.is_some();
+    let start = space
+        .map_region(MMAP_LO, MMAP_HI, pages, fill || prot != 0, fill || write, !fill && exec)
+        .ok_or(errno::ENOMEM)?;
+    if let Some(handle) = handle {
+        if let Err(e) = map_file(&space, handle, start, len, offset) {
+            space.unmap(start, pages);
+            return Err(e);
+        }
+        for k in 0..pages {
+            space.protect(start + k * PAGE, prot != 0, write, exec);
+        }
+    }
+    Ok(start)
+}
+
+/// Copy a file's bytes into a fresh private mapping.
+fn map_file(space: &AddressSpace, handle: usize, start: u64, len: u64, offset: u64) -> Result<(), u64> {
+    let mut data = Vec::new();
+    io(|io| {
+        let fs = io.fs.as_mut().ok_or(errno::EBADF)?;
+        let (_, size, at) = fs.stat(handle).map_err(fs_errno)?;
+        let n = size.saturating_sub(offset as usize).min(len as usize);
+        if n > 0 {
+            data.try_reserve_exact(n).map_err(|_| errno::ENOMEM)?;
+            data.resize(n, 0);
+            fs.seek(handle, offset as usize).map_err(fs_errno)?;
+            fs.read(handle, &mut data).map_err(fs_errno)?;
+            fs.seek(handle, at).map_err(fs_errno)?;
+        }
+        Ok::<(), u64>(())
+    })?;
+    if space.copy_to_user(start, &data) {
+        Ok(())
+    } else {
+        Err(errno::EFAULT)
+    }
+}
+
+fn munmap(pid: usize, addr: u64, len: u64) -> Sys {
+    if addr % PAGE != 0 || len == 0 || !usermem::range_ok(LINUX_BASE, USER_TOP, addr, len) {
+        return Err(errno::EINVAL);
+    }
+    space(pid).unmap(addr, len.div_ceil(PAGE));
+    Ok(0)
+}
+
+// ---- processes ---------------------------------------------------------
+
+fn fork(pid: usize, f: &mut TrapFrame) -> Sys {
+    let parent = proc(pid, |p| *p);
+    let space = space(pid).fork().ok_or(errno::ENOMEM)?;
+    let Some(child) = sched::spawn_in(start, sched::kernel_cr3()) else {
+        space.destroy();
+        return Err(errno::EAGAIN);
+    };
+    process::forget(child);
+    let mut frame = *f;
+    frame.rax = 0;
+    // SAFETY: `trap_fpu` is the live FXSAVE area of this trap.
+    set_start(child, Some((frame, unsafe { *process::trap_fpu(f) })));
+    io(|io| parent.fds.0.iter().flatten().for_each(|fd| io.files.retain(fd.file)));
+    proc(child, |c| {
+        *c = Proc {
+            state: State::Running,
+            parent: Some(pid),
+            space: Some(space),
+            signals: parent.signals.forked(),
+            ..parent
+        }
+    });
+    Ok(child as u64)
+}
+
+/// The strings of a NULL-terminated pointer array, packed into `bytes`.
+fn user_strings(
+    space: &AddressSpace,
+    array: u64,
+    bytes: &mut [u8; ARG_BYTES],
+    used: &mut usize,
+    spans: &mut [(usize, usize); ARG_COUNT],
+) -> Result<usize, u64> {
+    let mut count = 0;
+    while array != 0 {
+        let at = array.checked_add(8 * count as u64).ok_or(errno::EFAULT)?;
+        let mut word = [0; 8];
+        space.copy_from_user(at, 8, &mut word).ok_or(errno::EFAULT)?;
+        let ptr = u64::from_le_bytes(word);
+        if ptr == 0 {
+            break;
+        }
+        let span = spans.get_mut(count).ok_or(errno::E2BIG)?;
+        let n = user_string(space, ptr, &mut bytes[*used..]).map_err(|e| {
+            if e == errno::ENAMETOOLONG {
+                errno::E2BIG
+            } else {
+                e
+            }
+        })?;
+        *span = (*used, n);
+        *used += n;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn read_program(path: &str) -> Result<Vec<u8>, u64> {
+    io(|io| {
+        let fs = io.fs.as_mut().ok_or(errno::ENOENT)?;
+        let handle = fs.open(path).map_err(fs_errno)?;
+        let data = (|| {
+            let size = fs.stat(handle)?.1;
+            let mut data = Vec::new();
+            data.try_reserve_exact(size).map_err(|_| FsError::NoSpace)?;
+            data.resize(size, 0);
+            fs.read(handle, &mut data)?;
+            Ok(data)
+        })();
+        fs.close(handle).map_err(fs_errno)?;
+        data.map_err(|e| if e == FsError::NoSpace { errno::ENOMEM } else { fs_errno(e) })
+    })
+}
+
+fn execve(pid: usize, path: u64, argv: u64, envp: u64, f: &mut TrapFrame) -> Result<(), u64> {
+    let old = space(pid);
+    let mut buf = [0u8; PATH_MAX];
+    let path = user_path(pid, path, &mut buf)?;
+    let mut bytes = [0u8; ARG_BYTES];
+    let mut used = 0;
+    let mut spans = [[(0, 0); ARG_COUNT]; 2];
+    let argc = user_strings(&old, argv, &mut bytes, &mut used, &mut spans[0])?;
+    let envc = user_strings(&old, envp, &mut bytes, &mut used, &mut spans[1])?;
+    let mut strings: [[&[u8]; ARG_COUNT]; 2] = [[&[]; ARG_COUNT]; 2];
+    for (list, spans) in strings.iter_mut().zip(&spans) {
+        for (s, &(at, n)) in list.iter_mut().zip(spans) {
+            *s = &bytes[at..at + n];
+        }
+    }
+    let program = read_program(path)?;
+    let (space, entry, sp) = uspace::load_linux(&program, &strings[0][..argc], &strings[1][..envc]).map_err(|e| {
+        match e {
+            LoadError::Elf(_) => errno::ENOEXEC,
+            LoadError::OutOfMemory => errno::ENOMEM,
+        }
+    })?;
+    // Past the point of no return.
+    old.destroy();
+    let closed = proc(pid, |p| {
+        p.space = Some(space);
+        p.signals.exec();
+        let mut closed = FdTable::EMPTY;
+        for (from, to) in p.fds.0.iter_mut().zip(closed.0.iter_mut()) {
+            if from.is_some_and(|fd| fd.cloexec) {
+                *to = from.take();
+            }
+        }
+        closed
+    });
+    closed.0.iter().flatten().for_each(|fd| drop_file(fd.file));
+    *f = TrapFrame { vector: f.vector, ..initial_frame(entry, sp) };
+    // SAFETY: the live FXSAVE area of this trap.
+    unsafe { *process::trap_fpu(f) = FPU_INIT };
+    Ok(())
+}
+
+fn wait4(pid: usize, target: u64, status_out: u64, options: u64, rusage: u64) -> Sys {
+    const WNOHANG: u64 = 1;
+    const WUNTRACED: u64 = 2;
+    let target = i64::from(target as i32);
+    // Resource usage is not accounted, so asking for it is refused.
+    if options & !(WNOHANG | WUNTRACED) != 0 || rusage != 0 {
+        return Err(errno::EINVAL);
+    }
+    let space = space(pid);
+    if status_out != 0 && !space.check(status_out, 4, true) {
+        return Err(errno::EFAULT);
+    }
+    loop {
+        let mut any = false;
+        let mut dead = None;
+        for child in 1..sched::MAX_TASKS {
+            // There are no process groups: 0 means any child.
+            if target != -1 && target != 0 && target != child as i64 {
+                continue;
+            }
+            let (parent, state) = proc(child, |c| (c.parent, c.state));
+            if parent == Some(pid) && state != State::Free {
+                any = true;
+                if let State::Zombie(status) = state {
+                    dead = Some((child, status));
+                    break;
+                }
+            }
+        }
+        if let Some((child, status)) = dead {
+            if status_out != 0 && !space.copy_to_user(status_out, &status.to_le_bytes()) {
+                return Err(errno::EFAULT);
+            }
+            proc(child, |c| {
+                c.state = State::Free;
+                c.parent = None;
+            });
+            sched::reap(child);
+            return Ok(child as u64);
+        }
+        if !any {
+            return Err(errno::ECHILD);
+        }
+        if options & WNOHANG != 0 {
+            return Ok(0);
+        }
+        block(pid)?;
+    }
+}
+
+fn kill(target: u64, sig: u64) -> Sys {
+    let target = i64::from(target as i32);
+    // No process groups.
+    if sig > abi::NSIG || target <= 0 {
+        return Err(errno::EINVAL);
+    }
+    if target >= sched::MAX_TASKS as i64 {
+        return Err(errno::ESRCH);
+    }
+    proc(target as usize, |p| match p.state {
+        State::Free => Err(errno::ESRCH),
+        State::Zombie(_) => Ok(0),
+        State::Running => {
+            p.signals.send(sig);
+            Ok(0)
+        }
+    })
+}
+
+fn clock_gettime(pid: usize, clock: u64, out: u64) -> Sys {
+    let (mut seconds, nanos) = monotonic();
+    match clock {
+        0 => seconds += EPOCH.load(Ordering::Relaxed),
+        1 | 4 | 7 => {}
+        _ => return Err(errno::EINVAL),
+    }
+    let mut ts = [0u8; 16];
+    ts[..8].copy_from_slice(&seconds.to_le_bytes());
+    ts[8..].copy_from_slice(&nanos.to_le_bytes());
+    if space(pid).copy_to_user(out, &ts) {
+        Ok(0)
+    } else {
+        Err(errno::EFAULT)
+    }
+}
+
+// ---- signals -----------------------------------------------------------
+
+fn words<const N: usize>(bytes: &[u8]) -> [u64; N] {
+    let mut out = [0; N];
+    for (chunk, word) in bytes.chunks_exact(8).zip(out.iter_mut()) {
+        let mut b = [0; 8];
+        b.copy_from_slice(chunk);
+        *word = u64::from_le_bytes(b);
+    }
+    out
+}
+
+fn sigaction(pid: usize, sig: u64, act: u64, old: u64, size: u64) -> Sys {
+    if size != 8 || !SigState::valid(sig) {
+        return Err(errno::EINVAL);
+    }
+    let space = space(pid);
+    let new = if act == 0 {
+        None
+    } else {
+        let mut b = [0; 32];
+        space.copy_from_user(act, 32, &mut b).ok_or(errno::EFAULT)?;
+        let [handler, flags, restorer, mask] = words(&b);
+        // x86_64 has no kernel trampoline: a handler needs SA_RESTORER.
+        if handler > abi::SIG_IGN && flags & abi::SA_RESTORER == 0 {
+            return Err(errno::EINVAL);
+        }
+        Some(SigAction { handler, flags, restorer, mask })
+    };
+    let was = proc(pid, |p| p.signals.action(sig));
+    if let Some(new) = new {
+        if !proc(pid, |p| p.signals.set_action(sig, new)) {
+            return Err(errno::EINVAL);
+        }
+    }
+    if old != 0 {
+        let mut b = [0u8; 32];
+        for (chunk, word) in b.chunks_exact_mut(8).zip([was.handler, was.flags, was.restorer, was.mask]) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        if !space.copy_to_user(old, &b) {
+            return Err(errno::EFAULT);
+        }
+    }
+    Ok(0)
+}
+
+// A signal frame on the user stack: restorer, ucontext, siginfo, then (64-byte
+// aligned) the FXSAVE image. Offsets in words of the x86_64 `ucontext`:
+// flags, link, stack (3), 16 general registers from word 5, rip, eflags,
+// segments, err, trapno, oldmask, cr2, fpstate, reserved (8), sigmask.
+const UC_WORDS: usize = 38;
+const UC_REGS: usize = 5;
+const UC_FPSTATE: usize = 28;
+const UC_SIGMASK: usize = 37;
+const SIGINFO: usize = 128;
+const SIGFRAME: usize = 8 + UC_WORDS * 8 + SIGINFO;
+
+/// r8..r15, rdi, rsi, rbp, rbx, rdx, rax, rcx, rsp, rip, eflags.
+fn context_registers(f: &mut TrapFrame) -> [&mut u64; 18] {
+    [
+        &mut f.r8, &mut f.r9, &mut f.r10, &mut f.r11, &mut f.r12, &mut f.r13, &mut f.r14,
+        &mut f.r15, &mut f.rdi, &mut f.rsi, &mut f.rbp, &mut f.rbx, &mut f.rdx, &mut f.rax,
+        &mut f.rcx, &mut f.rsp, &mut f.rip, &mut f.rflags,
+    ]
+}
+
+/// Act on pending signals before returning to the program.
+fn deliver(pid: usize, f: &mut TrapFrame) {
+    loop {
+        let old_mask = proc(pid, |p| p.signals.blocked);
+        let (sig, action) = match proc(pid, |p| p.signals.take()) {
+            None => return,
+            Some(Delivery::Terminate(sig)) => terminate(abi::signal_status(sig)),
+            Some(Delivery::Handle(sig, action)) => (sig, action),
+        };
+        // Below the red zone.
+        let fpu_at = f.rsp.saturating_sub(128 + 512) & !63;
+        let sp = (fpu_at.saturating_sub(SIGFRAME as u64) & !15).saturating_sub(8);
+        let mut frame = [0u8; SIGFRAME];
+        let mut saved = *f;
+        let mut uc = [0u64; UC_WORDS];
+        for (slot, reg) in uc[UC_REGS..].iter_mut().zip(context_registers(&mut saved)) {
+            *slot = *reg;
+        }
+        uc[UC_FPSTATE] = fpu_at;
+        uc[UC_SIGMASK] = old_mask;
+        frame[..8].copy_from_slice(&action.restorer.to_le_bytes());
+        for (chunk, word) in frame[8..].chunks_exact_mut(8).zip(uc) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        let info = 8 + UC_WORDS * 8;
+        frame[info..info + 4].copy_from_slice(&(sig as u32).to_le_bytes());
+        let space = space(pid);
+        // SAFETY: the live FXSAVE area of this trap.
+        let fpu = unsafe { *process::trap_fpu(f) };
+        let written = space.copy_to_user(fpu_at, &fpu.0) && space.copy_to_user(sp, &frame);
+        if !written || !usermem::sys_return_ok(LINUX_BASE, USER_TOP, action.handler, sp) {
+            terminate(abi::signal_status(abi::SIGSEGV));
+        }
+        f.rip = action.handler;
+        f.rsp = sp;
+        f.rdi = sig;
+        f.rsi = sp + info as u64;
+        f.rdx = sp + 8;
+        f.rax = 0;
+        f.rflags = signal::sanitize_rflags(0);
+        // SAFETY: as above.
+        unsafe { *process::trap_fpu(f) = FPU_INIT };
+    }
+}
+
+/// Restore the context saved by `deliver`. It is in user memory and may be
+/// forged: only general registers, flags, rip, rsp, the mask and a loadable FPU
+/// image are taken from it.
+fn sigreturn(pid: usize, f: &mut TrapFrame) {
+    let space = space(pid);
+    let mut bytes = [0u8; UC_WORDS * 8];
+    if space.copy_from_user(f.rsp, bytes.len() as u64, &mut bytes).is_none() {
+        terminate(abi::signal_status(abi::SIGSEGV));
+    }
+    let uc: [u64; UC_WORDS] = words(&bytes);
+    let mut fpu = FPU_INIT;
+    if uc[UC_FPSTATE] != 0 && space.copy_from_user(uc[UC_FPSTATE], 512, &mut fpu.0).is_none() {
+        terminate(abi::signal_status(abi::SIGSEGV));
+    }
+    // SAFETY: the live FXSAVE area of this trap, written by the CPU on entry.
+    let current = unsafe { *process::trap_fpu(f) };
+    let mxcsr = |image: &Fpu, at: usize| {
+        u32::from_le_bytes([image.0[at], image.0[at + 1], image.0[at + 2], image.0[at + 3]])
+    };
+    if !abi::mxcsr_ok(mxcsr(&current, 28), mxcsr(&fpu, 24)) {
+        terminate(abi::signal_status(abi::SIGSEGV));
+    }
+    for (reg, &value) in context_registers(f).into_iter().zip(&uc[UC_REGS..]) {
+        *reg = value;
+    }
+    f.rflags = signal::sanitize_rflags(f.rflags);
+    // SAFETY: as above; MXCSR has no reserved bit set, so FXRSTOR cannot fault.
+    unsafe { *process::trap_fpu(f) = fpu };
+    proc(pid, |p| p.signals.blocked = abi::blockable(uc[UC_SIGMASK]));
+}

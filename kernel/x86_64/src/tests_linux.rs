@@ -1,0 +1,265 @@
+// The Linux x86_64 ABI: user/linux.c, an ordinary static executable that also
+// runs on Linux, checks each call from ring 3. These tests run it and check
+// from outside how it ended and that nothing stayed allocated. They are not
+// part of the 50-item capability score; a failure fails the boot.
+use crate::process::{self, mode, Status};
+use crate::uspace::{self, AddressSpace, LINUX_BASE, USER_TOP};
+use crate::{cpu, frames, irq, linux, sched};
+use core::sync::atomic::Ordering;
+use crate::tests_errors::Hog;
+use kcore::linux::{exit_status, signal_status, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
+
+static LINUX_ELF: &[u8] = include_bytes!(env!("RUNUX_LINUX_ELF"));
+static LMBENCH_ELF: &[u8] = include_bytes!(env!("RUNUX_LMBENCH_ELF"));
+/// Timer ticks (100 Hz) before a program is given up on.
+const TIMEOUT: u64 = 3000;
+
+pub mod program {
+    /// The embedded test executable.
+    pub fn bytes() -> &'static [u8] {
+        super::LINUX_ELF
+    }
+}
+
+/// Run `/bin/lx` with one optional argument; returns its `wait4` status.
+fn run(mode: Option<&str>) -> Option<u32> {
+    let flags = cpu::irq_save();
+    let args: [&[u8]; 2] = [b"/bin/lx", mode.unwrap_or("").as_bytes()];
+    let argc = 1 + usize::from(mode.is_some());
+    let status = linux::spawn(LINUX_ELF, &args[..argc]).ok().flatten().and_then(|pid| {
+        let deadline = irq::ticks() + TIMEOUT;
+        while linux::is_running(pid) && irq::ticks() < deadline {
+            sched::yield_now();
+            cpu::irq_window();
+        }
+        let ended = !linux::is_running(pid);
+        linux::abort_all();
+        ended.then(|| linux::last_status(pid))
+    });
+    cpu::irq_restore(flags);
+    status
+}
+
+/// Run a mode and require its status, with every frame and file given back.
+fn ends(mode: Option<&str>, status: u32) -> bool {
+    let (free, files) = (frames::free_count(), linux::open_files());
+    let got = run(mode);
+    let clean = frames::free_count() == free && linux::open_files() == files;
+    if got != Some(status) || !clean {
+        kprintln!("[INFO] linux mode {:?}: status {:?}, leak-free {}", mode, got, clean);
+    }
+    got == Some(status) && clean
+}
+
+/// All the program's own checks: register and FPU preservation, errno values,
+/// files, pipes, fork, wait4, mmap, signals, execve and the clock.
+fn program_checks() -> bool {
+    let preemptions = linux::PREEMPTIONS.load(Ordering::Relaxed);
+    let calls = linux::SYSCALLS.load(Ordering::Relaxed);
+    linux::clear_console();
+    let ok = ends(None, exit_status(0));
+    let mut out = [0u8; 1024];
+    let n = linux::console(&mut out);
+    let summary = out[..n].windows(10).any(|w| w == b", failed 0");
+    // The pipe and null-call loops alone make more than 10,000 calls.
+    ok && summary
+        && linux::SYSCALLS.load(Ordering::Relaxed) - calls > 10_000
+        && linux::PREEMPTIONS.load(Ordering::Relaxed) > preemptions
+}
+
+/// Faults and forged signal frames end the program, never the kernel.
+fn hostile_programs() -> bool {
+    let segv = signal_status(SIGSEGV);
+    [
+        "segv",
+        "kernel-read",
+        "forge-rip",
+        "forge-kernel-rip",
+        "forge-flags",
+        "forge-mxcsr",
+        "bad-stack",
+    ]
+    .iter()
+    .all(|mode| ends(Some(mode), segv))
+}
+
+/// The page tables of a Linux process: the kernel image is supervisor-only, its
+/// addresses are refused, and unmapping and teardown return every frame.
+fn address_space() -> bool {
+    let free = frames::free_count();
+    let Ok((space, entry, sp)) = uspace::load_linux(LINUX_ELF, &[b"x"], &[]) else {
+        return false;
+    };
+    let inside = |s: &AddressSpace| {
+        let kernel = address_space as *const () as u64;
+        let mut argc = [0u8; 8];
+        let region = s.map_region(0x1000_0000, 0x1000_4000, 4, true, true, false);
+        let full = s.map_region(0x1000_0000, 0x1000_4000, 1, true, true, false).is_none();
+        s.unmap(0x1000_0000, 4);
+        kernel < LINUX_BASE
+            && entry >= LINUX_BASE
+            && sp % 16 == 0
+            && s.copy_from_user(sp, 8, &mut argc) == Some(8)
+            && u64::from_le_bytes(argc) == 1
+            && !s.check(kernel, 1, false)
+            && !s.check(LINUX_BASE - 1, 2, false)
+            && !s.check(USER_TOP - 1, 2, false)
+            && region == Some(0x1000_0000)
+            && full
+            && !s.check(0x1000_0000, 1, false)
+    };
+    let ok = inside(&space);
+    space.destroy();
+    ok && frames::free_count() == free
+}
+
+/// `syscall` is enabled, enters below the Linux program area and masks the
+/// flags of the specification.
+fn msrs() -> bool {
+    // SAFETY: EFER, LSTAR and FMASK exist on every long-mode CPU.
+    let (efer, lstar, fmask) = unsafe {
+        (cpu::rdmsr(0xC000_0080), cpu::rdmsr(0xC000_0082), cpu::rdmsr(0xC000_0084))
+    };
+    efer & 1 == 1 && lstar < LINUX_BASE && fmask == kcore::linux::FMASK && legacy_syscall_dies()
+}
+
+/// A program of the `int 0x80` interface that executes `syscall` is killed with
+/// an invalid-opcode fault, as before the instruction was enabled.
+fn legacy_syscall_dies() -> bool {
+    let flags = cpu::irq_save();
+    let pid = process::spawn(process::USER_ELF, mode::SYSCALL_INSN, 0).ok().flatten();
+    let ok = pid.is_some_and(|pid| {
+        let deadline = irq::ticks() + TIMEOUT;
+        while process::record(pid).status == Status::Running && irq::ticks() < deadline {
+            sched::yield_now();
+            cpu::irq_window();
+        }
+        let status = process::record(pid).status;
+        process::abort(pid);
+        status == Status::Faulted { vector: 6, addr: 0, error: 0 }
+    });
+    cpu::irq_restore(flags);
+    ok
+}
+
+/// Each fault ends the program with the signal Linux would send.
+fn faults() -> bool {
+    let segv = signal_status(SIGSEGV);
+    [
+        ("exit", exit_status(0)),
+        ("div0", signal_status(SIGFPE)),
+        ("ud2", signal_status(SIGILL)),
+        ("int3", signal_status(SIGTRAP)),
+        ("hlt", segv),
+        ("int81", segv),
+        ("write-code", segv),
+        ("bad-handler", segv),
+        ("sigreturn-no-stack", segv),
+        ("forge-fpstate", segv),
+    ]
+    .iter()
+    .fold(true, |ok, &(mode, status)| ends(Some(mode), status) && ok)
+}
+
+/// Every refusal and table limit, checked by the program itself.
+fn limits() -> bool {
+    ends(Some("limits"), exit_status(0))
+}
+
+/// The bounds of the in-memory filesystem. Its names are never removed, so it
+/// is discarded afterwards.
+fn filesystem_full() -> bool {
+    let heap = ends(Some("heap"), exit_status(0));
+    let names = ends(Some("names"), exit_status(0));
+    heap && names && linux::reset_fs() && linux::install("lx", LINUX_ELF)
+}
+
+/// Programs that run out of memory get an error, or SIGSEGV where no error can
+/// be returned, and everything is given back.
+fn out_of_memory() -> bool {
+    [
+        ("no-memory", exit_status(0)),
+        ("cow-kernel", exit_status(0)),
+        ("cow-fault", signal_status(SIGSEGV)),
+    ]
+    .iter()
+    .fold(true, |ok, &(mode, status)| {
+        let hog = Hog::leaving(200);
+        let got = ends(Some(mode), status);
+        hog.release();
+        got && ok
+    })
+}
+
+/// Refused installs and spawns change nothing.
+fn refusals() -> bool {
+    static LARGE: [u8; 65 * 1024] = [0; 65 * 1024];
+    let (free, files) = (frames::free_count(), linux::open_files());
+    let long = [b'n'; 130];
+    let installs = !linux::install(core::str::from_utf8(&long).unwrap_or(""), b"x")
+        && !linux::install("no/such/dir", b"x")
+        && !linux::install("large", &LARGE);
+    let not_elf = linux::spawn(b"not an executable", &[b"x"]).is_err();
+    // Fill the task table; the next spawn is refused and leaks nothing.
+    let flags = cpu::irq_save();
+    let mut started = 0;
+    while let Ok(Some(_)) = linux::spawn(LINUX_ELF, &[b"/bin/lx", b"exit"]) {
+        started += 1;
+    }
+    linux::abort_all();
+    cpu::irq_restore(flags);
+    installs && not_elf && started > 0 && frames::free_count() == free && linux::open_files() == files
+}
+
+pub fn run_all() -> bool {
+    linux::init();
+    if !linux::install("lx", LINUX_ELF) {
+        kprintln!("[LINUX] FAIL install");
+        return false;
+    }
+    let cases: [(&str, fn() -> bool); 9] = [
+        ("msrs", msrs),
+        ("address_space", address_space),
+        ("program_checks", program_checks),
+        ("hostile_programs", hostile_programs),
+        ("faults", faults),
+        ("refusals", refusals),
+        ("limits", limits),
+        ("out_of_memory", out_of_memory),
+        ("filesystem_full", filesystem_full),
+    ];
+    let mut passed = 0;
+    for (name, case) in cases {
+        let ok = case();
+        passed += usize::from(ok);
+        kprintln!("[LINUX] {} {}", if ok { "PASS" } else { "FAIL" }, name);
+    }
+    kprintln!("[LINUX] passed={} of {}", passed, cases.len());
+    passed == cases.len()
+}
+
+/// Run bench/user/lmbench_lite.c, which prints its own results. Its status is
+/// zero only if every operation's result check passed. The waiting thread
+/// sleeps, so it is not in the run queue while the processes are being timed.
+pub fn lmbench() -> bool {
+    // Ten minutes: it is slow without hardware virtualisation.
+    const DEADLINE: u64 = 60_000;
+    if !linux::install("lmb", LMBENCH_ELF) {
+        kprintln!("[LMBENCH] FAIL install");
+        return false;
+    }
+    let flags = cpu::irq_save();
+    let status = linux::spawn(LMBENCH_ELF, &[b"/bin/lmb"]).ok().flatten().and_then(|pid| {
+        let deadline = irq::ticks() + DEADLINE;
+        while linux::is_running(pid) && irq::ticks() < deadline {
+            sched::sleep(1);
+        }
+        let ended = !linux::is_running(pid);
+        linux::abort_all();
+        ended.then(|| linux::last_status(pid))
+    });
+    cpu::irq_restore(flags);
+    let ok = status == Some(exit_status(0));
+    kprintln!("[LMBENCH] {} status {:?}", if ok { "PASS" } else { "FAIL" }, status);
+    ok
+}

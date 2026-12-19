@@ -27,7 +27,9 @@ disk[7 * 512:8 * 512] = bytes((7 * i + 13) % 256 for i in range(512))
 open(sys.argv[1], "wb").write(disk)
 PY
 set +e
-timeout "$TIMEOUT" qemu-system-x86_64 \
+# Extra QEMU options (used by scripts/bench/coverage.py to trace execution).
+read -r -a QEMU_EXTRA <<< "${QEMU_EXTRA_ARGS:-}"
+timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_EXTRA[@]}" \
     -machine q35 -m 512 -smp 2 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
     -drive file="$DISK",format=raw,if=virtio \

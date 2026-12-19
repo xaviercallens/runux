@@ -7,6 +7,8 @@
 #   4. kernel on GCE (optional)  small VM, serial console       -> target/bench/gce.log
 #   5. score every log against the capability benchmark (docs/BENCHMARK.md)
 #   6. Rust vs C timing gate on the hardware runs (docs/PERFORMANCE.md)
+#   7. line coverage gate, 90%, of host and booted tests (docs/COVERAGE.md);
+#      it boots under instruction tracing and takes about ten minutes
 #
 # The loop passes when the primary environment (GCE if run, else UEFI QEMU)
 # scores at or above the target. Improvement happens between iterations: read
@@ -138,4 +140,12 @@ for env in kvm gce; do
         STATUS=1
     fi
 done
+
+step "7. line coverage gate (90%)"
+if OVMF_CODE="$OVMF_CODE" scripts/bench/coverage.sh --min 90 > "$BENCH_DIR/coverage.log" 2>&1; then
+    echo "coverage: PASS ($(grep '^line coverage:' "$BENCH_DIR/coverage.log"))"
+else
+    echo "coverage: FAIL (see $BENCH_DIR/coverage.log)"
+    STATUS=1
+fi
 exit "$STATUS"

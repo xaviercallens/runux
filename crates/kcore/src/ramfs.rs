@@ -13,7 +13,11 @@ pub enum FsError {
     NotEmpty,
     BadFd,
     Invalid,
+    NoSpace,
 }
+
+/// The largest file: the store lives in the small kernel heap.
+pub const MAX_FILE: usize = 64 * 1024;
 
 enum Node {
     Dir(BTreeMap<String, usize>),
@@ -41,6 +45,11 @@ impl RamFs {
         let mut nodes = Vec::new();
         nodes.push(Some(Node::Dir(BTreeMap::new())));
         Self { nodes, open: Vec::new() }
+    }
+
+    /// Nodes ever created, the root included.
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
     }
 
     fn lookup(&self, path: &str) -> Result<usize, FsError> {
@@ -129,6 +138,34 @@ impl RamFs {
         }
     }
 
+    fn handle(&mut self, fd: usize) -> Result<(&mut OpenFile, &mut Vec<u8>), FsError> {
+        let f = self.open.get_mut(fd).and_then(Option::as_mut).ok_or(FsError::BadFd)?;
+        match &mut self.nodes[f.inode] {
+            Some(Node::File(content)) => Ok((f, content)),
+            _ => Err(FsError::BadFd),
+        }
+    }
+
+    /// (inode, size, offset) of an open file.
+    pub fn stat(&mut self, fd: usize) -> Result<(usize, usize, usize), FsError> {
+        self.handle(fd).map(|(f, c)| (f.inode, c.len(), f.offset))
+    }
+
+    /// Move the offset; it may pass the end but not `MAX_FILE`.
+    pub fn seek(&mut self, fd: usize, offset: usize) -> Result<(), FsError> {
+        if offset > MAX_FILE {
+            return Err(FsError::Invalid);
+        }
+        self.handle(fd)?.0.offset = offset;
+        Ok(())
+    }
+
+    pub fn truncate(&mut self, fd: usize) -> Result<(), FsError> {
+        // Not `clear`: that would keep the file's memory allocated.
+        *self.handle(fd)?.1 = Vec::new();
+        Ok(())
+    }
+
     pub fn close(&mut self, fd: usize) -> Result<(), FsError> {
         self.open.get_mut(fd).and_then(Option::take).map(|_| ()).ok_or(FsError::BadFd)
     }
@@ -138,8 +175,10 @@ impl RamFs {
         let Some(Node::File(content)) = &mut self.nodes[f.inode] else {
             return Err(FsError::BadFd);
         };
-        let end = f.offset + data.len();
+        let end = f.offset.checked_add(data.len()).filter(|&e| e <= MAX_FILE);
+        let end = end.ok_or(FsError::NoSpace)?;
         if content.len() < end {
+            content.try_reserve(end - content.len()).map_err(|_| FsError::NoSpace)?;
             content.resize(end, 0);
         }
         content[f.offset..end].copy_from_slice(data);
@@ -180,6 +219,26 @@ mod tests {
         fs.close(r).unwrap();
         fs.remove("/a").unwrap();
         assert_eq!(fs.open("/a"), Err(FsError::NotFound));
+    }
+
+    #[test]
+    fn seek_truncate_and_size_limit() {
+        let mut fs = RamFs::new();
+        fs.create("/a").unwrap();
+        let fd = fs.open("/a").unwrap();
+        assert_eq!(fs.write(fd, b"abcdef"), Ok(6));
+        fs.seek(fd, 2).unwrap();
+        let mut b = [0; 2];
+        assert_eq!(fs.read(fd, &mut b), Ok(2));
+        assert_eq!((&b, fs.stat(fd).map(|s| (s.1, s.2))), (b"cd", Ok((6, 4))));
+        fs.seek(fd, MAX_FILE).unwrap();
+        assert_eq!(fs.write(fd, b"x"), Err(FsError::NoSpace));
+        assert_eq!(fs.seek(fd, MAX_FILE + 1), Err(FsError::Invalid));
+        fs.truncate(fd).unwrap();
+        assert_eq!(fs.stat(fd).map(|s| s.1), Ok(0));
+        fs.close(fd).unwrap();
+        assert_eq!(fs.stat(fd), Err(FsError::BadFd));
+        assert_eq!(fs.node_count(), 2);
     }
 
     #[test]

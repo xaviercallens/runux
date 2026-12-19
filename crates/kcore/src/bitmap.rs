@@ -58,6 +58,15 @@ impl<const WORDS: usize> Bitmap<WORDS> {
         None
     }
 
+    /// As `alloc`, starting at bit `from` rounded down to a word. Draining the
+    /// map this way costs one pass instead of one scan per frame.
+    pub fn alloc_from(&mut self, from: usize) -> Option<usize> {
+        let w = (from / 64..WORDS).find(|&w| self.words[w] != u64::MAX)?;
+        let i = w * 64 + (!self.words[w]).trailing_zeros() as usize;
+        self.reserve(i);
+        Some(i)
+    }
+
     /// Lowest run of `n` consecutive free frames.
     pub fn alloc_contiguous(&mut self, n: usize) -> Option<usize> {
         if n == 0 {
@@ -126,5 +135,18 @@ mod tests {
         assert_eq!(b.alloc_contiguous(100), None);
         assert_eq!(b.alloc_contiguous(0), None);
         assert_eq!(b.free_count(), 20 - 1 - 8);
+    }
+
+    #[test]
+    fn draining_from_a_position_takes_each_free_bit_once() {
+        let mut m = Bitmap::<2>::new();
+        for i in [3, 70, 71] {
+            m.release(i);
+        }
+        assert_eq!(m.alloc_from(64), Some(70));
+        assert_eq!(m.alloc_from(70), Some(71));
+        assert_eq!(m.alloc_from(71), None);
+        assert_eq!(m.alloc_from(1000), None);
+        assert_eq!((m.alloc_from(0), m.free_count()), (Some(3), 0));
     }
 }

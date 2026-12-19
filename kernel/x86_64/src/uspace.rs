@@ -17,6 +17,14 @@ const IMAGE_TOP: u64 = STACK_BOTTOM - PAGE;
 const PAGE: u64 = frames::PAGE;
 const USER_SLOT: usize = 1; // PDPT index of USER_BASE
 
+/// Lowest address of a Linux program: where `ld` puts a static executable. The
+/// kernel image lies below it (linker.ld asserts that).
+pub const LINUX_BASE: u64 = 0x40_0000;
+const LINUX_STACK_PAGES: u64 = 32;
+const LINUX_STACK_BOTTOM: u64 = USER_TOP - LINUX_STACK_PAGES * PAGE;
+/// Page-directory entries of the first GiB that stay kernel-only.
+const KERNEL_PDES: usize = (LINUX_BASE >> 21) as usize;
+
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
@@ -55,10 +63,36 @@ fn zeroed_frame() -> Option<u64> {
 pub struct AddressSpace {
     pml4: u64,
     pdpt: u64,
+    /// User space is [LINUX_BASE, USER_TOP) instead of [USER_BASE, USER_TOP).
+    /// Such a space shadows most of the identity map, so the kernel runs on its
+    /// own tables while it serves one.
+    linux: bool,
 }
 
 impl AddressSpace {
-    fn new() -> Option<Self> {
+    fn base(&self) -> u64 {
+        if self.linux {
+            LINUX_BASE
+        } else {
+            USER_BASE
+        }
+    }
+
+    /// The PDPT slots user space occupies.
+    fn slots(&self) -> core::ops::RangeInclusive<usize> {
+        usize::from(!self.linux)..=USER_SLOT
+    }
+
+    /// The first user entry of the page directory in `slot`.
+    fn first_pde(slot: usize) -> usize {
+        if slot == 0 {
+            KERNEL_PDES
+        } else {
+            0
+        }
+    }
+
+    fn new(linux: bool) -> Option<Self> {
         let pml4 = zeroed_frame()?;
         let Some(pdpt) = zeroed_frame() else {
             frames::free(pml4);
@@ -73,7 +107,20 @@ impl AddressSpace {
             }
         }
         set_entry(pml4, 0, pdpt | TABLE);
-        Some(Self { pml4, pdpt })
+        if linux {
+            let Some(pd) = zeroed_frame() else {
+                frames::free(pdpt);
+                frames::free(pml4);
+                return None;
+            };
+            // The kernel image stays mapped, supervisor-only, for trap entry.
+            let kernel_pd = entry(kernel_pdpt, 0) & ADDR_MASK;
+            for i in 0..KERNEL_PDES {
+                set_entry(pd, i, entry(kernel_pd, i));
+            }
+            set_entry(pdpt, 0, pd | TABLE);
+        }
+        Some(Self { pml4, pdpt, linux })
     }
 
     pub fn cr3(&self) -> u64 {
@@ -83,20 +130,22 @@ impl AddressSpace {
     /// Call `f` for every present user page as (vaddr, table, index); stops
     /// and returns false as soon as `f` does.
     fn for_each_page(&self, mut f: impl FnMut(u64, u64, usize) -> bool) -> bool {
-        let pd_entry = entry(self.pdpt, USER_SLOT);
-        if pd_entry & PRESENT == 0 {
-            return true;
-        }
-        let pd = pd_entry & ADDR_MASK;
-        for i in 0..512 {
-            if entry(pd, i) & PRESENT == 0 {
+        for slot in self.slots() {
+            let pd_entry = entry(self.pdpt, slot);
+            if pd_entry & PRESENT == 0 {
                 continue;
             }
-            let pt = entry(pd, i) & ADDR_MASK;
-            for k in 0..512 {
-                let vaddr = USER_BASE + ((i as u64) << 21) + ((k as u64) << 12);
-                if entry(pt, k) & PRESENT != 0 && !f(vaddr, pt, k) {
-                    return false;
+            let pd = pd_entry & ADDR_MASK;
+            for i in Self::first_pde(slot)..512 {
+                if entry(pd, i) & PRESENT == 0 {
+                    continue;
+                }
+                let pt = entry(pd, i) & ADDR_MASK;
+                for k in 0..512 {
+                    let vaddr = ((slot as u64) << 30) + ((i as u64) << 21) + ((k as u64) << 12);
+                    if entry(pt, k) & PRESENT != 0 && !f(vaddr, pt, k) {
+                        return false;
+                    }
                 }
             }
         }
@@ -106,7 +155,7 @@ impl AddressSpace {
     /// A copy-on-write duplicate. On failure nothing stays allocated and this
     /// space is unchanged.
     pub fn fork(&self) -> Option<AddressSpace> {
-        let child = AddressSpace::new()?;
+        let child = AddressSpace::new(self.linux)?;
         let built = self.for_each_page(|vaddr, table, i| {
             let e = entry(table, i);
             let Some((child_table, k)) = child.leaf(vaddr, true) else {
@@ -179,7 +228,7 @@ impl AddressSpace {
 
     /// The level-1 table and index for `vaddr`, allocating tables if asked.
     fn leaf(&self, vaddr: u64, create: bool) -> Option<(u64, usize)> {
-        if !(USER_BASE..USER_TOP).contains(&vaddr) {
+        if !(self.base()..USER_TOP).contains(&vaddr) {
             return None;
         }
         let mut table = self.pdpt;
@@ -200,12 +249,17 @@ impl AddressSpace {
 
     /// Map a new zeroed user page at `vaddr` and return its frame.
     fn map_new(&self, vaddr: u64, writable: bool, exec: bool) -> Option<u64> {
+        self.map_page(vaddr, USER, writable, exec)
+    }
+
+    /// As `map_new`; with `user` zero the page is reserved but inaccessible.
+    fn map_page(&self, vaddr: u64, user: u64, writable: bool, exec: bool) -> Option<u64> {
         let (table, i) = self.leaf(vaddr, true)?;
         if entry(table, i) & PRESENT != 0 {
             return None;
         }
         let frame = zeroed_frame()?;
-        let mut flags = PRESENT | USER;
+        let mut flags = PRESENT | user;
         if writable {
             flags |= WRITABLE;
         }
@@ -214,6 +268,65 @@ impl AddressSpace {
         }
         set_entry(table, i, frame | flags);
         Some(frame)
+    }
+
+    /// Map `pages` zeroed pages at the lowest unmapped run in `[lo, hi)`. An
+    /// inaccessible mapping has neither flag set and `access` false. Returns
+    /// None, with nothing mapped, when space or memory runs out.
+    pub fn map_region(&self, lo: u64, hi: u64, pages: u64, access: bool, writable: bool, exec: bool) -> Option<u64> {
+        let mut start = lo;
+        let mut at = lo;
+        while at < start + pages * PAGE {
+            if start + pages * PAGE > hi {
+                return None;
+            }
+            if self.lookup(at).is_some() {
+                start = at + PAGE;
+            }
+            at += PAGE;
+        }
+        for k in 0..pages {
+            let user = if access { USER } else { 0 };
+            if self.map_page(start + k * PAGE, user, writable, exec).is_none() {
+                self.unmap(start, k);
+                return None;
+            }
+        }
+        Some(start)
+    }
+
+    /// Unmap whatever is mapped in `pages` pages from `start`. Page tables are
+    /// kept until `destroy`. The space must not be loaded in CR3, or the caller
+    /// must reload it.
+    pub fn unmap(&self, start: u64, pages: u64) {
+        for k in 0..pages {
+            if let Some((table, i, e)) = self.lookup(start + k * PAGE) {
+                set_entry(table, i, 0);
+                frames::free(e & ADDR_MASK);
+            }
+        }
+    }
+
+    /// Change the permissions of a mapped, unshared page.
+    pub fn protect(&self, vaddr: u64, access: bool, writable: bool, exec: bool) {
+        if let Some((table, i, e)) = self.lookup(vaddr) {
+            let mut new = e & ADDR_MASK | PRESENT;
+            if access {
+                new |= USER;
+            }
+            if writable {
+                new |= WRITABLE;
+            }
+            if !exec {
+                new |= NO_EXECUTE;
+            }
+            set_entry(table, i, new);
+        }
+    }
+
+    /// Whether `[ptr, ptr + len)` lies in this space and may be accessed.
+    pub fn check(&self, ptr: u64, len: u64, write: bool) -> bool {
+        self.accessible(ptr, len, write)
     }
 
     /// The physical address a ring-3 access to `vaddr` would reach.
@@ -226,7 +339,7 @@ impl AddressSpace {
 
     /// Whether the whole of `[ptr, ptr + len)` may be accessed from ring 3.
     fn accessible(&self, ptr: u64, len: u64, write: bool) -> bool {
-        usermem::range_ok(USER_BASE, USER_TOP, ptr, len)
+        usermem::range_ok(self.base(), USER_TOP, ptr, len)
             && usermem::pages_ok(ptr, len, |page| {
                 self.translate(page, write).is_some() || (write && self.is_cow(page))
             })
@@ -239,11 +352,16 @@ impl AddressSpace {
             return None;
         }
         let n = out.len().min(len as usize);
-        for (k, byte) in out[..n].iter_mut().enumerate() {
-            let phys = self.translate(ptr + k as u64, false)?;
-            // SAFETY: `phys` is inside a frame owned by this address space,
-            // which is identity-mapped.
-            *byte = unsafe { read_volatile(phys as *const u8) };
+        let mut done = 0;
+        while done < n {
+            let at = ptr + done as u64;
+            let phys = self.translate(at, false)?;
+            let chunk = (n - done).min((PAGE - at % PAGE) as usize);
+            // SAFETY: `chunk` bytes from `phys` stay inside one frame owned by
+            // this address space, which is identity-mapped; `out` is a kernel
+            // buffer and cannot overlap it.
+            unsafe { core::ptr::copy_nonoverlapping(phys as *const u8, out[done..].as_mut_ptr(), chunk) };
+            done += chunk;
         }
         Some(n)
     }
@@ -260,13 +378,18 @@ impl AddressSpace {
         }) {
             return false;
         }
-        for (k, &byte) in data.iter().enumerate() {
-            let Some(phys) = self.translate(ptr + k as u64, true) else {
+        let mut done = 0;
+        while done < data.len() {
+            let at = ptr + done as u64;
+            let Some(phys) = self.translate(at, true) else {
                 return false;
             };
-            // SAFETY: a writable user page of this address space, reached
-            // through the identity map.
-            unsafe { write_volatile(phys as *mut u8, byte) };
+            let chunk = (data.len() - done).min((PAGE - at % PAGE) as usize);
+            // SAFETY: `chunk` bytes stay inside one writable user page of this
+            // address space, reached through the identity map; `data` is a
+            // kernel buffer and cannot overlap it.
+            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), phys as *mut u8, chunk) };
+            done += chunk;
         }
         true
     }
@@ -275,10 +398,13 @@ impl AddressSpace {
     /// not be loaded in CR3.
     pub fn destroy(self) {
         debug_assert!(cpu::read_cr3() != self.pml4);
-        let pd_entry = entry(self.pdpt, USER_SLOT);
-        if pd_entry & PRESENT != 0 {
+        for slot in self.slots() {
+            let pd_entry = entry(self.pdpt, slot);
+            if pd_entry & PRESENT == 0 {
+                continue;
+            }
             let pd = pd_entry & ADDR_MASK;
-            for i in 0..512 {
+            for i in Self::first_pde(slot)..512 {
                 if entry(pd, i) & PRESENT == 0 {
                     continue;
                 }
@@ -296,7 +422,7 @@ impl AddressSpace {
         frames::free(self.pml4);
     }
 
-    fn populate(&self, data: &[u8], image: &elf::Image) -> Option<()> {
+    fn populate(&self, data: &[u8], image: &elf::Image, stack_bottom: u64) -> Option<()> {
         for s in image.segments() {
             for page in s.first_page()..s.end_page() {
                 let start = page * PAGE;
@@ -318,8 +444,8 @@ impl AddressSpace {
                 }
             }
         }
-        for k in 0..STACK_PAGES {
-            self.map_new(STACK_BOTTOM + k * PAGE, true, false)?;
+        for page in (stack_bottom..USER_TOP).step_by(PAGE as usize) {
+            self.map_new(page, true, false)?;
         }
         Some(())
     }
@@ -329,10 +455,29 @@ impl AddressSpace {
 /// space and the entry point. Nothing stays allocated on failure.
 pub fn load(data: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
     let image = elf::parse(data, USER_BASE, IMAGE_TOP).map_err(LoadError::Elf)?;
-    let space = AddressSpace::new().ok_or(LoadError::OutOfMemory)?;
-    if space.populate(data, &image).is_none() {
+    let space = AddressSpace::new(false).ok_or(LoadError::OutOfMemory)?;
+    if space.populate(data, &image, STACK_BOTTOM).is_none() {
         space.destroy();
         return Err(LoadError::OutOfMemory);
     }
     Ok((space, image.entry))
+}
+
+/// Load a static Linux x86_64 executable with its initial stack. Returns the
+/// space, the entry point and the stack pointer.
+pub fn load_linux(data: &[u8], args: &[&[u8]], envs: &[&[u8]]) -> Result<(AddressSpace, u64, u64), LoadError> {
+    let image = elf::parse(data, LINUX_BASE, LINUX_STACK_BOTTOM - PAGE).map_err(LoadError::Elf)?;
+    let space = AddressSpace::new(true).ok_or(LoadError::OutOfMemory)?;
+    let mut top = [0u8; 2048];
+    let stack = space
+        .populate(data, &image, LINUX_STACK_BOTTOM)
+        .and_then(|()| kcore::linux::build_stack(args, envs, USER_TOP, &mut top))
+        .filter(|&(sp, used)| space.copy_to_user(sp, &top[top.len() - used..]));
+    match stack {
+        Some((sp, _)) => Ok((space, image.entry, sp)),
+        None => {
+            space.destroy();
+            Err(LoadError::OutOfMemory)
+        }
+    }
 }

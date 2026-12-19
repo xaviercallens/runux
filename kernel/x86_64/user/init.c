@@ -12,7 +12,8 @@ enum {
     HELLO, SYSCALLS, BAD_RETURN, POINTERS, PEEK, POKE, NULL_READ, WRITE_TEXT,
     EXEC_DATA, CLI, PORT_OUT, DIVIDE, UNDEFINED, BREAKPOINT, SOFT_IRQ,
     STACK_OVERFLOW, SPIN, FORK_COW, FORK_MANY, SIG_SELF, SIG_ASYNC, SIG_KILL,
-    SIG_DEFAULT, SIG_FORGE_RIP, SIG_FORGE_FLAGS
+    SIG_DEFAULT, SIG_FORGE_RIP, SIG_FORGE_FLAGS,
+    SYSCALL_INSN
 };
 
 static inline u64 syscall2(u64 nr, u64 a, u64 b)
@@ -394,6 +395,10 @@ __attribute__((noreturn)) static void run(u64 mode, u64 arg)
         forge(arg, 0x202);
     case SIG_FORGE_FLAGS:
         forge((u64)forged_target, 0x3000); /* IOPL 3, interrupts off */
+    case SYSCALL_INSN: /* the Linux entry is not for this interface */
+        __asm__ volatile("syscall" : : "a"((u64)SYS_GETPID) : "rcx", "r11", "memory");
+        code = 1; /* not reached */
+        break;
     }
     quit(code);
 }

@@ -77,6 +77,11 @@ pub fn alloc() -> Option<u64> {
     with_map(|m| m.alloc()).map(|i| i as u64 * PAGE)
 }
 
+/// The first free frame at or shortly below `addr`, or above it.
+pub fn alloc_from(addr: u64) -> Option<u64> {
+    with_map(|m| m.alloc_from((addr / PAGE) as usize)).map(|i| i as u64 * PAGE)
+}
+
 /// `n` physically contiguous frames; returns the first address.
 pub fn alloc_contiguous(n: usize) -> Option<u64> {
     with_map(|m| m.alloc_contiguous(n)).map(|i| i as u64 * PAGE)

@@ -20,6 +20,10 @@ fn main() {
     println!("cargo:rerun-if-changed=c/twins.c");
     println!("cargo:rerun-if-env-changed=CC");
     build_user_program(&cc, &out);
+    build_linux_program(&cc, &out, "user/linux.c", "linux.elf", "RUNUX_LINUX_ELF");
+    // The benchmark binary that also runs on Linux (scripts/bench/linux_compare.sh).
+    let bench = "../../bench/user/lmbench_lite.c";
+    build_linux_program(&cc, &out, bench, "lmbench_lite.elf", "RUNUX_LMBENCH_ELF");
 }
 
 /// Link user/init.c into a static ELF64 executable that the kernel embeds
@@ -39,4 +43,21 @@ fn build_user_program(cc: &str, out: &std::path::Path) {
     println!("cargo:rustc-env=RUNUX_USER_ELF={}", elf.display());
     println!("cargo:rerun-if-changed=user/init.c");
     println!("cargo:rerun-if-changed=user/user.ld");
+}
+
+/// Build `source` as an ordinary static, freestanding Linux executable, with
+/// the toolchain's default layout. The same file runs on Linux.
+fn build_linux_program(cc: &str, out: &std::path::Path, source: &str, name: &str, var: &str) {
+    let elf = out.join(name);
+    let status = Command::new(cc)
+        .args(["-O2", "-ffreestanding", "-fno-pie", "-no-pie", "-nostdlib", "-static"])
+        .args(["-fno-stack-protector", "-fno-tree-loop-distribute-patterns"])
+        .args(["-fno-asynchronous-unwind-tables", "-Wall", "-Werror", "-s", "-Wl,--build-id=none"])
+        .args([source, "-o"])
+        .arg(&elf)
+        .status()
+        .expect("failed to run the C compiler");
+    assert!(status.success(), "Linux test program build failed");
+    println!("cargo:rustc-env={var}={}", elf.display());
+    println!("cargo:rerun-if-changed={source}");
 }

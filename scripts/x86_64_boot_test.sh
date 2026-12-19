@@ -91,6 +91,12 @@ do
     fi
 done
 
+# QEMU provides every device, so nothing may be skipped here.
+if grep -qF "[ERRORS] SKIP" "$LOG"; then
+    echo "FAIL: a test was skipped under QEMU" >&2
+    FAIL=1
+fi
+
 if [ -n "${SERIAL_OUT:-}" ]; then cp "$LOG" "$SERIAL_OUT"; fi
 
 if [ "$EXIT_CODE" -ne 1 ]; then

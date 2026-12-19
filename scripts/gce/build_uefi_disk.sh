@@ -9,11 +9,12 @@
 # Needs no root: sgdisk, mkfs.vfat, mtools (mcopy), grub-mkstandalone, python3.
 #
 # Usage: scripts/gce/build_uefi_disk.sh <output-dir>
+# Environment: KERNEL (ELF to package), KERNEL_ARGS (command line, e.g. lmbench)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${1:?usage: build_uefi_disk.sh <output-dir>}"
-KERNEL="$REPO_ROOT/target/x86_64-unknown-none/release/x86_64_qemu_harness"
+KERNEL="${KERNEL:-$REPO_ROOT/target/x86_64-unknown-none/release/x86_64_qemu_harness}"
 DISK_MIB=64
 ESP_MIB=58
 
@@ -33,11 +34,16 @@ WORK="$OUT_DIR/work"
 mkdir -p "$WORK"
 
 # 1. GRUB EFI loader with an embedded config that finds the kernel on the ESP.
-cat > "$WORK/grub.cfg" <<'EOF'
+KERNEL_ARGS="${KERNEL_ARGS:-}"
+if [[ ! "$KERNEL_ARGS" =~ ^[A-Za-z0-9_=\ -]*$ ]]; then
+    echo "ERROR: unsupported characters in KERNEL_ARGS" >&2
+    exit 1
+fi
+cat > "$WORK/grub.cfg" <<EOF
 set timeout=0
 set default=0
 search --no-floppy --file --set=root /runux.elf
-multiboot2 /runux.elf
+multiboot2 /runux.elf $KERNEL_ARGS
 boot
 EOF
 grub-mkstandalone -O x86_64-efi -o "$WORK/BOOTX64.EFI" \

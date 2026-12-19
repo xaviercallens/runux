@@ -128,7 +128,60 @@ pub unsafe fn pci_enumerate<B: PciConfigBackend>(backend: &B, out: &mut [PciDevi
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    /// Every slot of the first `devices` device numbers answers; function 0
+    /// says whether the device has more than one function.
+    struct Fake {
+        devices: u8,
+        multi: bool,
+    }
+
+    impl PciConfigBackend for Fake {
+        unsafe fn read32(&self, bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+            match offset {
+                _ if bus != 0 || device >= self.devices || function == 5 => u32::MAX,
+                0x00 => u32::from(function) << 16 | 0x1234,
+                0x08 => 0x0203_0000,
+                _ => u32::from(self.multi) << 23 | 1 << 16,
+            }
+        }
+    }
+
+    fn scan(fake: &Fake) -> (usize, [PciDeviceInfo; MAX_ENUMERATED_DEVICES]) {
+        let blank = PciDeviceInfo {
+            address: PciAddress { bus: 0, device: 0, function: 0 },
+            vendor_id: 0,
+            device_id: 0,
+            class: 0,
+            subclass: 0,
+            header_type: 0,
+            multi_function: false,
+        };
+        let mut out = [blank; MAX_ENUMERATED_DEVICES];
+        // SAFETY: the fake backend touches no hardware.
+        let n = unsafe { pci_enumerate(fake, &mut out) };
+        (n, out)
+    }
+
+    #[test]
+    fn functions_are_probed_only_on_multi_function_devices() {
+        let (n, out) = scan(&Fake { devices: 2, multi: false });
+        assert_eq!(n, 2);
+        assert_eq!((out[1].address.device, out[1].address.function), (1, 0));
+        assert_eq!((out[0].vendor_id, out[0].class, out[0].subclass, out[0].header_type), (0x1234, 2, 3, 1));
+        // A hole at function 5 does not end the scan of the later functions.
+        let (n, out) = scan(&Fake { devices: 1, multi: true });
+        assert_eq!(n, 7);
+        assert_eq!((out[5].address.function, out[5].device_id, out[5].multi_function), (6, 6, true));
+    }
+
+    #[test]
+    fn the_result_buffer_is_never_overrun() {
+        let (n, out) = scan(&Fake { devices: 32, multi: true });
+        assert_eq!(n, MAX_ENUMERATED_DEVICES);
+        assert_ne!(out[MAX_ENUMERATED_DEVICES - 1].vendor_id, 0);
+    }
 }
