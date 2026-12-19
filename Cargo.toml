@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kernel_types",
+    "crates/driver_pci_core",
+    "crates/driver_pci_access",
+    "crates/driver_pci_probe",
+]
+
+[workspace.package]
+license = "MIT"

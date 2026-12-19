@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Unit and integration tests
+        run: cargo test --workspace
+
+  boot:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install QEMU and GRUB tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools
+      - name: Multiboot2 BIOS boot under QEMU
+        run: bash scripts/x86_64_boot_test.sh
+      - name: UEFI disk build and boot under QEMU+OVMF
+        run: |
+          sudo apt-get install -y ovmf gdisk dosfstools
+          bash scripts/gce/build_uefi_disk.sh "$RUNNER_TEMP/runux-uefi"
+          OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            bash scripts/gce/uefi_boot_test.sh "$RUNNER_TEMP/runux-uefi/work/disk.raw" --timeout 90
