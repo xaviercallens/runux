@@ -72,7 +72,6 @@ const GATE_KERNEL_INT: u8 = 0x8E; // present, DPL 0, 64-bit interrupt gate
 const GATE_USER_INT: u8 = 0xEE; // present, DPL 3 (callable from user mode)
 const VECTORS: usize = 256;
 const EXCEPTION_BREAKPOINT: u64 = 3;
-const EXCEPTION_PAGE_FAULT: u64 = 14;
 const VECTOR_TIMER: u64 = 32;
 const VECTOR_SYSCALL: u64 = 0x80;
 
@@ -80,6 +79,7 @@ static IDT: Global<[Gate; VECTORS]> = Global::new([Gate::EMPTY; VECTORS]);
 
 pub static BREAKPOINT_HITS: AtomicU64 = AtomicU64::new(0);
 static PROBE_ARMED: AtomicBool = AtomicBool::new(false);
+static LAST_FAULT_VECTOR: AtomicU64 = AtomicU64::new(0);
 static LAST_FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
 static LAST_FAULT_ERROR: AtomicU64 = AtomicU64::new(0);
 
@@ -132,9 +132,12 @@ isr_common:
     push r14
     push r15
     mov rbx, rsp            # callee-saved: keeps the frame pointer across the call
-    mov rdi, rsp            # first argument: &mut TrapFrame
     and rsp, -16
+    sub rsp, 512
+    fxsave64 [rsp]          # preempted code may have live SSE registers
+    mov rdi, rbx            # first argument: &mut TrapFrame
     call trap_dispatch
+    fxrstor64 [rsp]
     mov rsp, rbx
     pop r15
     pop r14
@@ -217,6 +220,26 @@ STUB_NOERR 128
 probe_read_u8:
     movzx eax, byte ptr [rdi]
     ret
+.global probe_write_u8
+probe_write_u8:
+    mov byte ptr [rdi], 0xC3
+    xor eax, eax
+    ret
+.global probe_exec
+probe_exec:
+    xor eax, eax
+    jmp rdi
+.global probe_div
+probe_div:
+    xor edx, edx
+    mov eax, 1
+    xor ecx, ecx
+    div ecx
+    ret
+.global probe_ud
+probe_ud:
+    ud2
+    ret
 .global probe_landing
 probe_landing:
     ret
@@ -229,6 +252,10 @@ extern "C" {
     fn isr_stub_128();
     fn probe_read_u8(addr: u64) -> u64;
     fn probe_landing();
+    fn probe_write_u8(addr: u64) -> u64;
+    fn probe_exec(addr: u64) -> u64;
+    fn probe_div() -> u64;
+    fn probe_ud() -> u64;
 }
 
 fn set_gate(vector: usize, handler: u64, attr: u8) {
@@ -265,15 +292,43 @@ pub fn install() {
     }
 }
 
-/// Arm the probe: the next page fault is recorded and resumed, not fatal.
-/// Returns the value `probe_read_u8` yields when the read faulted (0x100).
-pub fn probe_read(addr: u64) -> u64 {
+/// Run a probe routine with fault recovery armed. Returns 0x100 if it
+/// faulted; the vector, CR2 and error code are then available.
+fn armed(f: impl FnOnce() -> u64) -> u64 {
     PROBE_ARMED.store(true, Ordering::SeqCst);
-    // SAFETY: the address is only read by the probe routine. An unmapped
-    // address raises #PF, which the dispatcher resumes at `probe_landing`.
-    let value = unsafe { probe_read_u8(addr) };
+    let value = f();
     PROBE_ARMED.store(false, Ordering::SeqCst);
     value
+}
+
+pub fn probe_read(addr: u64) -> u64 {
+    // SAFETY: a fault is recovered at `probe_landing`.
+    armed(|| unsafe { probe_read_u8(addr) })
+}
+
+/// Writes a `ret` instruction byte to `addr`.
+pub fn probe_write(addr: u64) -> u64 {
+    // SAFETY: callers pass a scratch page or an address expected to fault.
+    armed(|| unsafe { probe_write_u8(addr) })
+}
+
+pub fn probe_execute(addr: u64) -> u64 {
+    // SAFETY: callers put a `ret` at `addr`, or expect the fetch to fault.
+    armed(|| unsafe { probe_exec(addr) })
+}
+
+pub fn probe_divide_by_zero() -> u64 {
+    // SAFETY: the #DE is recovered at `probe_landing`.
+    armed(|| unsafe { probe_div() })
+}
+
+pub fn probe_invalid_opcode() -> u64 {
+    // SAFETY: the #UD is recovered at `probe_landing`.
+    armed(|| unsafe { probe_ud() })
+}
+
+pub fn last_fault_vector() -> u64 {
+    LAST_FAULT_VECTOR.load(Ordering::SeqCst)
 }
 
 pub fn last_fault_addr() -> u64 {
@@ -293,7 +348,8 @@ pub extern "C" fn trap_dispatch(frame: *mut TrapFrame) {
         EXCEPTION_BREAKPOINT => {
             BREAKPOINT_HITS.fetch_add(1, Ordering::SeqCst);
         }
-        EXCEPTION_PAGE_FAULT if PROBE_ARMED.swap(false, Ordering::SeqCst) => {
+        0..=31 if PROBE_ARMED.swap(false, Ordering::SeqCst) => {
+            LAST_FAULT_VECTOR.store(f.vector, Ordering::SeqCst);
             LAST_FAULT_ADDR.store(cpu::read_cr2(), Ordering::SeqCst);
             LAST_FAULT_ERROR.store(f.error, Ordering::SeqCst);
             f.rip = probe_landing as usize as u64;
@@ -303,6 +359,7 @@ pub extern "C" fn trap_dispatch(frame: *mut TrapFrame) {
         VECTOR_TIMER => {
             irq::on_timer();
             irq::eoi(VECTOR_TIMER as u8);
+            crate::sched::on_tick();
         }
         32..=47 => irq::eoi(f.vector as u8),
         VECTOR_SYSCALL => {

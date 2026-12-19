@@ -1,9 +1,13 @@
 [build]
-target = "x86_64-unknown-linux-gnu"
+# Bare-metal target: no red zone, so interrupts may safely use the current stack.
+target = "x86_64-unknown-none"
 
-[target.x86_64-unknown-linux-gnu]
+[target.x86_64-unknown-none]
 linker = "rust-lld"
 rustflags = [
+    "-C", "relocation-model=static",
+    # Same branch alignment as the C twins (build.rs); see docs/PERFORMANCE.md.
+    "-C", "llvm-args=-x86-branches-within-32B-boundaries",
     "-C", "link-arg=-Tlinker.ld",
     "-C", "link-arg=--no-pie",
 ]

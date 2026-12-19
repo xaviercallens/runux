@@ -10,6 +10,7 @@ extern crate alloc;
 
 #[macro_use]
 mod serial;
+mod bench;
 mod cpu;
 mod frames;
 mod heap;
@@ -24,6 +25,8 @@ mod sync;
 mod syscall;
 mod testing;
 mod tests;
+mod tests_v2;
+mod time;
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
@@ -171,12 +174,15 @@ pub extern "C" fn kmain() -> ! {
     cpu::enable_sse();
     kprintln!("[INFO] RunuX x86_64 kernel: long mode, Multiboot2 handoff");
 
+    cpu::enable_page_protection();
+    heap::init();
     frames::init();
     idt::install();
     irq::init();
     sched::init();
 
     let (_passed, _failed) = testing::run_all(tests::ALL);
+    bench::run();
     kprintln!("[SUCCESS] RunuX x86_64 kernel finished its test run");
     port::qemu_exit(0x00)
 }

@@ -5,7 +5,8 @@ are small, verifiable changes.
 
 ## Before you open a pull request
 
-1. Run the library tests: `cargo test --workspace`.
+1. Run the library tests: `cargo test --workspace`. Kernel builds need
+   `rustup target add x86_64-unknown-none` and `gcc`.
 2. Run the BIOS boot test: `bash scripts/x86_64_boot_test.sh`.
 3. If you touch the boot path or the serial code, also run the UEFI boot test
    (see the README).

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/kcore",
     "crates/kernel_types",
     "crates/driver_pci_core",
     "crates/driver_pci_access",

@@ -13,7 +13,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${1:?usage: build_uefi_disk.sh <output-dir>}"
-KERNEL="$REPO_ROOT/target/x86_64-unknown-linux-gnu/release/x86_64_qemu_harness"
+KERNEL="$REPO_ROOT/target/x86_64-unknown-none/release/x86_64_qemu_harness"
 DISK_MIB=64
 ESP_MIB=58
 

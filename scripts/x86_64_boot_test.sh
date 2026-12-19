@@ -18,10 +18,10 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TIMEOUT=15
+TIMEOUT=90
 if [ "${1:-}" = "--timeout" ]; then TIMEOUT="$2"; fi
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
-KERNEL="$TARGET_DIR/x86_64-unknown-linux-gnu/release/x86_64_qemu_harness"
+KERNEL="$TARGET_DIR/x86_64-unknown-none/release/x86_64_qemu_harness"
 ISO_ROOT="$(mktemp -d)"
 ISO_PATH="$(mktemp --suffix=.iso)"
 LOG="$(mktemp)"
@@ -34,7 +34,7 @@ for tool in qemu-system-x86_64 grub-mkrescue; do
     fi
 done
 
-echo "[1/3] Building kernel/x86_64 (release, x86_64-unknown-linux-gnu)..."
+echo "[1/3] Building kernel/x86_64 (release, x86_64-unknown-none)..."
 (cd "$REPO_ROOT/kernel/x86_64" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release)
 
 echo "[2/3] Building Multiboot2 GRUB ISO..."
@@ -58,7 +58,8 @@ echo "[3/3] Booting under QEMU (GRUB -> Multiboot2 -> long mode -> RunuX), timeo
 QEMU_L_ARGS=()
 if [ -n "${QEMU_DATA_DIR:-}" ]; then QEMU_L_ARGS=(-L "$QEMU_DATA_DIR"); fi
 set +e
-timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_L_ARGS[@]}" \
+read -r -a QEMU_EXTRA <<< "${QEMU_EXTRA_ARGS:-}"
+timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_L_ARGS[@]}" "${QEMU_EXTRA[@]}" \
     -cdrom "$ISO_PATH" -nographic -vga none -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot \
     > "$LOG" 2>&1

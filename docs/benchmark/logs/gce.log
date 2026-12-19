@@ -28,6 +28,46 @@ WARNING: no console will be available to OS
 [CAP] C16 PASS heap_stress_1000_cycles
 [CAP] C17 PASS fpu_sse_enabled
 [CAP] C18 PASS bootloader_identity_tag
-[SUMMARY] total=18 passed=18 failed=0
+[CAP] C19 PASS preemptive_scheduling
+[CAP] C20 PASS timed_sleep
+[CAP] C21 PASS irq_safe_spinlock
+[CAP] C22 PASS blocking_mutex
+[CAP] C23 PASS counting_semaphore
+[CAP] C24 PASS message_channel_ipc
+[CAP] C25 TODO software_timers
+[CAP] C26 TODO workqueue_deferred
+[CAP] C27 PASS page_unmap_tlb
+[CAP] C28 PASS write_protect_fault
+[CAP] C29 PASS no_execute_fault
+[CAP] C30 PASS heap_coalescing
+[CAP] C31 PASS contiguous_frames
+[CAP] C32 PASS divide_error_recovery
+[CAP] C33 PASS invalid_opcode_recovery
+[CAP] C34 PASS tsc_clock
+[CAP] C35 PASS rtc_wall_clock
+[INFO] log-ring marker 24301
+[CAP] C36 PASS kernel_log_ring
+[CAP] C37 PASS ramfs_file_io
+[CAP] C38 PASS ramfs_directories
+[CAP] C39 PASS file_descriptor_table
+[CAP] C40 TODO user_mode_ring3
+[CAP] C41 TODO user_syscall_path
+[CAP] C42 TODO user_memory_protection
+[CAP] C43 TODO elf_loader
+[CAP] C44 TODO user_fault_isolation
+[CAP] C45 TODO fork_copy_on_write
+[CAP] C46 TODO signals
+[CAP] C47 TODO smp_secondary_cpu
+[CAP] C48 TODO virtio_block_io
+[CAP] C49 TODO virtio_net_io
+[CAP] C50 TODO acpi_table_parsing
+[SUMMARY] total=50 passed=37 failed=13
+[INFO] bench cpu: Intel(R) Xeon(R) CPU @ 2.20GHz
+[BENCH] frame_alloc_free c=1724493 c_lo=1716312 c_hi=1737542 rust=1082577 rust_lo=1080581 rust_hi=1085045
+[BENCH] heap_8alloc_8free c=145898 c_lo=145878 c_hi=147905 rust=149166 rust_lo=149155 rust_hi=151331
+[BENCH] queue_2push_2pop c=18774 c_lo=18765 c_hi=18797 rust=22033 rust_lo=22032 rust_hi=22053
+[BENCH] page_map_unmap c=828678 c_lo=827443 c_hi=833338 rust=781461 rust_lo=780685 rust_hi=783298
+[BENCH] mem_read_64k c=8620906 c_lo=8612125 c_hi=8726718 rust=7018750 rust_lo=6999656 rust_hi=7063687
+[BENCH] spinlock_lock_unlock c=35099 c_lo=35096 c_hi=35109 rust=35060 rust_lo=35055 rust_hi=35063
 [SUCCESS] RunuX x86_64 kernel finished its test run
 

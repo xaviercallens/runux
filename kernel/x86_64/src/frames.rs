@@ -1,125 +1,72 @@
-// Physical page-frame allocator: one bit per 4 KiB frame, built from the
-// Multiboot2 memory map. Covers the first 1 GiB, which the boot code
-// identity-maps. Frames below the kernel image (and below 1 MiB) stay reserved.
+// Physical page-frame allocator over the first 1 GiB (identity-mapped).
+// The bit bookkeeping lives in `kcore::bitmap`, which is unit-tested on the host.
 use crate::mb2;
 use crate::sync::Global;
+use kcore::bitmap::Bitmap;
 
 pub const PAGE: u64 = 4096;
-const MAX_FRAMES: usize = 1 << 18; // 1 GiB of 4 KiB frames
-const WORDS: usize = MAX_FRAMES / 64;
+const MAX_FRAMES: u64 = 1 << 18;
 const LOW_RESERVED: u64 = 0x10_0000;
 
-/// Bit set = frame in use. Starts fully used; `init` clears available frames.
-static BITMAP: Global<[u64; WORDS]> = Global::new([u64::MAX; WORDS]);
-static FREE_COUNT: Global<u64> = Global::new(0);
+static MAP: Global<Bitmap<4096>> = Global::new(Bitmap::new());
 
 extern "C" {
     static __kernel_end: u8;
 }
 
-const fn align_up(v: u64, a: u64) -> u64 {
-    (v + a - 1) & !(a - 1)
-}
-
-const fn align_down(v: u64, a: u64) -> u64 {
-    v & !(a - 1)
+fn with_map<R>(f: impl FnOnce(&mut Bitmap<4096>) -> R) -> R {
+    let flags = crate::cpu::irq_save();
+    // SAFETY: single-core with interrupts off, so this is the only reference.
+    let r = f(unsafe { &mut *MAP.as_ptr() });
+    crate::cpu::irq_restore(flags);
+    r
 }
 
 fn kernel_end() -> u64 {
-    // SAFETY: only the address of the linker-defined symbol is taken.
+    // SAFETY: only the address of the linker symbol is taken.
     unsafe { core::ptr::addr_of!(__kernel_end) as u64 }
 }
 
-/// Build the free map from the Multiboot2 memory map.
-///
-/// Reserved: everything below the kernel image and the Multiboot2 info block.
-/// The info block is ordinary RAM as far as the memory map is concerned, so
-/// without this reservation the allocator would hand its frames out and
-/// overwrite the bootloader's tags (found by capability C18).
+/// Free every available frame above the kernel image, then re-reserve the
+/// Multiboot2 info block so the bootloader's tags are not overwritten.
 pub fn init() {
-    let reserved_end = align_up(kernel_end(), PAGE).max(LOW_RESERVED);
+    let reserved_end = (kernel_end() + PAGE - 1).max(LOW_RESERVED) & !(PAGE - 1);
     mb2::for_each_region(|base, len, kind| {
         if kind != mb2::AVAILABLE {
             return;
         }
-        let start = align_up(base, PAGE);
-        let end = align_down(base.saturating_add(len), PAGE);
-        let mut addr = start;
+        let mut addr = (base + PAGE - 1) & !(PAGE - 1);
+        let end = base.saturating_add(len) & !(PAGE - 1);
         while addr < end {
-            let idx = (addr / PAGE) as usize;
-            if addr >= reserved_end && idx < MAX_FRAMES {
-                clear_bit(idx);
-                // SAFETY: single-core; no other reference to FREE_COUNT is live.
-                unsafe { *FREE_COUNT.as_ptr() += 1 };
+            if addr >= reserved_end && addr / PAGE < MAX_FRAMES {
+                with_map(|m| m.release((addr / PAGE) as usize));
             }
             addr += PAGE;
         }
     });
-
-    // Re-reserve the Multiboot2 info block (frames it touches stay in use).
     let info = mb2::info_addr();
-    let info_end = info + u64::from(mb2::total_size());
-    let mut addr = align_down(info, PAGE);
-    while addr < info_end {
-        let idx = (addr / PAGE) as usize;
-        if idx < MAX_FRAMES && !bit_is_set(idx) {
-            set_bit(idx);
-            // SAFETY: single-core counter update.
-            unsafe { *FREE_COUNT.as_ptr() -= 1 };
-        }
+    let mut addr = info & !(PAGE - 1);
+    while addr < info + u64::from(mb2::total_size()) {
+        with_map(|m| m.reserve((addr / PAGE) as usize));
         addr += PAGE;
     }
 }
 
-fn clear_bit(idx: usize) {
-    // SAFETY: single-core; no other reference into BITMAP is live here.
-    unsafe { (*BITMAP.as_ptr())[idx / 64] &= !(1u64 << (idx % 64)) };
-}
-
-fn set_bit(idx: usize) {
-    // SAFETY: single-core; no other reference into BITMAP is live here.
-    unsafe { (*BITMAP.as_ptr())[idx / 64] |= 1u64 << (idx % 64) };
-}
-
-fn bit_is_set(idx: usize) -> bool {
-    // SAFETY: single-core read of a bitmap word.
-    unsafe { (*BITMAP.as_ptr())[idx / 64] & (1u64 << (idx % 64)) != 0 }
-}
-
-/// Allocate the lowest free frame; returns its physical address.
 pub fn alloc() -> Option<u64> {
-    // SAFETY: single-core read of the bitmap.
-    let words = unsafe { &*BITMAP.as_ptr() };
-    for (wi, &word) in words.iter().enumerate() {
-        if word != u64::MAX {
-            let bit = (!word).trailing_zeros() as usize;
-            let idx = wi * 64 + bit;
-            set_bit(idx);
-            // SAFETY: single-core counter update.
-            unsafe { *FREE_COUNT.as_ptr() -= 1 };
-            return Some(idx as u64 * PAGE);
-        }
-    }
-    None
+    with_map(|m| m.alloc()).map(|i| i as u64 * PAGE)
 }
 
-/// Return a frame to the free pool. Ignores addresses that are not in use.
+/// `n` physically contiguous frames; returns the first address.
+pub fn alloc_contiguous(n: usize) -> Option<u64> {
+    with_map(|m| m.alloc_contiguous(n)).map(|i| i as u64 * PAGE)
+}
+
 pub fn free(addr: u64) {
-    let idx = (addr / PAGE) as usize;
-    if addr % PAGE != 0 || idx >= MAX_FRAMES || !bit_is_set(idx) {
-        return;
+    if addr % PAGE == 0 {
+        with_map(|m| m.release((addr / PAGE) as usize));
     }
-    clear_bit(idx);
-    // SAFETY: single-core counter update.
-    unsafe { *FREE_COUNT.as_ptr() += 1 };
 }
 
-pub fn free_count() -> u64 {
-    // SAFETY: single-core read of a counter.
-    unsafe { *FREE_COUNT.as_ptr() }
-}
-
-/// True if `addr` lies in a frame the allocator is allowed to hand out.
 pub fn is_managed(addr: u64) -> bool {
-    addr % PAGE == 0 && addr >= kernel_end() && (addr / PAGE) < MAX_FRAMES as u64
+    addr % PAGE == 0 && addr >= kernel_end() && addr / PAGE < MAX_FRAMES
 }

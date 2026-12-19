@@ -1,8 +1,9 @@
-// Interior-mutable global for single-core kernel state.
+// Kernel synchronisation primitives, plus an interior-mutable global for single-core kernel state.
 //
-// RunuX runs on one CPU and no code path reenters kernel state from an
-// interrupt handler that also touches it (the timer handler only bumps an
-// atomic counter). Callers of `as_ptr` must keep accesses non-overlapping.
+// RunuX runs on one CPU. The timer interrupt can preempt a thread and switch
+// to another, so state shared between threads must be accessed with interrupts
+// masked (`cpu::irq_save`). Callers of `as_ptr` must keep accesses
+// non-overlapping.
 use core::cell::UnsafeCell;
 
 pub struct Global<T>(UnsafeCell<T>);
@@ -17,5 +18,125 @@ impl<T> Global<T> {
 
     pub fn as_ptr(&self) -> *mut T {
         self.0.get()
+    }
+}
+
+use crate::cpu::{irq_restore, irq_save};
+use crate::sched;
+use core::sync::atomic::{AtomicBool, Ordering};
+use kcore::queue::Queue;
+
+/// Busy-wait lock that masks interrupts while held.
+pub struct SpinLock(AtomicBool);
+
+impl SpinLock {
+    pub const fn new() -> Self {
+        Self(AtomicBool::new(false))
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+        let flags = irq_save();
+        while self.0.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let r = f();
+        self.0.store(false, Ordering::Release);
+        irq_restore(flags);
+        r
+    }
+}
+
+/// Counting semaphore; `down` blocks the thread while the count is zero.
+pub struct Semaphore {
+    state: Global<(u32, u32)>, // (count, waiter bitmask)
+}
+
+impl Semaphore {
+    pub const fn new(count: u32) -> Self {
+        Self { state: Global::new((count, 0)) }
+    }
+
+    /// Returns true if the caller had to block.
+    pub fn down(&self) -> bool {
+        let flags = irq_save();
+        let mut blocked = false;
+        // SAFETY: interrupts are masked, and no reference is held across
+        // `block_current`.
+        unsafe {
+            while (*self.state.as_ptr()).0 == 0 {
+                (*self.state.as_ptr()).1 |= 1 << sched::current_id();
+                blocked = true;
+                sched::block_current();
+            }
+            (*self.state.as_ptr()).0 -= 1;
+        }
+        irq_restore(flags);
+        blocked
+    }
+
+    pub fn up(&self) {
+        let flags = irq_save();
+        // SAFETY: interrupts masked.
+        let waiters = unsafe {
+            (*self.state.as_ptr()).0 += 1;
+            core::mem::take(&mut (*self.state.as_ptr()).1)
+        };
+        for id in 0..sched::MAX_TASKS {
+            if waiters & (1 << id) != 0 {
+                sched::wake(id);
+            }
+        }
+        irq_restore(flags);
+    }
+}
+
+/// Sleeping lock: a binary semaphore.
+pub struct Mutex(Semaphore);
+
+impl Mutex {
+    pub const fn new() -> Self {
+        Self(Semaphore::new(1))
+    }
+
+    /// Returns true if the lock was contended.
+    pub fn lock(&self) -> bool {
+        self.0.down()
+    }
+
+    pub fn unlock(&self) {
+        self.0.up();
+    }
+}
+
+/// Bounded message channel; send blocks when full, recv when empty.
+pub struct Channel {
+    items: Semaphore,
+    space: Semaphore,
+    queue: Global<Queue<4>>,
+}
+
+impl Channel {
+    pub const fn new() -> Self {
+        Self { items: Semaphore::new(0), space: Semaphore::new(4), queue: Global::new(Queue::new()) }
+    }
+
+    pub fn send(&self, v: u64) -> bool {
+        let blocked = self.space.down();
+        let flags = irq_save();
+        // SAFETY: interrupts masked; `space` guarantees room.
+        unsafe { (*self.queue.as_ptr()).push(v) };
+        irq_restore(flags);
+        self.items.up();
+        blocked
+    }
+
+    pub fn recv(&self) -> Option<u64> {
+        self.items.down();
+        let flags = irq_save();
+        // SAFETY: interrupts masked.
+        let v = unsafe { (*self.queue.as_ptr()).pop() };
+        irq_restore(flags);
+        self.space.up();
+        v
     }
 }

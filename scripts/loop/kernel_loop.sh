@@ -6,6 +6,7 @@
 #   3. kernel UEFI boot + tests  QEMU + OVMF, GPT/ESP disk      -> target/bench/uefi.log
 #   4. kernel on GCE (optional)  small VM, serial console       -> target/bench/gce.log
 #   5. score every log against the capability benchmark (docs/BENCHMARK.md)
+#   6. Rust vs C timing gate on the hardware runs (docs/PERFORMANCE.md)
 #
 # The loop passes when the primary environment (GCE if run, else UEFI QEMU)
 # scores at or above the target. Improvement happens between iterations: read
@@ -39,6 +40,10 @@ SCORE_DIR="$REPO_ROOT/docs/benchmark"
 mkdir -p "$BENCH_DIR" "$SCORE_DIR"
 STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 STATUS=0
+# Only logs written by this run are scored; older ones are left in place.
+RUN_MARK="$BENCH_DIR/run-start"
+date > "$RUN_MARK"
+fresh() { [ -f "$1" ] && [ "$1" -nt "$RUN_MARK" ]; }
 
 step() { echo; echo "=== $* ==="; }
 
@@ -53,6 +58,13 @@ fi
 step "2. BIOS boot (QEMU, GRUB Multiboot2)"
 SERIAL_OUT="$BENCH_DIR/bios.log" bash scripts/x86_64_boot_test.sh > "$BENCH_DIR/bios-build.log" 2>&1
 echo "bios boot script exit: $? (log: $BENCH_DIR/bios.log)"
+
+if [ -w /dev/kvm ]; then
+    step "2b. BIOS boot under KVM (hardware virtualisation, for timings)"
+    QEMU_EXTRA_ARGS="-enable-kvm -cpu host" SERIAL_OUT="$BENCH_DIR/kvm.log" \
+        bash scripts/x86_64_boot_test.sh > "$BENCH_DIR/kvm-build.log" 2>&1
+    echo "kvm boot script exit: $? (log: $BENCH_DIR/kvm.log)"
+fi
 
 step "3. UEFI boot (QEMU + OVMF)"
 if [ -f "$OVMF_CODE" ]; then
@@ -79,9 +91,9 @@ fi
 
 step "5. score"
 PRIMARY=""
-for env in bios uefi gce; do
+for env in bios kvm uefi gce; do
     log="$BENCH_DIR/$env.log"
-    [ -f "$log" ] || continue
+    fresh "$log" || continue
     python3 scripts/bench/score.py --log "$log" --env "$env" --target "$TARGET" \
         --md "$SCORE_DIR/scorecard-$env.md" --json "$BENCH_DIR/$env.json" > /dev/null || true
     python3 -c "import json,sys; r=json.load(open('$BENCH_DIR/$env.json')); print(f\"{'$env':5s} {r['passed']}/{r['total']} = {r['percent']}%  completed={r['completed_run']}\")"
@@ -96,7 +108,7 @@ fi
 
 # The primary environment is the most realistic one that ran: GCE over UEFI QEMU over BIOS.
 for env in gce uefi bios; do
-    if [ -f "$BENCH_DIR/$env.log" ]; then PRIMARY="$env"; break; fi
+    if fresh "$BENCH_DIR/$env.log"; then PRIMARY="$env"; break; fi
 done
 cp "$SCORE_DIR/scorecard-$PRIMARY.md" "$SCORE_DIR/SCORECARD.md"
 echo
@@ -110,4 +122,20 @@ if [ "$PRIMARY_STATUS" -ne 0 ]; then
 else
     echo "LOOP: MEETS TARGET ($TARGET%) on $PRIMARY"
 fi
+if [ "$RUN_GCE" -eq 1 ] && ! fresh "$BENCH_DIR/gce.log"; then
+    echo "LOOP: GCE run requested but produced no log"
+    STATUS=1
+fi
+
+step "6. Rust vs C performance (hardware runs only; emulated timings are meaningless)"
+for env in kvm gce; do
+    fresh "$BENCH_DIR/$env.log" || continue
+    if python3 scripts/bench/perf.py --log "$BENCH_DIR/$env.log" --env "$env" \
+        --md "$SCORE_DIR/perf-$env.md" > /dev/null; then
+        echo "$env: PASS (every operation within 20% of C)"
+    else
+        echo "$env: FAIL (see docs/benchmark/perf-$env.md)"
+        STATUS=1
+    fi
+done
 exit "$STATUS"

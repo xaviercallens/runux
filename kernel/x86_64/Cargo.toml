@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+kcore = { path = "../../crates/kcore" }
 kernel_types = { path = "../../crates/kernel_types" }
 driver_pci_core = { path = "../../crates/driver_pci_core" }
 driver_pci_probe = { path = "../../crates/driver_pci_probe" }

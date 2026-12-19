@@ -88,3 +88,47 @@ pub fn enable_sse() {
         asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
     }
 }
+
+const RFLAGS_IF: u64 = 1 << 9;
+
+pub fn irq_enable() {
+    // SAFETY: only called after the IDT is installed.
+    unsafe { asm!("sti", options(nostack)) };
+}
+
+pub fn irq_disable() {
+    // SAFETY: masking interrupts has no memory effects.
+    unsafe { asm!("cli", options(nostack)) };
+}
+
+/// Disable interrupts and return the previous RFLAGS.
+pub fn irq_save() -> u64 {
+    let flags: u64;
+    // SAFETY: pushes and pops one word; then masks interrupts.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) };
+    flags
+}
+
+pub fn irq_restore(flags: u64) {
+    if flags & RFLAGS_IF != 0 {
+        irq_enable();
+    }
+}
+
+pub fn rdtsc() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: lfence orders the read; rdtsc only reads the counter.
+    unsafe { asm!("lfence", "rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    u64::from(hi) << 32 | u64::from(lo)
+}
+
+/// Enforce page protection: EFER.NXE (no-execute) and CR0.WP (read-only pages
+/// also apply to the kernel).
+pub fn enable_page_protection() {
+    // SAFETY: sets only NXE in EFER and WP in CR0; existing mappings are
+    // writable and executable, so none of them changes meaning.
+    unsafe {
+        asm!("rdmsr", "or eax, 0x800", "wrmsr", in("ecx") 0xC000_0080u32, out("eax") _, out("edx") _);
+        asm!("mov cr0, {}", in(reg) read_cr0() | (1 << 16), options(nostack));
+    }
+}

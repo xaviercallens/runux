@@ -5,7 +5,8 @@ use crate::{cpu, frames};
 use core::ptr::{read_volatile, write_volatile};
 
 const PRESENT: u64 = 1 << 0;
-const WRITABLE: u64 = 1 << 1;
+pub const WRITABLE: u64 = 1 << 1;
+pub const NO_EXECUTE: u64 = 1 << 63;
 const HUGE: u64 = 1 << 7;
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
@@ -13,6 +14,11 @@ const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 /// Returns false if the mapping cannot be made (no frames, or the walk hits
 /// a huge page). Fails rather than overwriting an existing mapping.
 pub fn map_4k(virt: u64, phys: u64) -> bool {
+    map_page(virt, phys, WRITABLE)
+}
+
+/// Like `map_4k`, with explicit leaf flags (`WRITABLE`, `NO_EXECUTE`).
+pub fn map_page(virt: u64, phys: u64, flags: u64) -> bool {
     let idx = [
         ((virt >> 39) & 0x1FF) as usize,
         ((virt >> 30) & 0x1FF) as usize,
@@ -32,7 +38,30 @@ pub fn map_4k(virt: u64, phys: u64) -> bool {
         if read_volatile(slot) & PRESENT != 0 {
             return false;
         }
-        write_volatile(slot, (phys & ADDR_MASK) | PRESENT | WRITABLE);
+        write_volatile(slot, (phys & ADDR_MASK) | PRESENT | flags);
+    }
+    cpu::invlpg(virt);
+    true
+}
+
+/// Remove a 4 KiB mapping made by `map_page` and flush its TLB entry.
+pub fn unmap_4k(virt: u64) -> bool {
+    let mut table = (cpu::read_cr3() & ADDR_MASK) as *mut u64;
+    for shift in [39, 30, 21] {
+        // SAFETY: page tables are identity-mapped.
+        let e = unsafe { read_volatile(table.add(((virt >> shift) & 0x1FF) as usize)) };
+        if e & PRESENT == 0 || e & HUGE != 0 {
+            return false;
+        }
+        table = (e & ADDR_MASK) as *mut u64;
+    }
+    // SAFETY: `table` is the level-1 table for `virt`.
+    unsafe {
+        let slot = table.add(((virt >> 12) & 0x1FF) as usize);
+        if read_volatile(slot) & PRESENT == 0 {
+            return false;
+        }
+        write_volatile(slot, 0);
     }
     cpu::invlpg(virt);
     true

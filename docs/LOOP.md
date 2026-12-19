@@ -44,6 +44,10 @@ Each iteration should stay within one capability. Changes that alter the
 catalogue or the pass criteria need a note in `BENCHMARK.md` and a matching
 update to `CATALOGUE` in `scripts/bench/score.py`, so scores stay comparable.
 
+On hardware runs (local KVM and GCE) the loop also runs
+`scripts/bench/perf.py` and fails if any operation is more than 20% slower in
+Rust than in its C twin. See [`PERFORMANCE.md`](PERFORMANCE.md).
+
 ## Rules for each iteration
 
 - Report only numbers from the scorer. Do not claim a capability works unless

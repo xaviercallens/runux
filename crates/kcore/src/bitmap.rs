@@ -1,0 +1,130 @@
+//! One bit per page frame; a set bit means "in use".
+
+pub struct Bitmap<const WORDS: usize> {
+    words: [u64; WORDS],
+    free: usize,
+}
+
+impl<const WORDS: usize> Default for Bitmap<WORDS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const WORDS: usize> Bitmap<WORDS> {
+    pub const BITS: usize = WORDS * 64;
+
+    /// Every frame starts in use; `release` makes frames available.
+    pub const fn new() -> Self {
+        Self { words: [u64::MAX; WORDS], free: 0 }
+    }
+
+    pub fn is_used(&self, i: usize) -> bool {
+        i >= Self::BITS || self.words[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    /// Mark a used frame free. Returns false for double free or out of range.
+    pub fn release(&mut self, i: usize) -> bool {
+        if i >= Self::BITS || !self.is_used(i) {
+            return false;
+        }
+        self.words[i / 64] &= !(1 << (i % 64));
+        self.free += 1;
+        true
+    }
+
+    /// Mark a free frame used. Returns false if it was not free.
+    pub fn reserve(&mut self, i: usize) -> bool {
+        if self.is_used(i) {
+            return false;
+        }
+        self.words[i / 64] |= 1 << (i % 64);
+        self.free -= 1;
+        true
+    }
+
+    /// Lowest free frame.
+    pub fn alloc(&mut self) -> Option<usize> {
+        let mut w = 0;
+        while w < WORDS {
+            let word = self.words[w];
+            if word != u64::MAX {
+                let i = w * 64 + (!word).trailing_zeros() as usize;
+                self.reserve(i);
+                return Some(i);
+            }
+            w += 1;
+        }
+        None
+    }
+
+    /// Lowest run of `n` consecutive free frames.
+    pub fn alloc_contiguous(&mut self, n: usize) -> Option<usize> {
+        if n == 0 {
+            return None;
+        }
+        let mut run = 0;
+        for i in 0..Self::BITS {
+            run = if self.is_used(i) { 0 } else { run + 1 };
+            if run == n {
+                let start = i + 1 - n;
+                for k in start..=i {
+                    self.reserve(k);
+                }
+                return Some(start);
+            }
+        }
+        None
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.free
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_free(range: core::ops::Range<usize>) -> Bitmap<4> {
+        let mut b = Bitmap::new();
+        for i in range {
+            assert!(b.release(i));
+        }
+        b
+    }
+
+    #[test]
+    fn starts_fully_used() {
+        let mut b: Bitmap<4> = Bitmap::new();
+        assert_eq!(b.alloc(), None);
+        assert_eq!(b.free_count(), 0);
+    }
+
+    #[test]
+    fn allocates_lowest_first_and_reuses() {
+        let mut b = with_free(10..20);
+        assert_eq!(b.alloc(), Some(10));
+        assert_eq!(b.alloc(), Some(11));
+        assert!(b.release(10));
+        assert_eq!(b.alloc(), Some(10));
+    }
+
+    #[test]
+    fn rejects_double_free_and_out_of_range() {
+        let mut b = with_free(0..1);
+        assert!(!b.release(0));
+        assert!(!b.release(Bitmap::<4>::BITS));
+        assert!(b.is_used(Bitmap::<4>::BITS));
+    }
+
+    #[test]
+    fn contiguous_skips_holes_and_crosses_words() {
+        let mut b = with_free(60..80);
+        assert!(b.reserve(62));
+        assert_eq!(b.alloc_contiguous(8), Some(63));
+        assert_eq!(b.alloc_contiguous(100), None);
+        assert_eq!(b.alloc_contiguous(0), None);
+        assert_eq!(b.free_count(), 20 - 1 - 8);
+    }
+}

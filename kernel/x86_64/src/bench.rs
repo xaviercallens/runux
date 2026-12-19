@@ -1,0 +1,246 @@
+// Like-for-like timing of Rust hot paths against their C twins (c/twins.c),
+// in the same boot, on the same CPU, with interrupts off. See
+// docs/PERFORMANCE.md. Output, one line per operation (milli-cycles per op):
+//   [BENCH] name c=MED c_lo=.. c_hi=.. rust=MED rust_lo=.. rust_hi=..
+use crate::sync::{Global, SpinLock};
+use crate::{cpu, frames, paging};
+use core::hint::black_box;
+use kcore::{bitmap::Bitmap, heap::Heap, queue::Queue};
+
+const SAMPLES: usize = 31;
+const ARENA: usize = 64 * 1024;
+
+extern "C" {
+    fn c_bitmap_init(first_free: usize);
+    fn c_bitmap_round(n: u64) -> u64;
+    fn c_heap_init(start: *mut u8, size: usize);
+    fn c_heap_round(n: u64) -> u64;
+    fn c_queue_round(n: u64) -> u64;
+    fn c_paging_round(n: u64, virt: u64, phys: u64) -> u64;
+    fn c_sum(buf: *const u64, words: usize) -> u64;
+    fn c_spinlock_round(n: u64, counter: *mut u64) -> u64;
+}
+
+#[repr(C, align(16))]
+struct Buf([u64; ARENA / 8]);
+
+static C_ARENA: Global<Buf> = Global::new(Buf([0; ARENA / 8]));
+static R_ARENA: Global<Buf> = Global::new(Buf([0; ARENA / 8]));
+static DATA: Global<Buf> = Global::new(Buf([1; ARENA / 8]));
+static MAP: Global<Bitmap<4096>> = Global::new(Bitmap::new());
+static HEAP: Global<Heap> = Global::new(Heap::new());
+static QUEUE: Global<Queue<4>> = Global::new(Queue::new());
+static LOCK: SpinLock = SpinLock::new();
+static COUNTER: Global<u64> = Global::new(0);
+
+// The benchmarks run one at a time with interrupts off, so each `&mut` made
+// from a `Global` below is the only live reference to it.
+
+#[inline(never)]
+fn r_bitmap(n: u64) -> u64 {
+    // SAFETY: see the note above.
+    let map = unsafe { &mut *MAP.as_ptr() };
+    let mut acc = 0;
+    for _ in 0..n {
+        let i = map.alloc().unwrap_or(usize::MAX);
+        acc += i as u64;
+        map.release(i);
+        black_box(&mut *map);
+    }
+    acc
+}
+
+#[inline(never)]
+fn r_alloc(h: &mut Heap, size: usize) -> *mut u8 {
+    h.alloc(size)
+}
+
+#[inline(never)]
+fn r_free(h: &mut Heap, p: *mut u8) {
+    // SAFETY: `p` came from `r_alloc` on this heap and is freed once.
+    unsafe { h.free(p) }
+}
+
+#[inline(never)]
+fn r_heap(n: u64) -> u64 {
+    // SAFETY: see the note above.
+    let h = unsafe { &mut *HEAP.as_ptr() };
+    let mut p = [core::ptr::null_mut(); 8];
+    let mut acc = 0;
+    for _ in 0..n {
+        for (i, slot) in p.iter_mut().enumerate() {
+            *slot = r_alloc(h, 32 + 48 * i);
+        }
+        // Two plain index loops, as in the C twin.
+        let mut i = 1;
+        while i < 8 {
+            r_free(h, p[i]);
+            i += 2;
+        }
+        let mut i = 0;
+        while i < 8 {
+            r_free(h, p[i]);
+            i += 2;
+        }
+        acc += p[7] as u64;
+    }
+    acc
+}
+
+#[inline(never)]
+fn r_push(q: &mut Queue<4>, v: u64) -> bool {
+    q.push(v)
+}
+
+#[inline(never)]
+fn r_pop(q: &mut Queue<4>) -> Option<u64> {
+    q.pop()
+}
+
+#[inline(never)]
+fn r_queue(n: u64) -> u64 {
+    // SAFETY: see the note above.
+    let q = unsafe { &mut *QUEUE.as_ptr() };
+    let mut acc = 0;
+    for k in 0..n {
+        r_push(q, k);
+        r_push(q, k + 1);
+        acc += r_pop(q).unwrap_or(0);
+        acc += r_pop(q).unwrap_or(0);
+        black_box(&mut *q);
+    }
+    acc
+}
+
+#[inline(never)]
+fn r_paging(n: u64, virt: u64, phys: u64) -> u64 {
+    let mut ok = 0;
+    for _ in 0..n {
+        ok += u64::from(paging::map_4k(virt, phys));
+        ok += u64::from(paging::unmap_4k(virt));
+    }
+    ok
+}
+
+#[inline(never)]
+fn r_sum(buf: &[u64]) -> u64 {
+    buf.iter().fold(0u64, |a, &x| a.wrapping_add(x))
+}
+
+#[inline(never)]
+fn r_spinlock(n: u64) -> u64 {
+    let counter = COUNTER.as_ptr();
+    for _ in 0..n {
+        // SAFETY: only touched under LOCK.
+        LOCK.with(|| unsafe { *counter += 1 });
+    }
+    // SAFETY: interrupts are off; no writer is active.
+    unsafe { *counter }
+}
+
+/// Median and an approximately 95% confidence interval of the median
+/// (order statistics 10 and 22 of 31).
+fn summary(mut s: [u64; SAMPLES]) -> (u64, u64, u64) {
+    s.sort_unstable();
+    (s[SAMPLES / 2], s[9], s[21])
+}
+
+fn time(iters: u64, f: &mut dyn FnMut() -> u64) -> u64 {
+    let start = cpu::rdtsc();
+    black_box(f());
+    (cpu::rdtsc() - start) * 1000 / iters
+}
+
+/// `iters` is the number of operations one call of `c` or `r` performs.
+fn compare(name: &str, iters: u64, c: &mut dyn FnMut() -> u64, r: &mut dyn FnMut() -> u64) {
+    let (mut cs, mut rs) = ([0; SAMPLES], [0; SAMPLES]);
+    for _ in 0..3 {
+        black_box(c());
+        black_box(r());
+    }
+    for i in 0..SAMPLES {
+        // Alternate the order so neither side always runs on a warmer cache.
+        if i % 2 == 0 {
+            cs[i] = time(iters, c);
+            rs[i] = time(iters, r);
+        } else {
+            rs[i] = time(iters, r);
+            cs[i] = time(iters, c);
+        }
+    }
+    let ((cm, cl, ch), (rm, rl, rh)) = (summary(cs), summary(rs));
+    kprintln!(
+        "[BENCH] {} c={} c_lo={} c_hi={} rust={} rust_lo={} rust_hi={}",
+        name, cm, cl, ch, rm, rl, rh
+    );
+}
+
+pub fn run() {
+    const N: u64 = 2000;
+    const FIRST_FREE: usize = 64 * 1024; // the allocator scans 1024 full words
+
+    // CPU brand string, so every result is tied to the hardware it ran on.
+    let mut brand = [0u8; 48];
+    for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
+        let r = cpu::cpuid(leaf);
+        for (j, reg) in r.iter().enumerate() {
+            brand[i * 16 + j * 4..][..4].copy_from_slice(&reg.to_le_bytes());
+        }
+    }
+    let brand = core::str::from_utf8(&brand).unwrap_or("unknown");
+    kprintln!("[INFO] bench cpu: {}", brand.trim_matches(|c: char| c == '\0' || c == ' '));
+
+    // SAFETY: see the note above; the arenas are used only by their own heap.
+    unsafe {
+        let map = &mut *MAP.as_ptr();
+        for i in FIRST_FREE..Bitmap::<4096>::BITS {
+            map.release(i);
+        }
+        c_bitmap_init(FIRST_FREE);
+        c_heap_init(C_ARENA.as_ptr().cast(), ARENA);
+        (*HEAP.as_ptr()).init(R_ARENA.as_ptr().cast(), ARENA);
+    }
+
+    // SAFETY (all C calls below): the functions were initialised above and
+    // only touch their own static state or the pointers passed in.
+    compare("frame_alloc_free", N, &mut || unsafe { c_bitmap_round(black_box(N)) }, &mut || {
+        r_bitmap(black_box(N))
+    });
+    compare("heap_8alloc_8free", N, &mut || unsafe { c_heap_round(black_box(N)) }, &mut || {
+        r_heap(black_box(N))
+    });
+    compare("queue_2push_2pop", N, &mut || unsafe { c_queue_round(black_box(N)) }, &mut || {
+        r_queue(black_box(N))
+    });
+
+    let virt = 0x0000_0080_0020_0000u64;
+    if let Some(frame) = frames::alloc() {
+        // Build the intermediate page tables once, before timing.
+        if paging::map_4k(virt, frame) && paging::unmap_4k(virt) {
+            compare(
+                "page_map_unmap",
+                N,
+                &mut || unsafe { c_paging_round(black_box(N), virt, frame) },
+                &mut || r_paging(black_box(N), virt, frame),
+            );
+        }
+        frames::free(frame);
+    }
+
+    // SAFETY: DATA is never written.
+    let data: &[u64] = unsafe { &(*DATA.as_ptr()).0 };
+    compare(
+        "mem_read_64k",
+        64,
+        &mut || (0..64).map(|_| unsafe { c_sum(black_box(data.as_ptr()), data.len()) }).sum(),
+        &mut || (0..64).map(|_| r_sum(black_box(data))).sum(),
+    );
+
+    let mut c_counter = 0u64;
+    compare(
+        "spinlock_lock_unlock",
+        N,
+        &mut || unsafe { c_spinlock_round(black_box(N), &mut c_counter) },
+        &mut || r_spinlock(black_box(N)),
+    );
+}

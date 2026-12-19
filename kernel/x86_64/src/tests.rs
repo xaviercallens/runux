@@ -27,27 +27,27 @@ pub static ALL: &[Case] = &[
     Case { id: "C16", name: "heap_stress_1000_cycles", run: Some(c16_heap_stress) },
     Case { id: "C17", name: "fpu_sse_enabled", run: Some(c17_sse) },
     Case { id: "C18", name: "bootloader_identity_tag", run: Some(c18_bootloader_tag) },
-    Case { id: "C19", name: "preemptive_scheduling", run: None },
-    Case { id: "C20", name: "timed_sleep", run: None },
-    Case { id: "C21", name: "irq_safe_spinlock", run: None },
-    Case { id: "C22", name: "blocking_mutex", run: None },
-    Case { id: "C23", name: "counting_semaphore", run: None },
-    Case { id: "C24", name: "message_channel_ipc", run: None },
+    Case { id: "C19", name: "preemptive_scheduling", run: Some(crate::tests_v2::preemptive_scheduling) },
+    Case { id: "C20", name: "timed_sleep", run: Some(crate::tests_v2::timed_sleep) },
+    Case { id: "C21", name: "irq_safe_spinlock", run: Some(crate::tests_v2::irq_safe_spinlock) },
+    Case { id: "C22", name: "blocking_mutex", run: Some(crate::tests_v2::blocking_mutex) },
+    Case { id: "C23", name: "counting_semaphore", run: Some(crate::tests_v2::counting_semaphore) },
+    Case { id: "C24", name: "message_channel_ipc", run: Some(crate::tests_v2::message_channel_ipc) },
     Case { id: "C25", name: "software_timers", run: None },
     Case { id: "C26", name: "workqueue_deferred", run: None },
-    Case { id: "C27", name: "page_unmap_tlb", run: None },
-    Case { id: "C28", name: "write_protect_fault", run: None },
-    Case { id: "C29", name: "no_execute_fault", run: None },
-    Case { id: "C30", name: "heap_coalescing", run: None },
-    Case { id: "C31", name: "contiguous_frames", run: None },
-    Case { id: "C32", name: "divide_error_recovery", run: None },
-    Case { id: "C33", name: "invalid_opcode_recovery", run: None },
-    Case { id: "C34", name: "tsc_clock", run: None },
-    Case { id: "C35", name: "rtc_wall_clock", run: None },
-    Case { id: "C36", name: "kernel_log_ring", run: None },
-    Case { id: "C37", name: "ramfs_file_io", run: None },
-    Case { id: "C38", name: "ramfs_directories", run: None },
-    Case { id: "C39", name: "file_descriptor_table", run: None },
+    Case { id: "C27", name: "page_unmap_tlb", run: Some(crate::tests_v2::page_unmap_tlb) },
+    Case { id: "C28", name: "write_protect_fault", run: Some(crate::tests_v2::write_protect_fault) },
+    Case { id: "C29", name: "no_execute_fault", run: Some(crate::tests_v2::no_execute_fault) },
+    Case { id: "C30", name: "heap_coalescing", run: Some(crate::tests_v2::heap_coalescing) },
+    Case { id: "C31", name: "contiguous_frames", run: Some(crate::tests_v2::contiguous_frames) },
+    Case { id: "C32", name: "divide_error_recovery", run: Some(crate::tests_v2::divide_error_recovery) },
+    Case { id: "C33", name: "invalid_opcode_recovery", run: Some(crate::tests_v2::invalid_opcode_recovery) },
+    Case { id: "C34", name: "tsc_clock", run: Some(crate::tests_v2::tsc_clock) },
+    Case { id: "C35", name: "rtc_wall_clock", run: Some(crate::tests_v2::rtc_wall_clock) },
+    Case { id: "C36", name: "kernel_log_ring", run: Some(crate::tests_v2::kernel_log_ring) },
+    Case { id: "C37", name: "ramfs_file_io", run: Some(crate::tests_v2::ramfs_file_io) },
+    Case { id: "C38", name: "ramfs_directories", run: Some(crate::tests_v2::ramfs_directories) },
+    Case { id: "C39", name: "file_descriptor_table", run: Some(crate::tests_v2::file_descriptor_table) },
     Case { id: "C40", name: "user_mode_ring3", run: None },
     Case { id: "C41", name: "user_syscall_path", run: None },
     Case { id: "C42", name: "user_memory_protection", run: None },
@@ -130,13 +130,13 @@ fn c05_frame_allocator() -> bool {
 
 // C06 ------------------------------------------------------------------
 fn c06_kernel_heap() -> bool {
-    let b = Box::new(0xABCD_u64);
+    let b = core::hint::black_box(Box::new(0xABCD_u64));
     if *b != 0xABCD {
         return false;
     }
     let first = &*b as *const u64 as usize;
     drop(b);
-    let b2 = Box::new(0x1234_u64);
+    let b2 = core::hint::black_box(Box::new(0x1234_u64));
     let reused = &*b2 as *const u64 as usize == first;
     drop(b2);
 
@@ -339,7 +339,7 @@ fn c16_heap_stress() -> bool {
             return false;
         }
     }
-    heap::bump_remaining() > 0
+    heap::free_bytes() > 0
 }
 
 // C17 ------------------------------------------------------------------

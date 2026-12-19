@@ -1,0 +1,67 @@
+rom: file kvmvapic.bin        : error Failed to open file “kvmvapic.bin”: No such file or directory
+c[?7l[2J[0mSeaBIOS (version 1.17.0-debian-1.17.0-1ubuntu1)
+Booting from Floppy...
+Boot failed: could not read the boot disk
+
+Booting from DVD/CD...
+[INFO] RunuX x86_64 kernel: long mode, Multiboot2 handoff
+[CAP] C01 PASS multiboot2_handoff
+[CAP] C02 PASS serial_uart_loopback
+[CAP] C03 PASS cpu_identification
+[CAP] C04 PASS memory_map_parsing
+[CAP] C05 PASS physical_frame_allocator
+[CAP] C06 PASS kernel_heap
+[CAP] C07 PASS paging_map_new_page
+[CAP] C08 PASS segment_registers
+[CAP] C09 PASS idt_breakpoint_roundtrip
+[CAP] C10 PASS page_fault_handler
+[CAP] C11 PASS pit_timer_interrupt
+[CAP] C12 PASS context_switch_state
+[CAP] C13 PASS round_robin_scheduler
+[CAP] C14 PASS syscall_int80_dispatch
+[CAP] C15 PASS pci_config_enumeration
+[CAP] C16 PASS heap_stress_1000_cycles
+[CAP] C17 PASS fpu_sse_enabled
+[CAP] C18 PASS bootloader_identity_tag
+[CAP] C19 PASS preemptive_scheduling
+[CAP] C20 PASS timed_sleep
+[CAP] C21 PASS irq_safe_spinlock
+[CAP] C22 PASS blocking_mutex
+[CAP] C23 PASS counting_semaphore
+[CAP] C24 PASS message_channel_ipc
+[CAP] C25 TODO software_timers
+[CAP] C26 TODO workqueue_deferred
+[CAP] C27 PASS page_unmap_tlb
+[CAP] C28 PASS write_protect_fault
+[CAP] C29 PASS no_execute_fault
+[CAP] C30 PASS heap_coalescing
+[CAP] C31 PASS contiguous_frames
+[CAP] C32 PASS divide_error_recovery
+[CAP] C33 PASS invalid_opcode_recovery
+[CAP] C34 PASS tsc_clock
+[CAP] C35 PASS rtc_wall_clock
+[INFO] log-ring marker 24301
+[CAP] C36 PASS kernel_log_ring
+[CAP] C37 PASS ramfs_file_io
+[CAP] C38 PASS ramfs_directories
+[CAP] C39 PASS file_descriptor_table
+[CAP] C40 TODO user_mode_ring3
+[CAP] C41 TODO user_syscall_path
+[CAP] C42 TODO user_memory_protection
+[CAP] C43 TODO elf_loader
+[CAP] C44 TODO user_fault_isolation
+[CAP] C45 TODO fork_copy_on_write
+[CAP] C46 TODO signals
+[CAP] C47 TODO smp_secondary_cpu
+[CAP] C48 TODO virtio_block_io
+[CAP] C49 TODO virtio_net_io
+[CAP] C50 TODO acpi_table_parsing
+[SUMMARY] total=50 passed=37 failed=13
+[INFO] bench cpu: Intel(R) Core(TM) i7-4930MX CPU @ 3.00GHz
+[BENCH] frame_alloc_free c=2625064 c_lo=2624132 c_hi=2628290 rust=1975252 rust_lo=1973016 rust_hi=2011410
+[BENCH] heap_8alloc_8free c=339380 c_lo=339014 c_hi=377426 rust=383742 rust_lo=382532 rust_hi=385066
+[BENCH] queue_2push_2pop c=65744 c_lo=65656 c_hi=65794 rust=64980 rust_lo=64922 rust_hi=65012
+[BENCH] page_map_unmap c=2271900 c_lo=2236632 c_hi=2278016 rust=2154202 rust_lo=2152578 rust_hi=2155502
+[BENCH] mem_read_64k c=26279125 c_lo=26261062 c_hi=26403125 rust=20375062 rust_lo=20357687 rust_hi=20485000
+[BENCH] spinlock_lock_unlock c=119512 c_lo=82202 c_hi=119914 rust=119172 rust_lo=81482 rust_hi=119550
+[SUCCESS] RunuX x86_64 kernel finished its test run

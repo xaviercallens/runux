@@ -23,5 +23,45 @@ Booting from DVD/CD...
 [CAP] C16 PASS heap_stress_1000_cycles
 [CAP] C17 PASS fpu_sse_enabled
 [CAP] C18 PASS bootloader_identity_tag
-[SUMMARY] total=18 passed=18 failed=0
+[CAP] C19 PASS preemptive_scheduling
+[CAP] C20 PASS timed_sleep
+[CAP] C21 PASS irq_safe_spinlock
+[CAP] C22 PASS blocking_mutex
+[CAP] C23 PASS counting_semaphore
+[CAP] C24 PASS message_channel_ipc
+[CAP] C25 TODO software_timers
+[CAP] C26 TODO workqueue_deferred
+[CAP] C27 PASS page_unmap_tlb
+[CAP] C28 PASS write_protect_fault
+[CAP] C29 PASS no_execute_fault
+[CAP] C30 PASS heap_coalescing
+[CAP] C31 PASS contiguous_frames
+[CAP] C32 PASS divide_error_recovery
+[CAP] C33 PASS invalid_opcode_recovery
+[CAP] C34 PASS tsc_clock
+[CAP] C35 PASS rtc_wall_clock
+[INFO] log-ring marker 24301
+[CAP] C36 PASS kernel_log_ring
+[CAP] C37 PASS ramfs_file_io
+[CAP] C38 PASS ramfs_directories
+[CAP] C39 PASS file_descriptor_table
+[CAP] C40 TODO user_mode_ring3
+[CAP] C41 TODO user_syscall_path
+[CAP] C42 TODO user_memory_protection
+[CAP] C43 TODO elf_loader
+[CAP] C44 TODO user_fault_isolation
+[CAP] C45 TODO fork_copy_on_write
+[CAP] C46 TODO signals
+[CAP] C47 TODO smp_secondary_cpu
+[CAP] C48 TODO virtio_block_io
+[CAP] C49 TODO virtio_net_io
+[CAP] C50 TODO acpi_table_parsing
+[SUMMARY] total=50 passed=37 failed=13
+[INFO] bench cpu: QEMU Virtual CPU version 2.5+
+[BENCH] frame_alloc_free c=38503544 c_lo=38257744 c_hi=39087260 rust=26728064 rust_lo=26596468 rust_hi=27205218
+[BENCH] heap_8alloc_8free c=6042586 c_lo=6025656 c_hi=6090368 rust=7010044 rust_lo=6922434 rust_hi=7153354
+[BENCH] queue_2push_2pop c=783900 c_lo=768600 c_hi=785378 rust=2404058 rust_lo=2354944 rust_hi=2414140
+[BENCH] page_map_unmap c=9226204 c_lo=9178352 c_hi=9297044 rust=7979828 rust_lo=7929728 rust_hi=8061254
+[BENCH] mem_read_64k c=172257687 c_lo=171950500 c_hi=173956250 rust=114825000 rust_lo=114248312 rust_hi=116433500
+[BENCH] spinlock_lock_unlock c=136006 c_lo=135754 c_hi=174604 rust=387016 rust_lo=386460 rust_hi=390662
 [SUCCESS] RunuX x86_64 kernel finished its test run

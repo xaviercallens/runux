@@ -3,7 +3,7 @@
 RunuX is an early-stage, open-source kernel written in Rust, with the goal of
 being a memory-safe, readable alternative to kernels that are written in C. It
 is **not production-grade**. It does not yet run user programs, and it has no
-filesystems, network stack, or SMP.
+disk filesystem, device drivers for storage or network, or SMP.
 
 The kernel is measured against a capability benchmark (see
 [docs/BENCHMARK.md](docs/BENCHMARK.md)). The current scorecard is in
@@ -12,7 +12,7 @@ The kernel is measured against a capability benchmark (see
 ## What the kernel does today
 
 Boots through **GRUB** on BIOS (Multiboot2) or on **UEFI** (GRUB EFI disks), then
-runs 18 in-kernel capability tests on real hardware state:
+runs a 50-item capability benchmark, of which 37 are implemented and tested:
 
 - Multiboot2 handoff, bootloader metadata, and memory-map parsing
 - COM1 serial console with a UART loopback self-test
@@ -21,7 +21,11 @@ runs 18 in-kernel capability tests on real hardware state:
 - Paging: a new 4 KiB mapping created outside the identity map
 - IDT and trap dispatch: breakpoint round-trip and page-fault recovery (CR2)
 - PIC remap and PIT timer at 100 Hz, with end-of-interrupt handling
-- Cooperative kernel threads with a real context switch and round-robin scheduling
+- Kernel threads: cooperative and timer-preemptive round-robin, sleep
+- Spinlock, mutex, semaphore, bounded message channel
+- Page unmap, read-only and no-execute protection; `#DE`, `#UD`, `#PF` recovery
+- TSC, CMOS clock, kernel log ring
+- In-memory filesystem with directories and file descriptors
 - System calls through `int 0x80`
 - PCI configuration-space enumeration
 
@@ -31,30 +35,32 @@ It runs under QEMU and on Google Compute Engine (UEFI VMs).
 
 | Area | Status | Checked by |
 |---|---|---|
-| Capability benchmark | **18/18** on QEMU BIOS, QEMU UEFI, and GCE | `scripts/loop/kernel_loop.sh`, `scripts/bench/score.py` |
-| Host unit tests | 21 pass | `cargo test --workspace` |
-| User mode (ring 3), processes, `exec` | Not implemented | — |
-| Preemptive scheduling | Not implemented (threads yield) | — |
-| Filesystems, block and network drivers, SMP | Not implemented | — |
+| Capability benchmark | 37/50 (74%); [scorecard](docs/benchmark/SCORECARD.md) | `scripts/bench/score.py` |
+| Rust vs C timing, six hot paths | within +20% per operation; [method and results](docs/PERFORMANCE.md) | `scripts/bench/perf.py` |
+| User mode, processes, ELF loading, signals, `fork` | Not implemented | — |
+| SMP, virtio block and network, ACPI | Not implemented | — |
 
 ## Repository layout
 
 ```
 Cargo.toml                 workspace for the library crates
 crates/
+  kcore/                   bitmap, heap, queue, log ring, ramfs (host unit-tested)
   kernel_types/            FFI-friendly kernel types and checked wrappers
   driver_pci_core/         PCI address and device types
   driver_pci_access/       configuration-space access (ports 0xCF8/0xCFC)
   driver_pci_probe/        bus enumeration logic and replay tests
 kernel/x86_64/             the kernel (standalone crate, own linker script)
   src/main.rs              Multiboot2 entry, boot page tables, kmain
-  src/tests.rs             the 18 capability tests
+  src/tests.rs, tests_v2.rs  capability tests
+  src/bench.rs, c/twins.c  Rust vs C timing
   src/idt.rs, irq.rs       traps, PIC/PIT timer
   src/frames.rs, heap.rs   physical frames, kernel heap
   src/paging.rs            page mapping
   src/sched.rs, syscall.rs threads and system calls
 docs/
   BENCHMARK.md             what each capability means and how it is scored
+  PERFORMANCE.md           Rust vs C method and results
   LOOP.md                  the measure / improve loop
   benchmark/               scorecards and the serial logs they were scored from
 scripts/
@@ -69,7 +75,8 @@ scripts/
 
 ## Building and testing
 
-Requirements (Debian/Ubuntu): a Rust toolchain, `qemu-system-x86`,
+Requirements (Debian/Ubuntu): a Rust toolchain with the
+`x86_64-unknown-none` target, `gcc`, `qemu-system-x86`,
 `grub-pc-bin`, `grub-efi-amd64-bin`, `grub-common`, `xorriso`, `mtools`,
 `gdisk`, `dosfstools`, `python3`, and `ovmf` for the UEFI run.
 
@@ -95,34 +102,20 @@ python3 scripts/bench/score.py --log serial.log --env my-run --target 60
 
 ## Measured results
 
-All runs use the same kernel commit. Logs are in
-[docs/benchmark/logs](docs/benchmark/logs).
-
-| Environment | Result | Log |
-|---|---|---|
-| QEMU 10.2.1 + SeaBIOS (GRUB Multiboot2) | 18/18 (100%) | `docs/benchmark/logs/bios.log` |
-| QEMU 10.2.1 + OVMF (GRUB EFI, GPT disk) | 18/18 (100%) | `docs/benchmark/logs/uefi.log` |
-| Google Compute Engine `e2-micro`, `us-central1-a`, UEFI | 18/18 (100%) | `docs/benchmark/logs/gce.log` |
-
-The GCE run imported the disk as a custom image, booted it, read the serial
-console, and deleted the instance, image, and bucket afterwards.
-
-The 100% result measures the 18-capability proxy in
-[docs/BENCHMARK.md](docs/BENCHMARK.md). It is not 100% of Linux, and it is not a
-measure of production readiness. The benchmark is small on purpose, and it is
-meant to grow.
+See [docs/benchmark/SCORECARD.md](docs/benchmark/SCORECARD.md),
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md), and the serial logs they were
+scored from in [docs/benchmark/logs](docs/benchmark/logs). The score is against
+RunuX's own capability list. It is not a percentage of Linux.
 
 ## Known limitations
 
-- Threads switch only when they call `yield_now`. There is no timer preemption.
-- The identity map covers the first 1 GiB. The frame allocator manages only that range.
-- The heap does not coalesce freed blocks, and it is not interrupt-safe.
-- Exceptions other than breakpoint and page fault stop the kernel with a `FATAL` line.
-- `kernel_types` and `driver_pci_core` contain `#![allow(clippy::all, ...)]`,
-  and `.cargo/config.toml` suppresses rustc warnings. Both should be removed
-  and the warnings fixed.
-- `kernel_types/src/verus_proofs.rs` is an orphaned leftover that is not
-  compiled and is not in the repository.
+- Single CPU. Everything runs in kernel mode.
+- Preemption is off by default; tests that need it turn it on.
+- At most 8 kernel threads. The frame allocator manages only the first 1 GiB.
+- The heap is a 1 MiB first-fit list, so allocation time grows with fragmentation.
+- The filesystem lives in memory and is not wired to system calls.
+- `kernel_types` and `driver_pci_core` contain `#![allow(clippy::all, ...)]`.
+  It should be removed and the warnings fixed.
 
 ## Contributing
 

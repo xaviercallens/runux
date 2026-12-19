@@ -1,0 +1,312 @@
+{
+  "env": "uefi",
+  "log": "/home/xavkal/xdev/runux/target/bench/uefi.log",
+  "generated": "2026-12-19T14:49:21+00:00",
+  "completed_run": true,
+  "passed": 37,
+  "total": 50,
+  "percent": 74.0,
+  "capabilities": [
+    {
+      "id": "C01",
+      "name": "multiboot2_handoff",
+      "reference": "Boot handoff (Linux: arch/x86/boot, Multiboot2 info)",
+      "status": "PASS"
+    },
+    {
+      "id": "C02",
+      "name": "serial_uart_loopback",
+      "reference": "Early console (Linux: drivers/tty/serial/8250)",
+      "status": "PASS"
+    },
+    {
+      "id": "C03",
+      "name": "cpu_identification",
+      "reference": "CPU feature detection (Linux: arch/x86/kernel/cpu)",
+      "status": "PASS"
+    },
+    {
+      "id": "C04",
+      "name": "memory_map_parsing",
+      "reference": "Firmware memory map (Linux: arch/x86/kernel/e820.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C05",
+      "name": "physical_frame_allocator",
+      "reference": "Page allocator (Linux: mm/page_alloc.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C06",
+      "name": "kernel_heap",
+      "reference": "Kernel object allocator (Linux: mm/slub.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C07",
+      "name": "paging_map_new_page",
+      "reference": "Page-table management (Linux: arch/x86/mm/pgtable.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C08",
+      "name": "segment_registers",
+      "reference": "Segmentation / GDT state (Linux: arch/x86/kernel/cpu/common.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C09",
+      "name": "idt_breakpoint_roundtrip",
+      "reference": "Trap entry and return (Linux: arch/x86/entry)",
+      "status": "PASS"
+    },
+    {
+      "id": "C10",
+      "name": "page_fault_handler",
+      "reference": "Page-fault exception path (Linux: arch/x86/mm/fault.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C11",
+      "name": "pit_timer_interrupt",
+      "reference": "Timer interrupt (Linux: kernel/time, arch/x86/kernel/i8259.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C12",
+      "name": "context_switch_state",
+      "reference": "Context switch (Linux: arch/x86/entry/entry_64.S switch_to)",
+      "status": "PASS"
+    },
+    {
+      "id": "C13",
+      "name": "round_robin_scheduler",
+      "reference": "Scheduler fairness (Linux: kernel/sched)",
+      "status": "PASS"
+    },
+    {
+      "id": "C14",
+      "name": "syscall_int80_dispatch",
+      "reference": "System-call dispatch (Linux: arch/x86/entry/syscall_32.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C15",
+      "name": "pci_config_enumeration",
+      "reference": "PCI bus enumeration (Linux: drivers/pci/probe.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C16",
+      "name": "heap_stress_1000_cycles",
+      "reference": "Allocator under churn (Linux: kselftest/mm style)",
+      "status": "PASS"
+    },
+    {
+      "id": "C17",
+      "name": "fpu_sse_enabled",
+      "reference": "FPU/SSE state (Linux: arch/x86/kernel/fpu)",
+      "status": "PASS"
+    },
+    {
+      "id": "C18",
+      "name": "bootloader_identity_tag",
+      "reference": "Bootloader handoff metadata (Linux: boot_params / Multiboot2 tags)",
+      "status": "PASS"
+    },
+    {
+      "id": "C19",
+      "name": "preemptive_scheduling",
+      "reference": "Timer preemption (Linux: kernel/sched/core.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C20",
+      "name": "timed_sleep",
+      "reference": "Timed blocking (Linux: kernel/time/sleeptimeout)",
+      "status": "PASS"
+    },
+    {
+      "id": "C21",
+      "name": "irq_safe_spinlock",
+      "reference": "Spinlocks (Linux: kernel/locking)",
+      "status": "PASS"
+    },
+    {
+      "id": "C22",
+      "name": "blocking_mutex",
+      "reference": "Mutex (Linux: kernel/locking/mutex.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C23",
+      "name": "counting_semaphore",
+      "reference": "Semaphore (Linux: kernel/locking/semaphore.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C24",
+      "name": "message_channel_ipc",
+      "reference": "IPC queue (Linux: ipc/, fs/pipe.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C25",
+      "name": "software_timers",
+      "reference": "Timer callbacks (Linux: kernel/time/timer.c)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C26",
+      "name": "workqueue_deferred",
+      "reference": "Deferred work (Linux: kernel/workqueue.c)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C27",
+      "name": "page_unmap_tlb",
+      "reference": "Unmap and TLB flush (Linux: mm/memory.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C28",
+      "name": "write_protect_fault",
+      "reference": "Read-only pages (Linux: arch/x86/mm/fault.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C29",
+      "name": "no_execute_fault",
+      "reference": "NX / W^X (Linux: arch/x86/mm/setup_nx.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C30",
+      "name": "heap_coalescing",
+      "reference": "Free-block merging (Linux: mm/slub.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C31",
+      "name": "contiguous_frames",
+      "reference": "Multi-page allocation (Linux: mm/page_alloc.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C32",
+      "name": "divide_error_recovery",
+      "reference": "#DE handling (Linux: arch/x86/kernel/traps.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C33",
+      "name": "invalid_opcode_recovery",
+      "reference": "#UD handling (Linux: arch/x86/kernel/traps.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C34",
+      "name": "tsc_clock",
+      "reference": "High-resolution clock (Linux: arch/x86/kernel/tsc.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C35",
+      "name": "rtc_wall_clock",
+      "reference": "Wall-clock time (Linux: drivers/rtc)",
+      "status": "PASS"
+    },
+    {
+      "id": "C36",
+      "name": "kernel_log_ring",
+      "reference": "Kernel log buffer (Linux: kernel/printk)",
+      "status": "PASS"
+    },
+    {
+      "id": "C37",
+      "name": "ramfs_file_io",
+      "reference": "In-memory filesystem (Linux: fs/ramfs)",
+      "status": "PASS"
+    },
+    {
+      "id": "C38",
+      "name": "ramfs_directories",
+      "reference": "Path lookup (Linux: fs/namei.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C39",
+      "name": "file_descriptor_table",
+      "reference": "File descriptors (Linux: fs/file.c)",
+      "status": "PASS"
+    },
+    {
+      "id": "C40",
+      "name": "user_mode_ring3",
+      "reference": "User mode (Linux: arch/x86/entry)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C41",
+      "name": "user_syscall_path",
+      "reference": "Syscalls from user space",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C42",
+      "name": "user_memory_protection",
+      "reference": "User/kernel isolation",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C43",
+      "name": "elf_loader",
+      "reference": "Program loading (Linux: fs/binfmt_elf.c)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C44",
+      "name": "user_fault_isolation",
+      "reference": "Process fault containment",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C45",
+      "name": "fork_copy_on_write",
+      "reference": "fork (Linux: kernel/fork.c)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C46",
+      "name": "signals",
+      "reference": "Signals (Linux: kernel/signal.c)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C47",
+      "name": "smp_secondary_cpu",
+      "reference": "SMP bring-up (Linux: arch/x86/kernel/smpboot.c)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C48",
+      "name": "virtio_block_io",
+      "reference": "Block I/O (Linux: drivers/block/virtio_blk.c)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C49",
+      "name": "virtio_net_io",
+      "reference": "Networking (Linux: drivers/net/virtio_net.c)",
+      "status": "NOT IMPLEMENTED"
+    },
+    {
+      "id": "C50",
+      "name": "acpi_table_parsing",
+      "reference": "ACPI (Linux: drivers/acpi)",
+      "status": "NOT IMPLEMENTED"
+    }
+  ],
+  "unknown_ids": []
+}
