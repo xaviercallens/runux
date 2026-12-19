@@ -52,7 +52,7 @@ It runs under QEMU and on Google Compute Engine (UEFI VMs).
 | Software timers, work queue | Implemented | C25–C26 |
 | ACPI table parsing | RSDP, RSDT/XSDT, MADT only (no AML) | C50 |
 | Secondary CPUs | Up to 3 started and run posted jobs; no SMP scheduling, no TLB shootdown | C47 |
-| Virtio block and network | Polled virtio 1.x PCI drivers: sector read/write, one ARP exchange; no interrupts, no IP stack; no virtio-scsi or legacy-only devices (so expected to fail on GCE e2, not run there) | C48–C49 |
+| Virtio block and network | Polled virtio 1.x PCI drivers: sector read/write, one ARP exchange; no interrupts, no IP stack; no virtio-scsi or legacy-only devices (both fail on GCE e2-micro, measured: 48/50 there) | C48–C49 |
 
 ## Repository layout
 
@@ -118,8 +118,8 @@ python3 scripts/bench/score.py --log serial.log --env my-run --target 60
 
 See [docs/benchmark/SCORECARD.md](docs/benchmark/SCORECARD.md),
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md), and the serial logs they were
-scored from in [docs/benchmark/logs](docs/benchmark/logs). The GCE files there
-are from an earlier kernel without C25–C26 and C40–C50. The score is against
+scored from in [docs/benchmark/logs](docs/benchmark/logs). On the GCE `e2-micro` VM the
+score is 48/50: C48 and C49 fail. The score is against
 RunuX's own capability list. It is not a percentage of Linux.
 
 The timing gate depends on the host: with QEMU pinned to the hyperthread
