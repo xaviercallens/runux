@@ -14,6 +14,16 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --workspace
 
+  reproducible:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+      - name: Two kernel builds from two copies must have equal SHA-256
+        run: bash scripts/reproducible_build.sh
+
   boot:
     runs-on: ubuntu-24.04
     steps:
