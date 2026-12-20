@@ -40,10 +40,14 @@ Reaching parity is not established to be possible with these.
 ## Ubuntu programs today
 
 `scripts/ubuntu_busybox.sh` downloads Ubuntu's `busybox-static` and runs it unmodified:
-`echo`, `uname -a` and shell arithmetic pass (3 of 3). Seven calls still return
-`ENOSYS` and are tolerated: `set_robust_list`, `rseq`, `prlimit64`, `getrandom`,
-`readlinkat`, `prctl`, `getcwd`. Missing next: `clone`, `stat` and directory
-calls (for `ls`, pipelines and child programs).
+`echo`, `uname -a`, shell arithmetic and shell redirections (`>`, `<`,
+`1>&2`, through `fcntl` and `dup2`, with a subshell made by `clone`) pass
+(4 of 4). Several calls still return `ENOSYS` and are tolerated:
+`set_robust_list`, `rseq`, `prlimit64`, `getrandom`, `readlinkat`, `prctl`,
+`getcwd`, `rt_sigprocmask`. `clone` is accepted only with the flags of a C
+library's `fork()`. Missing next: `stat` and directory calls, and other
+programs than busybox in the filesystem (for `ls`, pipelines and child
+programs).
 
 ## Network today
 

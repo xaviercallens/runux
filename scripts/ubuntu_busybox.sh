@@ -18,6 +18,10 @@ LOG="$DIR/serial.log"
 status=0
 RUNUX_CMDLINE=busybox RUNUX_MODULE="$DIR/root/usr/bin/busybox" SERIAL_OUT="$LOG" \
     "$REPO/scripts/x86_64_boot_test.sh" "$@" > "$DIR/boot.log" 2>&1 || status=$?
-grep -a -A0 -E "BUSYBOX|unknown system call|hello from|^Linux runux|answer=|FAULT|PANIC|panic" "$LOG" || true
-grep -aq "\[BUSYBOX\] passed=3 of 3" "$LOG" || status=1
+grep -a -A0 -E "BUSYBOX|unknown system call|hello from|^Linux runux|answer=|redirected|err=|FAULT|PANIC|panic" "$LOG" || true
+grep -aq "\[BUSYBOX\] passed=4 of 4" "$LOG" || status=1
+# The redirection case: the file written by "echo >" is read back by "read <"
+# and printed by a subshell, and "1>&2" still reaches the console.
+grep -aqx "redirected" "$LOG" || status=1
+grep -aqx "err=stderr" "$LOG" || status=1
 exit "$status"
