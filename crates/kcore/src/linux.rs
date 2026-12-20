@@ -17,6 +17,7 @@ pub mod errno {
     pub const EFAULT: u64 = 14;
     pub const EEXIST: u64 = 17;
     pub const ENODEV: u64 = 19;
+    pub const EBUSY: u64 = 16;
     pub const ENOTDIR: u64 = 20;
     pub const EISDIR: u64 = 21;
     pub const EINVAL: u64 = 22;
@@ -26,8 +27,11 @@ pub mod errno {
     pub const ENOSPC: u64 = 28;
     pub const ESPIPE: u64 = 29;
     pub const EPIPE: u64 = 32;
+    pub const ERANGE: u64 = 34;
     pub const ENAMETOOLONG: u64 = 36;
     pub const ENOSYS: u64 = 38;
+    pub const ENOTEMPTY: u64 = 39;
+    pub const EOPNOTSUPP: u64 = 95;
 }
 
 /// `errRet`: the `rax` value for failure `e`.
@@ -106,6 +110,43 @@ impl FdTable {
         } else {
             None
         }
+    }
+
+    /// `dup2`: put `new` in slot `fd` and return the entry it replaces, which
+    /// the caller must drop. Out of range, nothing changes and the result is
+    /// `None`, so callers check `fd < MAX_FDS` first (Linux answers EBADF).
+    pub fn insert_at(&mut self, fd: u64, new: Fd) -> Option<Fd> {
+        if fd < MAX_FDS as u64 {
+            let old = self.0[fd as usize];
+            self.0[fd as usize] = Some(new);
+            old
+        } else {
+            None
+        }
+    }
+
+    /// `F_DUPFD`: the lowest free slot that is at least `min`.
+    pub fn insert_from(&mut self, min: u64, fd: Fd) -> Option<usize> {
+        let mut i = if min < MAX_FDS as u64 { min as usize } else { MAX_FDS };
+        while i < MAX_FDS {
+            if self.0[i].is_none() {
+                self.0[i] = Some(fd);
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// `F_SETFD`: set the close-on-exec flag of an open slot.
+    pub fn set_cloexec(&mut self, fd: u64, cloexec: bool) -> bool {
+        if fd < MAX_FDS as u64 {
+            if let Some(entry) = self.0[fd as usize].as_mut() {
+                entry.cloexec = cloexec;
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -508,6 +549,59 @@ mod tests {
         assert_eq!(files.release(a), Some(7));
         assert_eq!(files.release(a), None);
         assert!(files.open(1).is_some() && files.open(2).is_some() && files.open(3).is_none());
+    }
+
+    #[test]
+    fn duplicates_replace_or_take_the_lowest_slot_from_min() {
+        let fd = |file| Fd { file, cloexec: false };
+        let mut t = FdTable::EMPTY;
+        // Same fd: the old entry comes back for the caller to drop.
+        assert_eq!(t.insert_at(3, fd(1)), None);
+        assert_eq!(t.insert_at(3, fd(2)), Some(fd(1)));
+        assert_eq!(t.insert_at(3, fd(2)), Some(fd(2)));
+        assert_eq!(t.get(3), Some(fd(2)));
+        // Out of range: nothing changes.
+        let before = t.0;
+        assert_eq!(t.insert_at(MAX_FDS as u64, fd(9)), None);
+        assert_eq!(t.insert_at(u64::MAX, fd(9)), None);
+        assert_eq!(t.insert_from(MAX_FDS as u64, fd(9)), None);
+        assert_eq!(t.insert_from(u64::MAX, fd(9)), None);
+        assert!(!t.set_cloexec(MAX_FDS as u64, true) && !t.set_cloexec(4, true));
+        assert_eq!(t.0, before);
+        // Lowest free at or above min, skipping the taken slot 3.
+        assert_eq!(t.insert_from(3, fd(4)), Some(4));
+        assert_eq!(t.insert_from(0, fd(5)), Some(0));
+        assert_eq!(t.insert_from(2, fd(6)), Some(2));
+        assert!(t.set_cloexec(2, true) && t.get(2) == Some(Fd { file: 6, cloexec: true }));
+        assert!(t.set_cloexec(2, false) && t.get(2) == Some(fd(6)));
+        // A full table: insert_from fails and changes nothing; insert_at still
+        // replaces.
+        while t.insert(fd(7)).is_some() {}
+        let full = t.0;
+        assert_eq!(t.insert_from(0, fd(8)), None);
+        assert_eq!(t.insert_from(MAX_FDS as u64 - 1, fd(8)), None);
+        assert_eq!(t.0, full);
+        assert_eq!(t.insert_at(MAX_FDS as u64 - 1, fd(8)), Some(fd(7)));
+        assert_eq!(t.get(MAX_FDS as u64 - 1), Some(fd(8)));
+        // insert_from(0) is insert, over every occupancy pattern.
+        for mask in 0u32..(1 << MAX_FDS) {
+            let mut table = FdTable::EMPTY;
+            for i in 0..MAX_FDS {
+                if mask & (1 << i) != 0 {
+                    table.0[i] = Some(fd(i));
+                }
+            }
+            let (mut a, mut b) = (table, table);
+            assert_eq!(a.insert_from(0, fd(99)), b.insert(fd(99)));
+            assert_eq!(a.0, b.0);
+            if mask % 101 == 0 {
+                for min in 0..=MAX_FDS as u64 {
+                    let mut a = table;
+                    let want = (min as usize..MAX_FDS).find(|&i| table.0[i].is_none());
+                    assert_eq!(a.insert_from(min, fd(99)), want);
+                }
+            }
+        }
     }
 
     #[test]

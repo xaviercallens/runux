@@ -57,6 +57,7 @@ FAIL=0
 for needle in \
     "RunuX x86_64 kernel: long mode" \
     "[SUMMARY] total=" \
+    "[NET] PASS net_arp_icmp" \
     "[SUCCESS] RunuX x86_64 kernel finished its test run"
 do
     if ! grep -qF "$needle" "$LOG"; then
@@ -82,6 +83,12 @@ fi
 
 if [ "$(sha256sum "$DISK" | cut -d' ' -f1)" != "$BOOT_SHA" ]; then
     echo "FAIL: the boot disk was modified" >&2
+    FAIL=1
+fi
+
+# A failed capability does not stop the kernel, so look for it here.
+if grep -E "\[CAP\] C[0-9]+ (FAIL|TODO)" "$LOG" >&2; then
+    echo "FAIL: a kernel capability did not pass" >&2
     FAIL=1
 fi
 

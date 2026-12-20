@@ -204,6 +204,15 @@ pub extern "C" fn kmain() -> ! {
     sched::init();
 
     let (_passed, _failed) = testing::run_all(tests::ALL);
+    // Outside the scored catalogue: needs QEMU's user network (see the test).
+    match tests_virtio::net_arp_icmp() {
+        Some(true) => kprintln!("[NET] PASS net_arp_icmp"),
+        Some(false) => {
+            kprintln!("[NET] FAIL net_arp_icmp");
+            port::qemu_exit(0x11);
+        }
+        None => kprintln!("[NET] NOT RUN net_arp_icmp"),
+    }
     bench::run();
     // A failure here fails the whole boot: the success line is never printed.
     if !tests_linux::run_all() {

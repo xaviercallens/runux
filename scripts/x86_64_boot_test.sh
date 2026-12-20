@@ -99,6 +99,7 @@ FAIL=0
 for needle in \
     "RunuX x86_64 kernel: long mode" \
     "[SUMMARY] total=" \
+    "[NET] PASS net_arp_icmp" \
     "[SUCCESS] RunuX x86_64 kernel finished its test run"
 do
     if ! grep -qF "$needle" "$LOG"; then
@@ -116,6 +117,12 @@ for needle in "virtio-blk: capacity=2048" "virtio-net: modern" "virtio-net: lega
 done
 if [ "$(grep -cF "virtio-scsi: write test" "$LOG")" -ne 2 ]; then
     echo "FAIL: expected the write test on both virtio-scsi disks" >&2
+    FAIL=1
+fi
+
+# A failed capability does not stop the kernel, so look for it here.
+if grep -E "\[CAP\] C[0-9]+ (FAIL|TODO)" "$LOG" >&2; then
+    echo "FAIL: a kernel capability did not pass" >&2
     FAIL=1
 fi
 

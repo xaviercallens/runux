@@ -479,8 +479,8 @@ static void path_errors(void) {
     for (int i = 0; i < 199; i++) path[i] = 'a';
     check(sys2(OPEN, path, 0) == -36 /* ENAMETOOLONG */, "long path");
     check(sys2(OPEN, "lx_limits/x", 0) == -20, "file as directory");
-    check(sys2(OPEN, "/tmp", 0) == -21 /* EISDIR */, "open directory");
-    check(sys2(OPEN, "/", 0) == -21, "open root");
+    check(sys2(OPEN, "/tmp", O_WRONLY) == -21 /* EISDIR */, "open directory for writing");
+    check(sys2(OPEN, "/", O_RDWR) == -21, "open root for writing");
     check(sys2(OPEN, "/no/file", O_CREAT | O_WRONLY) == -ENOENT, "create in missing directory");
     check(sys2(OPEN, "/bin/\xff", 0) == -ENOENT, "path that is not UTF-8");
     sys1(CLOSE, fd);
@@ -761,6 +761,169 @@ static void process_corners(void) {
     pause_ms(20);
 }
 
+// ---- descriptor duplication (mode "dup") -------------------------------
+// dup(2), dup2(2), dup3(2) and fcntl(2). Runs unchanged on Linux.
+
+enum { POLL = 7, DUP = 32, DUP2 = 33, CLONE = 56, FCNTL = 72, DUP3 = 292, PRLIMIT64 = 302 };
+enum { POLLIN = 1, POLLOUT = 4, POLLHUP = 0x10 };
+#define CLONE_PARENT_SETTID 0x00100000UL
+#define CLONE_CHILD_SETTID 0x01000000UL
+enum { F_DUPFD = 0, F_GETFD = 1, F_SETFD = 2, F_GETFL = 3, F_SETFL = 4, F_DUPFD_CLOEXEC = 1030,
+       FD_CLOEXEC = 1, O_ACCMODE = 3, O_NONBLOCK = 04000, EAGAIN = 11, EMFILE = 24 };
+
+static void decimal(char *out, u64 v) {
+    char buf[24], *p = buf + 23;
+    *p = 0;
+    do *--p = '0' + v % 10; while (v /= 10);
+    while ((*out++ = *p++)) {}
+}
+
+static int dups(const char *self) {
+    char buf[8] = {0};
+    // A small descriptor limit, so that filling the table is quick on Linux;
+    // RunuX has a fixed table of 16 and refuses the call.
+    u64 limit[2] = {64, 64};
+    sys4(PRLIMIT64, 0, 7 /* RLIMIT_NOFILE */, limit, 0);
+
+    // One open-file description, two descriptors: the offset is shared.
+    i64 fd = sys4(OPENAT, -100, "lx_dup", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    i64 d = sys1(DUP, fd);
+    check(fd >= 3 && d == fd + 1, "dup takes the lowest free descriptor");
+    check(sys3(WRITE, fd, "abcdef", 6) == 6 && sys3(LSEEK, d, 0, 1) == 6, "dup shares the offset");
+    check(sys3(LSEEK, d, 2, 0) == 2 && sys3(READ, fd, buf, 2) == 2 && buf[0] == 'c' && buf[1] == 'd',
+          "a seek through one is seen by the other");
+
+    // Status flags belong to the description, close-on-exec to the descriptor.
+    check((sys2(FCNTL, fd, F_GETFL) & O_ACCMODE) == O_RDWR, "F_GETFL reports the access mode");
+    check(sys3(FCNTL, d, F_SETFL, O_APPEND | O_NONBLOCK | O_WRONLY) == 0 &&
+              (sys2(FCNTL, fd, F_GETFL) & (O_ACCMODE | O_APPEND | O_NONBLOCK)) ==
+                  (O_RDWR | O_APPEND | O_NONBLOCK),
+          "F_SETFL is shared and keeps the access mode");
+    check(sys3(LSEEK, fd, 0, 0) == 0 && sys3(WRITE, fd, "g", 1) == 1 && sys3(LSEEK, d, 0, 1) == 7,
+          "O_APPEND set through a duplicate");
+    check(sys3(FCNTL, fd, F_SETFL, 0) == 0 && (sys2(FCNTL, d, F_GETFL) & (O_APPEND | O_NONBLOCK)) == 0,
+          "F_SETFL clears");
+    check(sys2(FCNTL, fd, F_GETFD) == 0 && sys3(FCNTL, d, F_SETFD, FD_CLOEXEC) == 0 &&
+              sys2(FCNTL, d, F_GETFD) == FD_CLOEXEC && sys2(FCNTL, fd, F_GETFD) == 0,
+          "close-on-exec per descriptor");
+
+    // dup2 and dup3 onto an open descriptor, and onto themselves.
+    check(sys2(DUP2, fd, fd) == fd && sys3(DUP3, fd, fd, 0) == -EINVAL, "same descriptor");
+    check(sys3(DUP3, fd, d, O_WRONLY) == -EINVAL, "dup3 accepts only O_CLOEXEC");
+    check(sys3(DUP3, fd, d, O_CLOEXEC) == d && sys2(FCNTL, d, F_GETFD) == FD_CLOEXEC, "dup3 O_CLOEXEC");
+    check(sys2(DUP2, fd, d) == d && sys2(FCNTL, d, F_GETFD) == 0, "dup2 clears close-on-exec");
+    check(sys2(DUP2, d, fd) == fd && sys3(LSEEK, fd, 0, 1) == sys3(LSEEK, d, 0, 1), "dup2 over an open file");
+
+    // EBADF and EINVAL.
+    i64 gone = d + 1;
+    check(sys1(DUP, gone) == -EBADF && sys2(DUP2, gone, fd) == -EBADF && sys2(DUP2, gone, gone) == -EBADF,
+          "dup of a closed descriptor");
+    check(sys3(DUP3, gone, fd, 0) == -EBADF && sys3(DUP3, gone, gone, 0) == -EINVAL, "dup3 errors");
+    check(sys2(DUP2, fd, -1) == -EBADF && sys2(DUP2, fd, 0x7fffffff) == -EBADF, "dup2 target out of range");
+    check(sys2(FCNTL, gone, F_GETFD) == -EBADF && sys2(FCNTL, gone, 9999) == -EBADF, "fcntl of a closed descriptor");
+    check(sys2(FCNTL, fd, 9999) == -EINVAL, "unknown fcntl command");
+    check(sys3(FCNTL, fd, F_DUPFD, -1) == -EINVAL && sys3(FCNTL, fd, F_DUPFD_CLOEXEC, 0x7fffffff) == -EINVAL,
+          "F_DUPFD bound out of range");
+    check(sys3(FCNTL, fd, F_DUPFD, 10) == 10 && sys3(FCNTL, fd, F_DUPFD, 10) == 11 && sys1(CLOSE, 10) == 0 &&
+              sys1(CLOSE, 11) == 0,
+          "F_DUPFD takes the lowest free at or above the bound");
+
+    // A full table: EMFILE, yet dup2 onto an open descriptor still works.
+    i64 last = -1, got;
+    int n = 0;
+    while (n < 4096 && (got = sys1(DUP, fd)) >= 0) last = got, n++;
+    check(n > 0 && got == -EMFILE, "dup into a full table");
+    check(sys3(FCNTL, fd, F_DUPFD, 0) == -EMFILE && sys3(FCNTL, fd, F_DUPFD_CLOEXEC, last) == -EMFILE,
+          "F_DUPFD into a full table");
+    check(sys2(DUP2, d, last) == last && sys3(DUP3, fd, last, O_CLOEXEC) == last, "dup2 into a full table");
+    for (i64 i = d + 1; i <= last; i++) sys1(CLOSE, i);
+
+    // A pipe written through a dup2'd standard output, then output restored.
+    int p[2];
+    check(sys1(PIPE, p) == 0, "pipe");
+    i64 saved = sys3(FCNTL, 1, F_DUPFD, 10);
+    check(saved >= 10 && sys2(DUP2, p[1], 1) == 1, "redirect standard output");
+    print("piped\n");
+    check(sys2(DUP2, saved, 1) == 1 && sys1(CLOSE, saved) == 0, "restore standard output");
+    char line[8] = {0};
+    check(sys3(READ, p[0], line, 6) == 6 && same(line, "piped\n"), "read what went through fd 1");
+    check((sys2(FCNTL, p[0], F_GETFL) & O_ACCMODE) == O_RDONLY &&
+              (sys2(FCNTL, p[1], F_GETFL) & O_ACCMODE) == O_WRONLY,
+          "pipe access modes");
+    check(sys3(FCNTL, p[0], F_SETFL, O_NONBLOCK) == 0 && sys3(READ, p[0], line, 1) == -EAGAIN,
+          "O_NONBLOCK read of an empty pipe");
+
+    // poll: readiness of a pipe's two ends, and a file that is always ready.
+    struct { int fd; short events, revents; } polled[3] = {{p[0], POLLIN, -1}, {p[1], POLLOUT, -1}, {fd, POLLIN, -1}};
+    check(sys3(POLL, polled, 3, 0) == 2 && polled[0].revents == 0 && polled[1].revents == POLLOUT &&
+              polled[2].revents == POLLIN,
+          "poll an empty pipe");
+    sys3(WRITE, p[1], "z", 1);
+    check(sys3(POLL, polled, 1, -1) == 1 && polled[0].revents == POLLIN, "poll a pipe with data");
+    sys1(CLOSE, p[1]);
+    check(sys3(READ, p[0], line, 1) == 1 && sys3(POLL, polled, 1, 1000) == 1 && polled[0].revents == POLLHUP,
+          "poll a pipe without writer");
+    sys1(CLOSE, p[0]);
+
+    // A handler that runs during poll ends it with EINTR, even with
+    // SA_RESTART: Linux never restarts poll. The signal is sent until the
+    // child is gone, so one that lands before poll blocks is not a failure;
+    // a restarted poll would wait out its timeout and return 0.
+    int ready[2];
+    char c = 0;
+    sys1(PIPE, p);
+    sys1(PIPE, ready);
+    i64 poller = fork_();
+    if (poller == 0) {
+        action(SIGUSR1, count, SA_RESTART);
+        handled = 0;
+        struct { int fd; short events, revents; } in = {p[0], POLLIN, 0};
+        sys3(WRITE, ready[1], &c, 1);
+        i64 n = sys3(POLL, &in, 1, 2000);
+        leave(!(n == -EINTR && handled));
+    }
+    sys3(READ, ready[0], &c, 1);
+    int poll_status = -1;
+    i64 reaped = 0;
+    for (int i = 0; i < 100 && (reaped = sys4(WAIT4, poller, &poll_status, 1, 0)) == 0; i++) {
+        sys2(KILL, poller, SIGUSR1);
+        pause_ms(20);
+    }
+    if (reaped == 0) reaped = sys4(WAIT4, poller, &poll_status, 0, 0);
+    check(reaped == poller && poll_status == 0, "poll interrupted by a handler, not restarted");
+    for (int i = 0; i < 2; i++) sys1(CLOSE, p[i]), sys1(CLOSE, ready[i]);
+
+    // fork inherits duplicates; execve drops only the close-on-exec ones.
+    i64 drop = sys3(FCNTL, fd, F_DUPFD_CLOEXEC, 0), keep = sys1(DUP, fd);
+    check(sys2(FCNTL, drop, F_GETFD) == FD_CLOEXEC && sys2(FCNTL, keep, F_GETFD) == 0, "F_DUPFD_CLOEXEC");
+    i64 at = sys3(LSEEK, fd, 0, 2);
+    // clone as a C library's fork() calls it.
+    int ptid = 0, ctid = 0;
+    i64 child = sys4(CLONE, CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | SIGCHLD, 0, &ptid, &ctid);
+    if (child == 0) leave(ctid != sys0(GETPID) || sys3(WRITE, keep, "h", 1) != 1);
+    check(child > 0 && ptid == child && ctid == 0, "clone sets the thread ids");
+    check(wait_for(child) == 0 && sys3(LSEEK, d, 0, 1) == at + 1, "a child writes through an inherited duplicate");
+    char closed[24], open_[24];
+    decimal(closed, drop);
+    decimal(open_, keep);
+    child = fork_();
+    if (child == 0) {
+        const char *argv[] = {self, "exec-child", closed, open_, 0};
+        const char *envp[] = {"LX=1", 0};
+        sys3(EXECVE, self, argv, envp);
+        leave(1);
+    }
+    check(wait_for(child) == 42 << 8, "execve closes F_DUPFD_CLOEXEC duplicates only");
+    for (i64 i = fd; i <= keep; i++) sys1(CLOSE, i);
+    check(sys1(CLOSE, fd) == -EBADF, "everything closed");
+    print("lx: dup checks ");
+    number(checks);
+    print(", failed ");
+    number(failures);
+    print("\n");
+    return failures;
+}
+
 static int limits(const char *self) {
     path_errors();
     descriptor_errors();
@@ -789,6 +952,10 @@ static int fill_names(void) {
     }
     check(n > 0 && n < 32 && fd == -28, "out of names");
     check(sys2(OPEN, "lx_new", O_CREAT | O_WRONLY) == -28, "still full");
+    check(sys2(83 /* MKDIR */, "lx_dir", 0755) == -28, "no directory when full");
+    check(sys2(83, "lx_n00", 0755) == -EEXIST, "existing name when full");
+    check(sys2(83, "lx_n00/x", 0755) == -20 /* ENOTDIR */, "file as parent when full");
+    check(sys2(83, "lx_none/x", 0755) == -ENOENT, "missing parent when full");
     fd = sys2(OPEN, "lx_n00", O_CREAT | O_WRONLY);
     check(fd >= 0, "O_CREAT opens an existing file when full");
     sys1(CLOSE, fd);
@@ -937,11 +1104,194 @@ static int fill_heap(void) {
     return failures;
 }
 
+// ---- directories -------------------------------------------------------
+// Mode "dirs": the directory calls, relative to the working directory. On
+// Linux, run it with an absolute argv[0] from an empty temporary directory.
+
+enum { STAT = 4, ACCESS = 21, GETCWD = 79, CHDIR = 80, MKDIR = 83, RMDIR = 84, UNLINK = 87,
+       UMASK = 95, GETDENTS64 = 217, MKDIRAT = 258, NEWFSTATAT = 262, UNLINKAT = 263,
+       UTIMENSAT = 280 };
+enum { EPERM = 1, ENODEV = 19, EACCES = 13, EBUSY = 16, ENOTDIR = 20, EISDIR = 21, ERANGE = 34, ENOTEMPTY = 39 };
+enum { AT_FDCWD = -100, AT_REMOVEDIR = 0x200, AT_EMPTY_PATH = 0x1000, O_DIRECTORY = 0200000 };
+enum { DT_DIR = 4, DT_REG = 8 };
+#define LONG_NAME "a_file_name_long_enough_to_need_several_words"
+
+static u64 copy(char *to, const char *from) {
+    u64 n = 0;
+    while ((to[n] = from[n])) n++;
+    return n;
+}
+
+static int cwd_is(const char *home, const char *tail) {
+    char want[512], got[512];
+    u64 n = copy(want, home);
+    if (n == 1 && tail[0]) n = 0; // "/" + "/lxd" is "/lxd"
+    copy(want + n, tail);
+    i64 len = sys2(GETCWD, got, sizeof got);
+    return len == (i64)length(want) + 1 && same(got, want);
+}
+
+// List directory `fd` from its position with getdents64 calls of `size`
+// bytes; checks each record and counts the calls that returned entries.
+struct listing { int calls, entries, dot, dotdot, f1, sub, longname, good; };
+static struct listing list(i64 fd, u64 size, u64 dir_ino, u64 f1_ino) {
+    static char buf[512] __attribute__((aligned(8)));
+    struct listing l = {0, 0, 0, 0, 0, 0, 0, 1};
+    i64 n;
+    while ((n = sys3(GETDENTS64, fd, buf, size)) > 0) {
+        l.calls++;
+        for (i64 at = 0; at < n;) {
+            u64 ino = *(u64 *)(buf + at);
+            unsigned short reclen = *(unsigned short *)(buf + at + 16);
+            unsigned char type = buf[at + 18];
+            const char *name = buf + at + 19;
+            l.good &= reclen % 8 == 0 && reclen >= 24 && at + reclen <= n
+                      && 19 + length(name) < reclen && ino != 0;
+            l.entries++;
+            if (same(name, ".")) l.dot++, l.good &= type == DT_DIR && ino == dir_ino;
+            else if (same(name, "..")) l.dotdot++, l.good &= type == DT_DIR;
+            else if (same(name, "f1")) l.f1++, l.good &= type == DT_REG && ino == f1_ino;
+            else if (same(name, "sub")) l.sub++, l.good &= type == DT_DIR;
+            else if (same(name, LONG_NAME)) l.longname++, l.good &= type == DT_REG;
+            else l.good = 0;
+            at += reclen;
+        }
+    }
+    l.good &= n == 0;
+    return l;
+}
+static int complete(struct listing l) {
+    return l.good && l.entries == 5 && l.dot == 1 && l.dotdot == 1 && l.f1 == 1 && l.sub == 1
+           && l.longname == 1;
+}
+
+static int directories(const char *self) {
+    char home[512], buf[16] = {0};
+    struct stat st, f1st;
+    i64 len = sys2(GETCWD, home, sizeof home);
+    check(len > 1 && home[0] == '/' && home[len - 1] == 0, "getcwd");
+    check(sys2(GETCWD, home, 1) == -ERANGE, "getcwd: buffer too small");
+    check(sys2(GETCWD, KERNEL_ADDRESS, 512) == -EFAULT, "getcwd to kernel pointer");
+    check(sys4(NEWFSTATAT, AT_FDCWD, "", &st, AT_EMPTY_PATH) == 0 && (st.mode & 0170000) == 0040000,
+          "newfstatat of the working directory");
+    check(sys4(NEWFSTATAT, AT_FDCWD, ".", &st, 0x4) == -EINVAL, "newfstatat: bad flag");
+    check(sys2(STAT, "/dev/null", &st) == 0 && (st.mode & 0170000) == 0020000, "stat a device");
+    u64 old = sys1(UMASK, 022);
+    check(sys1(UMASK, old) == 022, "umask");
+
+    check(sys2(MKDIR, "lxd", 0755) == 0, "mkdir");
+    check(sys2(MKDIR, "lxd", 0755) == -EEXIST, "mkdir: exists");
+    check(sys2(MKDIR, "lxd_none/x", 0755) == -ENOENT, "mkdir: no parent");
+    check(sys2(MKDIR, "/", 0755) == -EEXIST, "mkdir: root");
+    check(sys3(MKDIRAT, AT_FDCWD, "lxd/sub", 0755) == 0, "mkdirat");
+    i64 f = sys3(OPEN, "lxd/f1", O_CREAT | O_WRONLY, 0600);
+    check(f >= 0 && sys3(WRITE, f, "one", 3) == 3 && sys1(CLOSE, f) == 0, "create in a directory");
+    check(sys2(MKDIR, "lxd/f1/x", 0755) == -ENOTDIR, "mkdir: parent is a file");
+    f = sys3(OPEN, "lxd/" LONG_NAME, O_CREAT | O_WRONLY, 0600);
+    check(f >= 0 && sys1(CLOSE, f) == 0, "create a long name");
+    check(sys2(STAT, "lxd/f1", &f1st) == 0 && f1st.size == 3 && (f1st.mode & 0170000) == 0100000,
+          "stat a file");
+    check(sys2(STAT, "lxd/sub", &st) == 0 && (st.mode & 0170000) == 0040000, "stat a directory");
+    check(sys2(STAT, "lxd/none", &st) == -ENOENT, "stat: missing");
+    check(sys2(ACCESS, "lxd", 0) == 0 && sys2(ACCESS, "lxd/f1", 6) == 0, "access");
+    check(sys2(ACCESS, "lxd/f1", 1) == -EACCES && sys2(ACCESS, "lxd/no", 0) == -ENOENT,
+          "access: no execute bit, missing");
+    check(sys2(ACCESS, "lxd", 8) == -EINVAL, "access: bad mode");
+    check(sys4(UTIMENSAT, AT_FDCWD, "lxd/none", 0, 0) == -ENOENT, "utimensat: missing");
+    check(sys4(UTIMENSAT, 99, 0, 0, 0) == -EBADF, "utimensat: bad descriptor");
+    // Linux sets the times; RunuX keeps none and refuses.
+    i64 t = sys4(UTIMENSAT, AT_FDCWD, "lxd/f1", 0, 0);
+    check(t == 0 || t == -EPERM, "utimensat on a file");
+
+    // Listings: several calls with a small buffer, one record, then rewound.
+    i64 dfd = sys2(OPEN, "lxd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    check(dfd >= 0, "open a directory");
+    // Before any listing: at the end, Linux's position can be one a read
+    // cannot start from (EINVAL on ext4).
+    check(sys3(READ, dfd, buf, 1) == -EISDIR, "read a directory");
+    check(sys2(FSTAT, dfd, &st) == 0 && (st.mode & 0170000) == 0040000, "fstat a directory");
+    check(sys4(NEWFSTATAT, dfd, "", &st, AT_EMPTY_PATH) == 0 && (st.mode & 0170000) == 0040000,
+          "newfstatat with an empty path");
+    u64 dir_ino = st.ino;
+    struct listing l = list(dfd, 80, dir_ino, f1st.ino);
+    check(complete(l), "getdents64 lists every entry once");
+    check(l.calls >= 3, "getdents64 across calls");
+    check(sys3(GETDENTS64, dfd, buf, sizeof buf) == 0, "getdents64 at the end");
+    check(sys3(LSEEK, dfd, 0, 0) == 0, "rewind a directory");
+    check(sys3(GETDENTS64, dfd, buf, 8) == -EINVAL, "getdents64: buffer too small");
+    check(sys3(GETDENTS64, dfd, KERNEL_ADDRESS, 512) == -EFAULT, "getdents64: kernel pointer");
+    check(complete(list(dfd, 512, dir_ino, f1st.ino)), "getdents64 after rewinding");
+    check(sys2(OPEN, "lxd", O_WRONLY) == -EISDIR, "open a directory for writing");
+    check(sys2(OPEN, "lxd/f1", O_RDONLY | O_DIRECTORY) == -ENOTDIR, "O_DIRECTORY on a file");
+    f = sys2(OPEN, "lxd/f1", O_RDONLY);
+    check(sys3(GETDENTS64, f, buf, sizeof buf) == -ENOTDIR, "getdents64 of a file");
+    check(sys3(GETDENTS64, 99, buf, sizeof buf) == -EBADF, "getdents64 of a bad descriptor");
+    check(sys3(OPENAT, f, "x", O_RDONLY) == -ENOTDIR && sys3(OPENAT, 99, "x", O_RDONLY) == -EBADF,
+          "openat: dirfd not a directory, not open");
+    check(sys3(MKDIRAT, f, "x", 0755) == -ENOTDIR, "mkdirat: dirfd not a directory");
+    check(sys6(MMAP, 0, 4096, 1, 2, dfd, 0) == -ENODEV, "mmap a directory");
+    check(sys3(OPEN, "lxd/new", O_CREAT | O_DIRECTORY | O_RDWR, 0600) == -EINVAL
+          && sys2(OPEN, "lxd/new", O_RDONLY) == -ENOENT, "O_CREAT with O_DIRECTORY");
+    sys1(CLOSE, f);
+    check(sys1(CLOSE, dfd) == 0, "close a directory");
+
+    // Removal: rmdir and unlink refuse each other's kind.
+    check(sys1(RMDIR, "lxd") == -ENOTEMPTY, "rmdir: not empty");
+    check(sys1(UNLINK, "lxd") == -EISDIR, "unlink a directory");
+    check(sys1(RMDIR, "lxd/f1") == -ENOTDIR, "rmdir a file");
+    check(sys3(UNLINKAT, AT_FDCWD, "lxd/sub", 0) == -EISDIR, "unlinkat a directory");
+    check(sys3(UNLINKAT, AT_FDCWD, "lxd/sub", 1) == -EINVAL, "unlinkat: bad flag");
+    check(sys1(RMDIR, "lxd/sub/.") == -EINVAL, "rmdir of .");
+    check(sys1(RMDIR, "lxd/sub/..") == -ENOTEMPTY, "rmdir of ..");
+    check(sys1(RMDIR, "lxd/none") == -ENOENT && sys1(UNLINK, "lxd/none") == -ENOENT,
+          "remove a missing name");
+    check(sys1(RMDIR, "/") == -EBUSY, "rmdir of the root");
+
+    // The working directory: relative opens, fork and execve keep it.
+    check(sys1(CHDIR, "lxd/f1") == -ENOTDIR && sys1(CHDIR, "lxd/none") == -ENOENT,
+          "chdir: not a directory, missing");
+    check(sys1(CHDIR, "lxd//sub/../") == 0 && cwd_is(home, "/lxd"), "chdir, getcwd");
+    f = sys2(OPEN, "f1", O_RDONLY);
+    check(f >= 0 && sys3(READ, f, buf, sizeof buf) == 3 && same(buf, "one"), "relative open");
+    sys1(CLOSE, f);
+    f = sys3(OPENAT, AT_FDCWD, "./sub/../f1", O_RDONLY);
+    check(f >= 0 && sys1(CLOSE, f) == 0, "relative openat with . and ..");
+    i64 child = fork_();
+    if (child == 0) leave(!cwd_is(home, "/lxd") || sys1(CHDIR, "sub") != 0 || !cwd_is(home, "/lxd/sub"));
+    check(wait_for(child) == 0 && cwd_is(home, "/lxd"), "fork copies the working directory");
+    char want[512];
+    u64 n = copy(want, home);
+    copy(want + (n == 1 ? 0 : n), "/lxd");
+    child = fork_();
+    if (child == 0) {
+        const char *argv[] = {self, "cwd-is", want, 0};
+        sys3(EXECVE, self, argv, 0);
+        leave(1);
+    }
+    check(wait_for(child) == 42 << 8, "execve keeps the working directory");
+    check(sys1(CHDIR, "..") == 0 && cwd_is(home, ""), "chdir ..");
+
+    // Clean up; nothing is left behind.
+    check(sys1(UNLINK, "lxd/f1") == 0 && sys3(UNLINKAT, AT_FDCWD, "lxd/" LONG_NAME, 0) == 0, "unlink");
+    check(sys3(UNLINKAT, AT_FDCWD, "lxd/sub", AT_REMOVEDIR) == 0, "unlinkat AT_REMOVEDIR");
+    check(sys1(RMDIR, "lxd") == 0, "rmdir");
+    check(sys2(OPEN, "lxd", O_RDONLY) == -ENOENT, "removed");
+    return failures;
+}
+
+static int cwd_matches(const char *want) {
+    char got[512];
+    return sys2(GETCWD, got, sizeof got) > 0 && same(got, want) ? 42 : 2;
+}
+
 int run(int argc, char **argv) {
     if (argc == 0) return 0;
     if (argc > 1) {
         if (same(argv[1], "exec-child")) return argc == 4 ? exec_child(argv, argv + argc + 1) : 1;
         if (same(argv[1], "limits")) return limits(argv[0]);
+        if (same(argv[1], "dup")) return dups(argv[0]);
+        if (same(argv[1], "dirs")) return directories(argv[0]);
+        if (same(argv[1], "cwd-is")) return argc == 3 ? cwd_matches(argv[2]) : 1;
         if (same(argv[1], "names")) return fill_names();
         if (same(argv[1], "heap")) return fill_heap();
         if (same(argv[1], "no-memory")) return no_memory(argv[0]);

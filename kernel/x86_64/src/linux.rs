@@ -19,6 +19,12 @@ use kcore::linux::{self as abi, err_ret, errno, Delivery, Fd, FdTable, Files, Pi
 use kcore::ramfs::{FsError, RamFs, MAX_FILE};
 use kcore::{signal, usermem};
 
+#[path = "linux_fd.rs"]
+mod fd;
+#[path = "linux_dir.rs"]
+mod dir;
+pub use dir::fs_nodes;
+
 const MAX_FILES: usize = 32;
 const MAX_PIPES: usize = 8;
 const CONSOLE: usize = 1024;
@@ -58,6 +64,8 @@ struct Proc {
     last_status: u32,
     /// Program break; 0 until `brk` first moves it.
     brk: u64,
+    /// Working directory and umask.
+    fsctx: dir::FsContext,
 }
 
 const EMPTY: Proc = Proc {
@@ -68,6 +76,7 @@ const EMPTY: Proc = Proc {
     signals: SigState::new(),
     last_status: 0,
     brk: 0,
+    fsctx: dir::FsContext::ROOT,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +94,8 @@ enum Kind {
 
 struct Io {
     files: Files<Kind, MAX_FILES>,
+    /// Access mode and status flags (`F_GETFL`) of each open-file description.
+    status: [u64; MAX_FILES],
     pipes: [Pipe; MAX_PIPES],
     fs: Option<RamFs>,
     console: [u8; CONSOLE],
@@ -96,6 +107,7 @@ static TABLE: Global<[Proc; sched::MAX_TASKS]> = Global::new([EMPTY; sched::MAX_
 static START: Global<[Option<(TrapFrame, Fpu)>; sched::MAX_TASKS]> = Global::new([None; sched::MAX_TASKS]);
 static IO: Global<Io> = Global::new(Io {
     files: Files::new(),
+    status: [0; MAX_FILES],
     pipes: [const { Pipe::new() }; MAX_PIPES],
     fs: None,
     console: [0; CONSOLE],
@@ -222,7 +234,12 @@ pub fn reset_fs() -> bool {
 pub fn spawn(elf: &[u8], args: &[&[u8]]) -> Result<Option<usize>, LoadError> {
     let (space, entry, sp) = uspace::load_linux(elf, args, &[])?;
     let flags = irq_save();
-    let pid = io(|io| io.files.open(Kind::Console)).and_then(|console| {
+    let pid = io(|io| {
+        let console = io.files.open(Kind::Console)?;
+        io.status[console] = O_RDWR;
+        Some(console)
+    })
+    .and_then(|console| {
         let pid = sched::spawn_in(start, sched::kernel_cr3());
         if pid.is_none() {
             io(|io| io.files.release(console));
@@ -303,7 +320,11 @@ pub fn open_files() -> usize {
 
 fn drop_file(file: usize) {
     io(|io| {
-        if let Some(Kind::File { handle, .. }) = io.files.release(file) {
+        let last = io.files.release(file);
+        if last.is_some() {
+            io.status[file] = 0;
+        }
+        if let Some(Kind::File { handle, .. }) = last {
             if let Some(fs) = io.fs.as_mut() {
                 let _ = fs.close(handle);
             }
@@ -443,13 +464,17 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
             return;
         }
         22 => pipe(pid, a[0], 0),
+        32 => fd::dup(pid, a[0]),
+        33 => fd::dup2(pid, a[0], a[1]),
+        72 => fd::fcntl(pid, a[0], a[1], a[2]),
+        292 => fd::dup3(pid, a[0], a[1], a[2]),
         24 => {
             sched::yield_now();
             cpu::irq_window();
             Ok(0)
         }
         39 => Ok(pid as u64),
-        7 => poll(pid, a[0], a[1]),
+        7 => fd::poll(pid, a[0], a[1], a[2]),
         10 => mprotect(pid, a[0], a[1], a[2]),
         12 => Ok(brk(pid, a[0])),
         // No terminals: every descriptor is "not a tty".
@@ -459,6 +484,7 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         44 => sendto(pid, a[0], a[1], a[2], a[4], a[5]),
         45 => recvfrom(pid, a[0], a[1], a[2], a[4], a[5]),
         49 => bind(pid, a[0], a[1], a[2]),
+        56 => clone(pid, a[0], a[1], a[2], a[3], f),
         57 => fork(pid, f),
         63 => uname(pid, a[0]),
         // One user: root.
@@ -481,7 +507,21 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         62 => kill(a[0], a[1]),
         110 => Ok(proc(pid, |p| p.parent).unwrap_or(0) as u64),
         228 => clock_gettime(pid, a[0], a[1]),
-        257 => openat(pid, a[0], a[1], a[2]),
+        257 => dir::openat(pid, a[0], a[1], a[2]),
+        4 | 6 => dir::newfstatat(pid, u64::from(AT_FDCWD), a[0], a[1], 0),
+        21 => dir::faccessat(pid, u64::from(AT_FDCWD), a[0], a[1]),
+        79 => dir::getcwd(pid, a[0], a[1]),
+        80 => dir::chdir(pid, a[0]),
+        83 => dir::mkdirat(pid, u64::from(AT_FDCWD), a[0]),
+        84 => dir::unlinkat(pid, u64::from(AT_FDCWD), a[0], 0x200),
+        87 => dir::unlinkat(pid, u64::from(AT_FDCWD), a[0], 0),
+        95 => dir::umask(pid, a[0]),
+        217 => dir::getdents64(pid, a[0], a[1], a[2]),
+        258 => dir::mkdirat(pid, a[0], a[1]),
+        262 => dir::newfstatat(pid, a[0], a[1], a[2], a[3]),
+        263 => dir::unlinkat(pid, a[0], a[1], a[2]),
+        269 => dir::faccessat(pid, a[0], a[1], a[2]),
+        280 => dir::utimensat(pid, a[0], a[1]),
         293 => pipe(pid, a[0], a[1]),
         _ => {
             if TRACE_UNKNOWN.load(Ordering::Relaxed) {
@@ -604,29 +644,6 @@ fn arch_prctl(pid: usize, code: u64, addr: u64) -> Sys {
     }
 }
 
-/// `poll` that never waits and reports no events: enough for a runtime that
-/// only checks that its standard descriptors are open.
-fn poll(pid: usize, fds: u64, count: u64) -> Sys {
-    if count > kcore::linux::MAX_FDS as u64 {
-        return Err(errno::EINVAL);
-    }
-    let mut bad = 0;
-    for i in 0..count {
-        let at = fds.checked_add(i * 8).ok_or(errno::EFAULT)?;
-        let mut raw = [0u8; 8];
-        space(pid).copy_from_user(at, 8, &mut raw).ok_or(errno::EFAULT)?;
-        let fd = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        let invalid = fd >= 0 && lookup(pid, fd as u64).is_err();
-        bad += u64::from(invalid);
-        // POLLNVAL for a descriptor that is not open.
-        let revents: u16 = if invalid { 0x20 } else { 0 };
-        if !space(pid).copy_to_user(at + 6, &revents.to_le_bytes()) {
-            return Err(errno::EFAULT);
-        }
-    }
-    Ok(bad)
-}
-
 fn writev(pid: usize, fd: u64, iov: u64, count: u64) -> Sys {
     if count > 64 {
         return Err(errno::EINVAL);
@@ -656,7 +673,7 @@ fn socket(pid: usize, family: u64, kind: u64) -> Sys {
     if family != u64::from(AF_INET) || kind != SOCK_DGRAM {
         return Err(errno::EINVAL);
     }
-    add_fd(pid, Kind::Udp, false)
+    add_fd(pid, Kind::Udp, O_RDWR)
 }
 
 /// The `sockaddr_in` at `ptr` as (address, port).
@@ -739,7 +756,10 @@ const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
+const O_NONBLOCK: u64 = 0o4000;
 const O_CLOEXEC: u64 = 0o2000000;
+/// The `open` flags an open-file description keeps (`F_GETFL`).
+const O_STATUS: u64 = O_ACCMODE | O_APPEND | O_NONBLOCK;
 const AT_FDCWD: u32 = -100i32 as u32;
 
 fn fs_errno(e: FsError) -> u64 {
@@ -750,7 +770,10 @@ fn fs_errno(e: FsError) -> u64 {
         FsError::IsDir => errno::EISDIR,
         FsError::BadFd => errno::EBADF,
         FsError::NoSpace => errno::ENOSPC,
-        FsError::NotEmpty | FsError::Invalid => errno::EINVAL,
+        FsError::NotEmpty => errno::ENOTEMPTY,
+        FsError::Busy => errno::EBUSY,
+        FsError::TooLong => errno::ENAMETOOLONG,
+        FsError::Invalid => errno::EINVAL,
     }
 }
 
@@ -775,22 +798,25 @@ fn user_string(space: &AddressSpace, ptr: u64, out: &mut [u8]) -> Result<usize, 
     Err(errno::ENAMETOOLONG)
 }
 
-/// The absolute form of the path at `ptr` (the working directory is `/`).
+/// The absolute form of the path at `ptr`, relative to the working directory.
 fn user_path(pid: usize, ptr: u64, out: &mut [u8; PATH_MAX]) -> Result<&str, u64> {
-    let n = user_string(&space(pid), ptr, &mut out[1..])?;
-    if n == 0 {
-        return Err(errno::ENOENT);
-    }
-    out[0] = b'/';
-    let start = usize::from(out[1] == b'/');
-    core::str::from_utf8(&out[start..=n]).map_err(|_| errno::ENOENT)
+    let mut raw = [0u8; PATH_MAX];
+    let n = user_string(&space(pid), ptr, &mut raw)?;
+    dir::resolve(pid, &raw[..n], out)
 }
 
-fn add_fd(pid: usize, kind: Kind, cloexec: bool) -> Result<u64, u64> {
+/// A new description of `kind` with the `open` flags `flags`, at the lowest
+/// free descriptor.
+fn add_fd(pid: usize, kind: Kind, flags: u64) -> Result<u64, u64> {
+    let cloexec = flags & O_CLOEXEC != 0;
     let file = io(|io| {
         let file = io.files.open(kind);
-        if let (None, Kind::File { handle, .. }, Some(fs)) = (file, kind, io.fs.as_mut()) {
-            let _ = fs.close(handle);
+        match (file, kind, io.fs.as_mut()) {
+            (None, Kind::File { handle, .. }, Some(fs)) => {
+                let _ = fs.close(handle);
+            }
+            (Some(file), _, _) => io.status[file] = flags & O_STATUS,
+            _ => {}
         }
         file
     })
@@ -806,7 +832,11 @@ fn add_fd(pid: usize, kind: Kind, cloexec: bool) -> Result<u64, u64> {
 
 fn open(pid: usize, path: u64, flags: u64) -> Sys {
     let mut buf = [0u8; PATH_MAX];
-    let path = user_path(pid, path, &mut buf)?;
+    open_path(pid, user_path(pid, path, &mut buf)?, flags)
+}
+
+fn open_path(pid: usize, path: &str, flags: u64) -> Sys {
+    dir::check_open_flags(flags)?;
     if flags & O_ACCMODE == O_ACCMODE {
         return Err(errno::EINVAL);
     }
@@ -833,30 +863,25 @@ fn open(pid: usize, path: u64, flags: u64) -> Sys {
                     Err(e) => return Err(fs_errno(e)),
                 }
             }
-            let handle = fs.open(path).map_err(fs_errno)?;
+            let handle = dir::open_node(fs, path, flags)?;
             if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
                 fs.truncate(handle).map_err(fs_errno)?;
             }
             Ok(Kind::File { handle, flags })
         })?,
     };
-    add_fd(pid, kind, flags & O_CLOEXEC != 0)
+    add_fd(pid, kind, flags)
+}
+
+/// Whether calls on `file` return EAGAIN instead of waiting.
+fn nonblocking(file: usize) -> bool {
+    io(|io| io.status[file] & O_NONBLOCK != 0)
 }
 
 /// Whether `extra` bytes of file data fit while leaving the rest of the kernel
 /// its share of the heap, which panics when exhausted.
 fn heap_has(extra: usize) -> bool {
     heap::free_bytes() >= HEAP_HEADROOM + extra
-}
-
-fn openat(pid: usize, dir: u64, path: u64, flags: u64) -> Sys {
-    let mut first = [0];
-    space(pid).copy_from_user(path, 1, &mut first).ok_or(errno::EFAULT)?;
-    // No directory descriptors: only the working directory or absolute paths.
-    if dir as u32 != AT_FDCWD && first[0] != b'/' {
-        return Err(if lookup(pid, dir).is_ok() { errno::ENOTDIR } else { errno::EBADF });
-    }
-    open(pid, path, flags)
 }
 
 fn close(pid: usize, fd: u64) -> Sys {
@@ -866,7 +891,7 @@ fn close(pid: usize, fd: u64) -> Sys {
 }
 
 fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
-    let (_, kind) = lookup(pid, fd)?;
+    let (file, kind) = lookup(pid, fd)?;
     let space = space(pid);
     let mut buf = [0u8; CHUNK];
     let readable = match kind {
@@ -922,6 +947,9 @@ fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
             if done > 0 || !io(|io| io.files.any(|k| k == Kind::PipeWrite(pipe))) {
                 break;
             }
+            if nonblocking(file) {
+                return Err(errno::EAGAIN);
+            }
             block(pid)?;
         },
         Kind::PipeRead(_) | Kind::PipeWrite(_) => {}
@@ -930,7 +958,7 @@ fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
 }
 
 fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
-    let (_, kind) = lookup(pid, fd)?;
+    let (file, kind) = lookup(pid, fd)?;
     let space = space(pid);
     let writable = match kind {
         Kind::File { flags, .. } => matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR),
@@ -948,8 +976,8 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     if matches!(kind, Kind::Null | Kind::Zero) {
         return Ok(len);
     }
-    if let Kind::File { handle, flags } = kind {
-        if flags & O_APPEND != 0 {
+    if let Kind::File { handle, .. } = kind {
+        if io(|io| io.status[file] & O_APPEND != 0) {
             io(|io| {
                 let fs = io.fs.as_mut().ok_or(FsError::BadFd)?;
                 let size = fs.stat(handle)?.1;
@@ -1002,6 +1030,9 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
                         p.write(chunk)
                     }
                 });
+                if n == 0 && nonblocking(file) {
+                    return if done > 0 { Ok(done) } else { Err(errno::EAGAIN) };
+                }
                 if n == 0 {
                     match block(pid) {
                         Ok(()) => continue,
@@ -1021,32 +1052,16 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
 fn fstat(pid: usize, fd: u64, out: u64) -> Sys {
     const FIFO: u32 = 0o010_000;
     const CHARACTER: u32 = 0o020_000;
-    const REGULAR: u32 = 0o100_000;
     let (file, kind) = lookup(pid, fd)?;
-    let (ino, size, mode) = match kind {
-        Kind::File { handle, .. } => {
-            let (ino, size, _) =
-                io(|io| io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.stat(handle))).map_err(fs_errno)?;
-            (ino, size, REGULAR | 0o644)
-        }
-        Kind::PipeRead(p) | Kind::PipeWrite(p) => (p, 0, FIFO | 0o600),
-        Kind::Console | Kind::Null | Kind::Zero => (file, 0, CHARACTER | 0o666),
-        Kind::Udp => (file, 0, 0o140_000 | 0o666),
+    let stat = match kind {
+        Kind::File { handle, .. } => dir::meta_stat(
+            io(|io| io.fs.as_ref().map_or(Err(FsError::BadFd), |fs| fs.handle_meta(handle))).map_err(fs_errno)?,
+        ),
+        Kind::PipeRead(p) | Kind::PipeWrite(p) => (p as u64 + 1, 0, FIFO | 0o600),
+        Kind::Console | Kind::Null | Kind::Zero => (file as u64 + 1, 0, CHARACTER | 0o666),
+        Kind::Udp => (file as u64 + 1, 0, 0o140_000 | 0o666),
     };
-    // struct stat of x86_64: ino 8, nlink 16, mode 24, size 48, blksize 56,
-    // blocks 64; owner, device and times are zero.
-    let mut st = [0u8; 144];
-    st[8..16].copy_from_slice(&(ino as u64 + 1).to_le_bytes());
-    st[16..24].copy_from_slice(&1u64.to_le_bytes());
-    st[24..28].copy_from_slice(&mode.to_le_bytes());
-    st[48..56].copy_from_slice(&(size as u64).to_le_bytes());
-    st[56..64].copy_from_slice(&PAGE.to_le_bytes());
-    st[64..72].copy_from_slice(&(size as u64).div_ceil(512).to_le_bytes());
-    if space(pid).copy_to_user(out, &st) {
-        Ok(0)
-    } else {
-        Err(errno::EFAULT)
-    }
+    dir::write_stat(&space(pid), out, stat)
 }
 
 fn lseek(pid: usize, fd: u64, offset: u64, whence: u64) -> Sys {
@@ -1074,7 +1089,7 @@ fn lseek(pid: usize, fd: u64, offset: u64, whence: u64) -> Sys {
 
 fn pipe(pid: usize, out: u64, flags: u64) -> Sys {
     let space = space(pid);
-    if flags & !O_CLOEXEC != 0 {
+    if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
         return Err(errno::EINVAL);
     }
     if !space.check(out, 8, true) {
@@ -1088,9 +1103,8 @@ fn pipe(pid: usize, out: u64, flags: u64) -> Sys {
         free
     })
     .ok_or(errno::ENFILE)?;
-    let cloexec = flags & O_CLOEXEC != 0;
-    let r = add_fd(pid, Kind::PipeRead(pipe), cloexec)?;
-    let w = match add_fd(pid, Kind::PipeWrite(pipe), cloexec) {
+    let r = add_fd(pid, Kind::PipeRead(pipe), flags)?;
+    let w = match add_fd(pid, Kind::PipeWrite(pipe), flags | O_WRONLY) {
         Ok(w) => w,
         Err(e) => {
             close(pid, r)?;
@@ -1128,6 +1142,7 @@ fn mmap(pid: usize, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Sy
         None
     } else {
         match lookup(pid, fd)?.1 {
+            Kind::File { handle, .. } if dir::is_dir_handle(handle) => return Err(errno::ENODEV),
             Kind::File { handle, flags } if flags & O_ACCMODE != O_WRONLY => Some(handle),
             Kind::File { .. } => return Err(errno::EACCES),
             _ => return Err(errno::ENODEV),
@@ -1216,6 +1231,35 @@ fn fork(pid: usize, f: &mut TrapFrame) -> Sys {
         }
     });
     Ok(child as u64)
+}
+
+/// `clone` with the flags a C library's `fork()` passes: a new process, never
+/// a thread. The thread id is the process id. CLONE_CHILD_CLEARTID would clear
+/// a word in the child's memory as it exits; no other process can see that
+/// memory (it is never shared), so the request is accepted and has no effect.
+fn clone(pid: usize, flags: u64, stack: u64, parent_tid: u64, child_tid: u64, f: &mut TrapFrame) -> Sys {
+    const CSIGNAL: u64 = 0xFF;
+    const PARENT_SETTID: u64 = 0x0010_0000;
+    const CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CHILD_SETTID: u64 = 0x0100_0000;
+    if flags & !(CSIGNAL | PARENT_SETTID | CHILD_CLEARTID | CHILD_SETTID) != 0
+        || flags & CSIGNAL != abi::SIGCHLD
+        || stack != 0
+    {
+        return Err(errno::EINVAL);
+    }
+    let child = fork(pid, f)?;
+    let tid = (child as u32).to_le_bytes();
+    // As in Linux, a bad address here is not an error of the call.
+    if flags & PARENT_SETTID != 0 {
+        space(pid).copy_to_user(parent_tid, &tid);
+    }
+    if flags & CHILD_SETTID != 0 {
+        if let Some(space) = proc(child as usize, |c| c.space) {
+            space.copy_to_user(child_tid, &tid);
+        }
+    }
+    Ok(child)
 }
 
 /// The strings of a NULL-terminated pointer array, packed into `bytes`.

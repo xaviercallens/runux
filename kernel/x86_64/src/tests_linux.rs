@@ -169,6 +169,31 @@ fn limits() -> bool {
     ends(Some("limits"), exit_status(0))
 }
 
+/// dup, dup2, dup3 and fcntl: shared offsets and flags, a pipe behind fd 1,
+/// close-on-exec across execve, and Linux's errno values. Every frame and
+/// file comes back (`ends`), and the program's own summary has no failure.
+fn duplicates() -> bool {
+    linux::clear_console();
+    let ok = ends(Some("dup"), exit_status(0));
+    let mut out = [0u8; 1024];
+    let n = linux::console(&mut out);
+    let text = &out[..n];
+    let summary = text.windows(11).any(|w| w == b"dup checks ") && text.windows(10).any(|w| w == b", failed 0");
+    ok && summary
+}
+
+/// Directories and the working directory, checked by the program itself;
+/// it removes what it creates.
+fn directories() -> bool {
+    let nodes = linux::fs_nodes();
+    let ok = ends(Some("dirs"), exit_status(0));
+    let kept = linux::fs_nodes() == nodes;
+    if !kept {
+        kprintln!("[INFO] linux mode dirs: {} nodes before, {} after", nodes, linux::fs_nodes());
+    }
+    ok && kept
+}
+
 /// The bounds of the in-memory filesystem. Its names are never removed, so it
 /// is discarded afterwards.
 fn filesystem_full() -> bool {
@@ -220,7 +245,7 @@ pub fn run_all() -> bool {
         kprintln!("[LINUX] FAIL install");
         return false;
     }
-    let cases: [(&str, fn() -> bool); 9] = [
+    let cases: [(&str, fn() -> bool); 11] = [
         ("msrs", msrs),
         ("address_space", address_space),
         ("program_checks", program_checks),
@@ -228,7 +253,9 @@ pub fn run_all() -> bool {
         ("faults", faults),
         ("refusals", refusals),
         ("limits", limits),
+        ("duplicates", duplicates),
         ("out_of_memory", out_of_memory),
+        ("directories", directories),
         ("filesystem_full", filesystem_full),
     ];
     let mut passed = 0;
@@ -279,31 +306,64 @@ pub fn busybox() -> bool {
         kprintln!("[BUSYBOX] no boot module");
         return false;
     };
-    let cases: [&[&[u8]]; 3] = [
+    let cases: [&[&[u8]]; 4] = [
         &[b"busybox", b"echo", b"hello from Ubuntu busybox"],
         &[b"busybox", b"uname", b"-a"],
         &[b"busybox", b"sh", b"-c", b"x=$((6*7)); echo answer=$x"],
+        // Redirections: the shell saves and restores fds with fcntl and dup2.
+        // Only the busybox binary exists, so `read` (a builtin) reads the file
+        // back, and a subshell (clone) prints it.
+        &[b"busybox", b"sh", b"-c", b"set -e; echo redirected > /tmp/a; read x < /tmp/a; (echo \"$x\"); echo err=stderr 1>&2"],
     ];
     linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
     let mut passed = 0;
     for args in cases {
-        let flags = cpu::irq_save();
-        let status = linux::spawn(elf, args).ok().flatten().and_then(|pid| {
-            let end = irq::ticks() + 3_000;
-            while linux::is_running(pid) && irq::ticks() < end {
-                sched::sleep(1);
-            }
-            let ended = !linux::is_running(pid);
-            linux::abort_all();
-            ended.then(|| linux::last_status(pid))
-        });
-        cpu::irq_restore(flags);
+        let status = run_busybox(elf, args);
         passed += usize::from(status == Some(exit_status(0)));
         kprintln!("[BUSYBOX] status {:?}", status);
     }
+    passed += usize::from(busybox_dirs(elf));
     linux::TRACE_UNKNOWN.store(false, core::sync::atomic::Ordering::Relaxed);
-    kprintln!("[BUSYBOX] passed={} of 3", passed);
-    passed == 3
+    kprintln!("[BUSYBOX] passed={} of {}", passed, cases.len() + 1);
+    passed == cases.len() + 1
+}
+
+fn run_busybox(elf: &[u8], args: &[&[u8]]) -> Option<u32> {
+    let flags = cpu::irq_save();
+    let status = linux::spawn(elf, args).ok().flatten().and_then(|pid| {
+        let end = irq::ticks() + 3_000;
+        while linux::is_running(pid) && irq::ticks() < end {
+            sched::sleep(1);
+        }
+        let ended = !linux::is_running(pid);
+        linux::abort_all();
+        ended.then(|| linux::last_status(pid))
+    });
+    cpu::irq_restore(flags);
+    status
+}
+
+/// Directory applets. scripts/ubuntu_busybox.sh runs the same line with
+/// `busybox sh -c` on Linux and compares the output; here it runs the same
+/// way, the shell forking (`clone`) for the applets that need a process.
+const DIRS_SCRIPT: &[u8] = b"mkdir -p /tmp/a/b && touch /tmp/a/f && ls /tmp/a && rm -r /tmp/a && ls /tmp";
+
+fn busybox_dirs(elf: &[u8]) -> bool {
+    // A fresh filesystem, as Linux's side starts from an empty directory:
+    // earlier programs (kselftest_lite) leave files in /tmp.
+    if !(linux::reset_fs() && linux::install("lx", LINUX_ELF)) {
+        return false;
+    }
+    linux::clear_console();
+    let status = run_busybox(elf, &[b"busybox", b"sh", b"-c", DIRS_SCRIPT]);
+    kprintln!("[BUSYBOX] status {:?}", status);
+    let ok = status == Some(exit_status(0));
+    let mut out = [0u8; 1024];
+    let n = linux::console(&mut out);
+    for line in out[..n].split(|&b| b == b'\n') {
+        kprintln!("[BUSYBOX-DIRS] {}", core::str::from_utf8(line).unwrap_or("(not UTF-8)"));
+    }
+    ok
 }
 
 /// Run bench/user/udp_server.c until a client tells it to quit.

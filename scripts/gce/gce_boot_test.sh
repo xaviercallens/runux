@@ -79,9 +79,15 @@ fi
 echo "== serial output (tail)"
 tail -40 "$LOG"
 
+# A failed capability does not stop the kernel, so look for it here.
+if grep -E "\[CAP\] C[0-9]+ (FAIL|TODO)" "$LOG" >&2; then
+    echo "FAIL: a kernel capability did not pass" >&2
+    PASS=0
+fi
+
 if [ "$PASS" -eq 1 ]; then
     echo "PASS: RunuX completed its test run on Compute Engine (UEFI)"
     exit 0
 fi
-echo "FAIL: no test-run completion on the serial console after 5 minutes" >&2
+echo "FAIL: the test run did not complete within 5 minutes, or a capability failed" >&2
 exit 1

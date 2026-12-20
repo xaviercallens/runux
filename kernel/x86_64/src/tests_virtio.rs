@@ -266,3 +266,87 @@ pub fn virtio_net_io() -> bool {
     }
     cards > 0 && ok
 }
+
+/// QEMU's user network: the gateway, which answers ARP and ICMP echo.
+const GATEWAY: [u8; 4] = [10, 0, 2, 2];
+const PINGS: usize = 10;
+/// Upper bound on one ARP or echo exchange, in TSC cycles.
+const NET_TIMEOUT: u64 = 2_000_000_000;
+
+/// The DHCP offer on the first card, which `netsock` uses, read before
+/// `netsock` opens it.
+fn first_card_offer() -> Option<dhcp::Offer> {
+    virtio::find_map(virtio::NET_IDS, |a| {
+        let mut net = virtio::Net::open(a).ok()?;
+        let (mac, xid) = (net.mac, crate::cpu::rdtsc() as u32);
+        let offer = request(&mut net, &dhcp::discover(mac, xid), |f| dhcp::offer(f, mac, xid));
+        net.close();
+        offer.ok().flatten()
+    })
+}
+
+/// ARP and ICMP echo through `netsock` on the first card: the gateway's MAC is
+/// learnt from the ARP reply it sends, ten echo requests with distinct
+/// sequence numbers and 56 bytes of data each get their matching replies, and
+/// a datagram to an address with no known MAC is sent after resolving it by
+/// ARP. `netsock` has the fixed address of QEMU's user network, so the test
+/// runs (Some) only where DHCP offers that address and gateway; None elsewhere.
+pub fn net_arp_icmp() -> Option<bool> {
+    let offer = first_card_offer();
+    if offer.is_none_or(|o| o.address != crate::netsock::IP || o.router != GATEWAY) {
+        kprintln!("[INFO] net_arp_icmp: first card is not on a QEMU user network (offer {:?})", offer.map(|o| (o.address, o.router)));
+        return None;
+    }
+    let start = crate::cpu::rdtsc();
+    crate::time::pit_wait_10ms();
+    let per_10ms = crate::cpu::rdtsc().wrapping_sub(start).max(1);
+    let Some(mac) = crate::netsock::mac() else {
+        kprintln!("[INFO] net_arp_icmp: no network card");
+        return Some(false);
+    };
+    crate::netsock::forget(GATEWAY);
+    let Some(gateway) = crate::netsock::resolve(GATEWAY, NET_TIMEOUT) else {
+        kprintln!("[INFO] net_arp_icmp: no ARP reply from {:?}", GATEWAY);
+        return Some(false);
+    };
+    let learnt = kcore::icmp::unicast(gateway) && gateway != mac && crate::netsock::neighbour(GATEWAY) == Some(gateway);
+    let mut rtts = [0u64; PINGS];
+    for (i, rtt) in rtts.iter_mut().enumerate() {
+        let seq = 0x0100 + i as u16;
+        match crate::netsock::ping(GATEWAY, seq, NET_TIMEOUT) {
+            Some(cycles) => *rtt = cycles,
+            None => {
+                kprintln!("[INFO] net_arp_icmp: no matching echo reply for seq {}", seq);
+                return Some(false);
+            }
+        }
+    }
+    // Nothing answers for an unused address: the replies above came from the
+    // network, not from this kernel.
+    let unused = [10, 0, 2, 99];
+    let silent = crate::netsock::ping(unused, 1, NET_TIMEOUT / 8).is_none() && crate::netsock::neighbour(unused).is_none();
+    rtts.sort_unstable();
+    let median = (rtts[PINGS / 2 - 1] + rtts[PINGS / 2]) / 2;
+    // send() to an address it has no MAC for: it must ask by ARP first. The
+    // datagram goes to the discard port of the host's loopback.
+    crate::netsock::forget(GATEWAY);
+    let sent = crate::netsock::send(GATEWAY, 9, b"RunuX ARP-resolved send");
+    let relearnt = crate::netsock::neighbour(GATEWAY) == Some(gateway);
+    // Leave the card closed, as the boot found it (see `netsock::close`).
+    crate::netsock::close();
+    kprintln!(
+        "[INFO] net_arp_icmp: gateway {:?} at {:02x?} from an ARP reply; {}/{} echo replies (id {:#06x}, {} bytes of data); median rtt {} cycles = {} us; ARP-resolved send {}; {:?} silent {}",
+        GATEWAY,
+        gateway,
+        PINGS,
+        PINGS,
+        crate::netsock::ECHO_ID,
+        crate::netsock::PING_DATA,
+        median,
+        median * 10_000 / per_10ms,
+        if sent && relearnt { "ok" } else { "failed" },
+        unused,
+        silent
+    );
+    Some(learnt && silent && sent && relearnt)
+}
