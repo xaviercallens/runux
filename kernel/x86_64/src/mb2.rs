@@ -5,6 +5,7 @@ pub const BOOTLOADER_MAGIC: u32 = 0x36D7_6289;
 const TAG_END: u32 = 0;
 const TAG_CMDLINE: u32 = 1;
 const TAG_BOOTLOADER_NAME: u32 = 2;
+const TAG_MODULE: u32 = 3;
 const TAG_MEMORY_MAP: u32 = 6;
 const TAG_ACPI_OLD: u32 = 14;
 const TAG_ACPI_NEW: u32 = 15;
@@ -93,6 +94,24 @@ pub fn bootloader_name() -> Option<&'static str> {
 /// The kernel command line (Multiboot2 tag 1), if present.
 pub fn command_line() -> Option<&'static str> {
     tag_string(TAG_CMDLINE)
+}
+
+/// The first boot module (Multiboot2 tag 3): a file the bootloader put in
+/// memory for us. `frames::init` keeps its frames.
+pub fn module() -> Option<&'static [u8]> {
+    let mut found = None;
+    for_each_tag(|ty, p| {
+        if ty != TAG_MODULE || found.is_some() || read_u32(p + 4) < 16 {
+            return;
+        }
+        let (start, end) = (read_u32(p + 8) as usize, read_u32(p + 12) as usize);
+        if let Some(len) = end.checked_sub(start).filter(|_| start != 0) {
+            // SAFETY: the bootloader loaded the module into low memory, which
+            // is identity-mapped, and the frame allocator never hands it out.
+            found = Some(unsafe { core::slice::from_raw_parts(start as *const u8, len) });
+        }
+    });
+    found
 }
 
 /// The string payload of the first tag of type `wanted`.

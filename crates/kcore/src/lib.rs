@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod bitmap;
 pub mod elf;
 pub mod funnel;
+pub mod udp;
 pub mod heap;
 pub mod logring;
 pub mod queue;

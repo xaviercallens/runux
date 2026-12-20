@@ -32,6 +32,8 @@ struct Task {
     entry: Option<fn()>,
     state: State,
     cr3: u64,
+    /// FS base: thread-local storage of a user program.
+    fs: u64,
 }
 
 struct Sched {
@@ -41,7 +43,7 @@ struct Sched {
 }
 
 static SCHED: Global<Sched> = Global::new(Sched {
-    tasks: [Task { rsp: 0, entry: None, state: State::Done, cr3: 0 }; MAX_TASKS],
+    tasks: [Task { rsp: 0, entry: None, state: State::Done, cr3: 0, fs: 0 }; MAX_TASKS],
     count: 0,
     current: 0,
 });
@@ -116,7 +118,7 @@ pub fn spawn_in(entry: fn(), cr3: u64) -> Option<usize> {
             for k in 3..=8 {
                 *top.sub(k) = 0;
             }
-            (*s).tasks[idx] = Task { rsp: top as u64 - 64, entry: Some(entry), state: State::Ready, cr3 };
+            (*s).tasks[idx] = Task { rsp: top as u64 - 64, entry: Some(entry), state: State::Ready, cr3, fs: 0 };
             (*s).count = count.max(idx + 1);
         }
         idx
@@ -218,6 +220,9 @@ fn schedule() {
                     if (*s).tasks[next].cr3 != cpu::read_cr3() {
                         cpu::write_cr3((*s).tasks[next].cr3);
                     }
+                    if (*s).tasks[next].fs != (*s).tasks[cur].fs {
+                        cpu::wrmsr(cpu::MSR_FS_BASE, (*s).tasks[next].fs);
+                    }
                     switch_context(save, (*s).tasks[next].rsp);
                 }
                 return;
@@ -228,6 +233,24 @@ fn schedule() {
         unsafe { asm!("sti", "hlt", "cli") };
         IDLE.store(false, Ordering::SeqCst);
     }
+}
+
+/// Set the current task's FS base. `base` must be a canonical address.
+pub fn set_fs(base: u64) {
+    let flags = irq_save();
+    // SAFETY: interrupts are masked; the MSR exists in long mode and the
+    // caller checked the address.
+    unsafe {
+        let s = SCHED.as_ptr();
+        (*s).tasks[(*s).current].fs = base;
+        cpu::wrmsr(cpu::MSR_FS_BASE, base);
+    }
+    irq_restore(flags);
+}
+
+pub fn fs_base() -> u64 {
+    // SAFETY: single-core read.
+    unsafe { (*SCHED.as_ptr()).tasks[current_id()].fs }
 }
 
 pub fn yield_now() {

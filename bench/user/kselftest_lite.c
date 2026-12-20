@@ -25,6 +25,8 @@ enum {
     READ = 0, WRITE = 1, OPEN = 2, CLOSE = 3, FSTAT = 5, LSEEK = 8, MMAP = 9, MUNMAP = 11,
     SIGACTION = 13, PIPE = 22, YIELD = 24, GETPID = 39, FORK = 57, WAIT4 = 61, KILL = 62,
     GETPPID = 110, CLOCK_GETTIME = 228, EXIT_GROUP = 231,
+    MPROTECT = 10, BRK = 12, IOCTL = 16, WRITEV = 20, SOCKET = 41, SENDTO = 44, RECVFROM = 45,
+    BIND = 49, UNAME = 63, GETUID = 102, SETUID = 105, ARCH_PRCTL = 158,
 };
 enum { RDONLY = 0, WRONLY = 1, RDWR = 2, CREAT = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000 };
 enum { ENOENT = 2, ESRCH = 3, EBADF = 9, ECHILD = 10, EEXIST = 17, EINVAL = 22, EPIPE = 32, ENOSYS = 38 };
@@ -182,6 +184,64 @@ static void clocks(void) {
     check("unknown_syscall", sys0(500) == -ENOSYS);
 }
 
+// What a static C library asks for at start.
+static void libc_startup(void) {
+    char name[6 * 65];
+    check("uname", sys1(UNAME, name) == 0 && name[0] == 'L' && name[4 * 65] == 'x');
+    i64 old = sys1(BRK, 0);
+    int grown = old > 0 && sys1(BRK, old + 8192) == old + 8192;
+    if (grown) *(volatile char *)(old + 8191) = 7;
+    check("brk_grow", grown);
+    check("brk_shrink", grown && sys1(BRK, old) == old);
+    i64 page = sys6(MMAP, 0, 4096, 3, 0x22, -1, 0);
+    check("mprotect_read_only", page > 0 && sys3(MPROTECT, page, 4096, 1) == 0);
+    i64 child = sys0(FORK);
+    if (child == 0) {
+        *(volatile char *)page = 1;
+        leave(0);
+    }
+    check("mprotect_write_faults", child > 0 && (wait_status(child) & 0x7f) == 11);
+    check("mprotect_unaligned", sys3(MPROTECT, page + 1, 4096, 1) == -EINVAL);
+    int p[2];
+    char back[8] = {0};
+    struct { const char *base; u64 len; } v[2] = {{"ab", 2}, {"cd", 2}};
+    check("writev", sys1(PIPE, p) == 0 && sys3(WRITEV, p[1], v, 2) == 4 &&
+                        sys3(READ, p[0], back, 8) == 4 && back[0] == 'a' && back[3] == 'd');
+    check("ioctl_not_a_tty", sys3(IOCTL, p[0], 0x5401, back) == -25);
+    sys1(CLOSE, p[0]);
+    sys1(CLOSE, p[1]);
+    static u64 tls[2];
+    tls[0] = 0x1234;
+    u64 got = 0, base = 0;
+    check("arch_prctl_set_fs", sys2(ARCH_PRCTL, 0x1002, tls) == 0);
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(got));
+    check("fs_relative_load", got == 0x1234);
+    check("arch_prctl_get_fs", sys2(ARCH_PRCTL, 0x1003, &base) == 0 && base == (u64)tls);
+    check("root_identity", sys0(GETUID) == 0 && sys1(SETUID, 0) == 0);
+}
+
+static void sockets(void) {
+    // sockaddr_in for 0.0.0.0:7001, in network byte order.
+    unsigned char me[16] = {2, 0, 0x1b, 0x59};
+    i64 fd = sys3(SOCKET, 2, 2, 0);
+    check("udp_socket", fd >= 0);
+    check("socket_bad_family", sys3(SOCKET, 999, 2, 0) < 0);
+    check("bind_short_address", sys3(BIND, fd, me, 4) == -EINVAL);
+    check("udp_bind", sys3(BIND, fd, me, sizeof me) == 0);
+    u64 st[18] = {0};
+    check("fstat_socket", sys2(FSTAT, fd, st) == 0 && ((unsigned)st[3] & 0170000) == 0140000);
+    // Nobody sends: the receiver waits until it is killed.
+    i64 child = sys0(FORK);
+    if (child == 0) {
+        char data[16];
+        sys6(RECVFROM, fd, (i64)data, sizeof data, 0, 0, 0);
+        leave(0);
+    }
+    for (int i = 0; i < 100; i++) sys0(YIELD);
+    check("udp_recv_blocks", child > 0 && sys2(KILL, child, 9) == 0 && wait_status(child) == 9);
+    sys1(CLOSE, fd);
+}
+
 static int selftests(void) {
     print("TAP version 13\n");
     processes();
@@ -189,6 +249,8 @@ static int selftests(void) {
     memory();
     pipes_and_signals();
     clocks();
+    libc_startup();
+    sockets();
     print("KST done total=");
     number(total);
     print(" failed=");

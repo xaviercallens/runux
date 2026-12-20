@@ -203,6 +203,8 @@ pub fn enable_page_protection() {
     }
 }
 
+pub const MSR_FS_BASE: u32 = 0xC000_0100;
+
 /// # Safety
 /// `msr` must exist on this CPU.
 pub unsafe fn rdmsr(msr: u32) -> u64 {

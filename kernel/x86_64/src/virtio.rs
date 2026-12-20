@@ -682,9 +682,21 @@ impl Net {
         Ok(())
     }
 
+    /// A received frame if one is waiting, without blocking.
+    pub fn try_receive(&mut self, out: &mut [u8; RX_SIZE]) -> Result<Option<usize>, Error> {
+        match self.rx.poll()? {
+            Some((head, used)) => self.take(head, used, out).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The next received frame, copied into `out`; returns its length.
     pub fn receive(&mut self, out: &mut [u8; RX_SIZE]) -> Result<usize, Error> {
         let (head, used) = self.rx.wait()?;
+        self.take(head, used, out)
+    }
+
+    fn take(&mut self, head: u16, used: u32, out: &mut [u8; RX_SIZE]) -> Result<usize, Error> {
         let i = self.heads.iter().position(|&h| h == head).ok_or(Error::BadCompletion)?;
         let len = logic::rx_payload(self.device.modern(), RX_SIZE, used).ok_or(Error::BadCompletion)?;
         self.buffers[i].copy_to(logic::net_hdr(self.device.modern()), &mut out[..len]);
