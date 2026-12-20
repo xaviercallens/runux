@@ -104,6 +104,26 @@ static void memory(void) {
         check("mmap_writable", 0);
         check("munmap", 0);
     }
+    p = sys6(MMAP, 0, 4096, 3, 0x22, -1, 0);
+    i64 child = sys0(FORK);
+    if (child == 0) {
+        volatile unsigned char *m = (volatile unsigned char *)p;
+        m[0] = 1;                    // load the translation
+        sys2(MUNMAP, p, 4096);
+        m[0] = 2;                    // must fault
+        leave(0);
+    }
+    check("access_after_munmap_faults", p > 0 && child > 0 && (wait_status(child) & 0x7f) == 11);
+    volatile unsigned char *m = (volatile unsigned char *)p;
+    m[0] = 3;
+    sys2(MUNMAP, p, 4096);
+    i64 q = sys6(MMAP, 0, 4096, 3, 0x22, -1, 0);
+    check("remap_is_fresh", q > 0 && *(volatile unsigned char *)q == 0);
+    child = sys0(FORK);
+    if (child == 0) leave(*(volatile unsigned char *)q != 0);
+    *(volatile unsigned char *)q = 9;  // write after fork must get a private page
+    check("cow_parent_write_private", child > 0 && wait_status(child) == 0 && *(volatile unsigned char *)q == 9);
+    sys2(MUNMAP, q, 4096);
     check("mmap_zero_length", sys6(MMAP, 0, 0, 3, 0x22, -1, 0) == -EINVAL);
 }
 

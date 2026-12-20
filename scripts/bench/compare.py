@@ -20,7 +20,7 @@ CONFIGS = {"runux": "RunuX", "linux": "Linux", "linuxoff": "Linux mitigations=of
 
 SYSCALL = ("Linux: Meltdown/Spectre/MDS entry and exit work (see the guest's boot lines below), "
            "seccomp/audit/ptrace hooks, preemptible kernel with locking. RunuX: none of these, "
-           "but it switches CR3 twice per call (no PCID), flushing the TLB.")
+           "but it switches CR3 twice per call (with PCID, where the CPU has it, the TLB is kept).")
 PIPE = ("Linux: wait queues and real sleep/wakeup, per-pipe mutex, SMP-safe scheduler (CFS/EEVDF) "
         "with fairness accounting. RunuX: interrupts off instead of locks, one CPU, a blocked "
         "reader polls by yielding in round-robin order, 8 task slots.")
@@ -49,7 +49,7 @@ NOTES = {
         "charges cgroups, and schedules with RCU-deferred teardown. RunuX copies a fixed-size "
         "record and page tables; no threads, no namespaces."),
     "lat_sig_install": ENTRY + ("It also takes the signal-handler lock. RunuX stores into an array with "
-                                "interrupts off, after switching CR3 (a TLB flush) as on every call."),
+                                "interrupts off, after switching CR3 as on every call."),
     "lat_sig_catch": ENTRY + (
         "Linux: siginfo queueing, full extended (AVX) state in the frame, locks. RunuX: a pending "
         "bit and a 512-byte FXSAVE image; no AVX state, no queued signals."),

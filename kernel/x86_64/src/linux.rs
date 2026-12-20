@@ -241,7 +241,7 @@ fn start() {
     };
     // SAFETY: the space maps the kernel image, which holds this code, stack,
     // the GDT and `frame`.
-    unsafe { cpu::write_cr3(space.cr3()) };
+    unsafe { cpu::enter_user_cr3(space.cr3()) };
     // SAFETY: interrupts are off, this task's address space and kernel stack are
     // loaded, and `frame` is a ring-3 frame.
     unsafe { gdt::resume_user(&frame, fpu.0.as_ptr()) };
@@ -352,7 +352,7 @@ pub fn abort_all() {
 pub fn user_trap(f: &mut TrapFrame) -> bool {
     // SAFETY: the kernel tables map the kernel image, this code and stack
     // included, at the same addresses as the process's tables.
-    unsafe { cpu::write_cr3(sched::kernel_cr3()) };
+    unsafe { cpu::leave_user_cr3(sched::kernel_cr3()) };
     let pid = sched::current_id();
     match f.vector {
         entry::VECTOR => system_call(pid, f),
@@ -391,7 +391,7 @@ pub fn user_trap(f: &mut TrapFrame) -> bool {
         terminate(abi::signal_status(abi::SIGSEGV));
     }
     // SAFETY: as in `start`; `execve` may have replaced the space.
-    unsafe { cpu::write_cr3(space(pid).cr3()) };
+    unsafe { cpu::enter_user_cr3(space(pid).cr3()) };
     abi::sysret_ok(LINUX_BASE, USER_TOP, f.rip, f.rcx, f.rflags, f.r11)
 }
 
@@ -897,25 +897,29 @@ fn mmap(pid: usize, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Sy
 
 /// Copy a file's bytes into a fresh private mapping.
 fn map_file(space: &AddressSpace, handle: usize, start: u64, len: u64, offset: u64) -> Result<(), u64> {
-    let mut data = Vec::new();
     io(|io| {
         let fs = io.fs.as_mut().ok_or(errno::EBADF)?;
         let (_, size, at) = fs.stat(handle).map_err(fs_errno)?;
         let n = size.saturating_sub(offset as usize).min(len as usize);
-        if n > 0 {
-            data.try_reserve_exact(n).map_err(|_| errno::ENOMEM)?;
-            data.resize(n, 0);
-            fs.seek(handle, offset as usize).map_err(fs_errno)?;
-            fs.read(handle, &mut data).map_err(fs_errno)?;
-            fs.seek(handle, at).map_err(fs_errno)?;
+        if n == 0 {
+            return Ok(());
         }
-        Ok::<(), u64>(())
-    })?;
-    if space.copy_to_user(start, &data) {
-        Ok(())
-    } else {
-        Err(errno::EFAULT)
-    }
+        fs.seek(handle, offset as usize).map_err(fs_errno)?;
+        let mut failed = None;
+        let filled = space.fill_pages(start, n as u64, |page| match fs.read(handle, page) {
+            Ok(_) => true,
+            Err(e) => {
+                failed = Some(fs_errno(e));
+                false
+            }
+        });
+        fs.seek(handle, at).map_err(fs_errno)?;
+        if filled {
+            Ok(())
+        } else {
+            Err(failed.unwrap_or(errno::EFAULT))
+        }
+    })
 }
 
 fn munmap(pid: usize, addr: u64, len: u64) -> Sys {

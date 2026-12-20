@@ -1,5 +1,6 @@
 // CPU identification, control registers, and segment state.
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// `cpuid` for one leaf. Returns [eax, ebx, ecx, edx].
 pub fn cpuid(leaf: u32) -> [u32; 4] {
@@ -77,6 +78,62 @@ pub fn load_kernel_ss() {
 /// kernel code, stack and data.
 pub unsafe fn write_cr3(pml4: u64) {
     asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags));
+}
+
+// ---- PCID ----------------------------------------------------------------
+//
+// With PCID the TLB survives the two CR3 loads of each Linux trap. PCID 0 is
+// the kernel's; PCID 1 belongs to whichever Linux process returned to ring 3
+// last. Only CPU 0 runs user programs, so none of this is per CPU. Every plain
+// `write_cr3` still uses PCID 0 and flushes it.
+
+static PCID: AtomicBool = AtomicBool::new(false);
+/// Counts changes to user page tables.
+static TABLE_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// What PCID 1 may hold translations for: this root, as of this change count.
+static USER_ROOT: AtomicU64 = AtomicU64::new(0);
+static USER_CHANGES: AtomicU64 = AtomicU64::new(0);
+const NO_FLUSH: u64 = 1 << 63;
+
+/// Turn PCID on if the CPU has it. CR3 must hold PCID 0.
+pub fn enable_pcid() {
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 17) == 0 {
+        return;
+    }
+    // SAFETY: CPUID reports PCID, we are in long mode and CR3[11:0] is zero.
+    unsafe { asm!("mov {t}, cr4", "bts {t}, 17", "mov cr4, {t}", t = out(reg) _, options(nostack)) };
+    PCID.store(true, Ordering::Relaxed);
+}
+
+/// Every write to a user page-table entry must call this.
+pub fn user_tables_changed() {
+    TABLE_CHANGES.fetch_add(1, Ordering::Release);
+}
+
+/// Load a Linux process's tables just before returning to ring 3. PCID 1 is
+/// flushed unless it last held this root and no user table has changed since.
+///
+/// # Safety
+/// As `write_cr3`. CPU 0 only, interrupts off.
+pub unsafe fn enter_user_cr3(pml4: u64) {
+    if !PCID.load(Ordering::Relaxed) {
+        return write_cr3(pml4);
+    }
+    let changes = TABLE_CHANGES.load(Ordering::Acquire);
+    let same = USER_ROOT.swap(pml4, Ordering::Relaxed) == pml4
+        && USER_CHANGES.swap(changes, Ordering::Relaxed) == changes;
+    USER_CHANGES.store(changes, Ordering::Relaxed);
+    write_cr3(pml4 | 1 | if same { NO_FLUSH } else { 0 });
+}
+
+/// Return to the kernel tables from a trap out of a Linux process, keeping
+/// PCID 0's translations.
+///
+/// # Safety
+/// As `write_cr3`. Only after `enter_user_cr3`, so that PCID 0 holds nothing
+/// loaded from user tables.
+pub unsafe fn leave_user_cr3(kernel: u64) {
+    write_cr3(kernel | if PCID.load(Ordering::Relaxed) { NO_FLUSH } else { 0 });
 }
 
 pub fn invlpg(addr: u64) {
