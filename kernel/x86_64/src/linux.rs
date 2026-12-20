@@ -12,7 +12,8 @@ use crate::idt::TrapFrame;
 use crate::process::{self, Fpu, FPU_INIT};
 use crate::sync::Global;
 use crate::uspace::{self, AddressSpace, LoadError, LINUX_BASE, USER_TOP};
-use crate::{entry, frames, gdt, heap, irq, port, sched, serial, time};
+use crate::{entry, frames, gdt, heap, irq, port, sched, seccomp, serial, time};
+use kcore::seccomp::Action;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::linux::{self as abi, err_ret, errno, Delivery, Fd, FdTable, Files, Pipe, SigAction, SigState};
@@ -340,6 +341,7 @@ fn release(pid: usize, status: u32) -> bool {
         (core::mem::replace(&mut p.fds, FdTable::EMPTY), p.space.take(), p.parent)
     });
     fds.0.iter().flatten().for_each(|fd| drop_file(fd.file));
+    seccomp::exit(pid);
     if let Some(space) = space {
         space.destroy();
     }
@@ -400,8 +402,16 @@ pub fn user_trap(f: &mut TrapFrame) -> bool {
     let pid = sched::current_id();
     match f.vector {
         entry::VECTOR => system_call(pid, f),
-        // `int 0x80` is the 32-bit Linux ABI, which is not provided.
-        0x80 => f.rax = err_ret(errno::ENOSYS),
+        // `int 0x80` is the 32-bit Linux ABI, which is not provided; seccomp
+        // filters still see it, with the i386 arch, as on Linux.
+        0x80 => {
+            let a = [f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp].map(|r| r & 0xffff_ffff);
+            f.rax = match seccomp::enter(pid, f.rax, a, f.rip, kcore::seccomp::AUDIT_ARCH_I386) {
+                Action::Allow => err_ret(errno::ENOSYS),
+                Action::Return(v) => v,
+                Action::Kill(sig) => terminate(abi::signal_status(sig)),
+            }
+        }
         32 => {
             irq::on_timer();
             irq::eoi(32);
@@ -449,6 +459,14 @@ fn space(pid: usize) -> AddressSpace {
 fn system_call(pid: usize, f: &mut TrapFrame) {
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
     let (nr, a) = (f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
+    match seccomp::enter(pid, nr, a, f.rip, kcore::seccomp::AUDIT_ARCH_X86_64) {
+        Action::Allow => {}
+        Action::Return(v) => {
+            f.rax = v;
+            return;
+        }
+        Action::Kill(sig) => terminate(abi::signal_status(sig)),
+    }
     let result = match nr {
         0 => read(pid, a[0], a[1], a[2]),
         1 => write(pid, a[0], a[1], a[2]),
@@ -496,7 +514,9 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
                 Err(errno::EPERM)
             }
         }
+        157 => seccomp::prctl(pid, &space(pid), a),
         158 => arch_prctl(pid, a[0], a[1]),
+        317 => seccomp::seccomp(pid, &space(pid), a[0], a[1], a[2]),
         218 => Ok(pid as u64),
         59 => match execve(pid, a[0], a[1], a[2], f) {
             Ok(()) => return,
@@ -1221,6 +1241,7 @@ fn fork(pid: usize, f: &mut TrapFrame) -> Sys {
     set_start(child, Some((frame, unsafe { *process::trap_fpu(f) })));
     set_start_fs(child, sched::fs_base());
     io(|io| parent.fds.0.iter().flatten().for_each(|fd| io.files.retain(fd.file)));
+    seccomp::fork(pid, child);
     proc(child, |c| {
         *c = Proc {
             state: State::Running,

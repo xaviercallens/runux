@@ -19,8 +19,8 @@ from pathlib import Path
 CONFIGS = {"runux": "RunuX", "linux": "Linux", "linuxoff": "Linux mitigations=off"}
 
 SYSCALL = ("Linux: Meltdown/Spectre/MDS entry and exit work (see the guest's boot lines below), "
-           "seccomp/audit/ptrace hooks, preemptible kernel with locking. RunuX: none of these, "
-           "but it switches CR3 twice per call (with PCID, where the CPU has it, the TLB is kept).")
+           "seccomp/audit/ptrace hooks, preemptible kernel with locking. RunuX: a seccomp check "
+           "(one load and compare without a filter) and none of the rest, but it switches CR3 twice per call (with PCID, where the CPU has it, the TLB is kept).")
 PIPE = ("Linux: wait queues and real sleep/wakeup, per-pipe mutex, SMP-safe scheduler (CFS/EEVDF) "
         "with fairness accounting. RunuX: interrupts off instead of locks, one CPU, a blocked "
         "reader polls by yielding in round-robin order, 8 task slots.")
