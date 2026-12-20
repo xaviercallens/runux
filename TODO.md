@@ -27,8 +27,8 @@ son identifiant.
 
 ## Vague 2 : premiers calculs
 
-- [ ] H0 : compiler l'exemple Robertson en statique musl et le lancer sur RunuX — fait quand la sortie est égale à celle de Linux.
-- [ ] H1 : corriger les appels inconnus relevés par H0 — fait quand le journal n'en contient aucun.
+- [x] H0 : compiler l'exemple Robertson en statique musl et le lancer sur RunuX — fait quand la sortie est égale à celle de Linux.
+- [x] H1 : corriger les appels inconnus relevés par H0 — fait quand le journal n'en contient aucun.
 - [ ] G1 : `llama2.c` statique avec stories15M sur RunuX — fait quand les jetons sont identiques à Linux avec la même graine, jetons/s publiés.
 - [ ] X2 : Aeneas sur `kcore::udp::checksum` — fait quand un théorème sur la traduction passe `lake build --wfail` en CI.
 - [ ] X4 : module Rust « hello » chargé dans une VM Ubuntu 26.04 — fait quand 100 chargements ne laissent rien dans `dmesg`.
