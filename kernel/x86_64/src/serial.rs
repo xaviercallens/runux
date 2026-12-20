@@ -77,6 +77,22 @@ fn loopback() -> bool {
 static LOG: crate::sync::Global<kcore::logring::LogRing<4096>> =
     crate::sync::Global::new(kcore::logring::LogRing::new());
 
+/// Records of kernel messages, read by `syslog(2)` and `/dev/kmsg`. Program
+/// output (`write_bytes`) is not part of it.
+pub const KLOG_RECORDS: usize = 256;
+pub type Klog = kcore::klog::KernelLog<KLOG_RECORDS>;
+static KLOG: crate::sync::Global<Klog> = crate::sync::Global::new(Klog::new());
+
+/// Run `f` on the kernel log. `f` must not print. None if the console lock
+/// could not be taken.
+pub fn with_klog<R>(f: impl FnOnce(&mut Klog) -> R) -> Option<R> {
+    let (flags, held) = console_lock();
+    // SAFETY: the console lock is held, so this is the only reference.
+    let r = held.then(|| f(unsafe { &mut *KLOG.as_ptr() }));
+    console_unlock(flags, held);
+    r
+}
+
 /// Held for one whole message, so CPUs do not interleave their output.
 static CONSOLE: AtomicBool = AtomicBool::new(false);
 
@@ -111,6 +127,7 @@ pub fn log_contains(needle: &str) -> bool {
 /// console lock is held.
 struct Serial {
     keep: bool,
+    level: u32,
 }
 
 impl fmt::Write for Serial {
@@ -120,7 +137,10 @@ impl fmt::Write for Serial {
         }
         if self.keep {
             // SAFETY: the console lock is held, so this is the only reference.
-            unsafe { (*LOG.as_ptr()).push(s.as_bytes()) };
+            unsafe {
+                (*LOG.as_ptr()).push(s.as_bytes());
+                (*KLOG.as_ptr()).write(self.level, crate::cpu::rdtsc(), s.as_bytes());
+            }
         }
         Ok(())
     }
@@ -139,8 +159,13 @@ pub fn write_bytes(bytes: &[u8]) {
 
 /// Write one message to the console.
 pub fn print(args: fmt::Arguments) {
+    print_level(kcore::klog::INFO, args);
+}
+
+/// `print` with a `syslog` level, 0 (emergency) to 7 (debug).
+pub fn print_level(level: u32, args: fmt::Arguments) {
     let (flags, held) = console_lock();
-    let _ = fmt::Write::write_fmt(&mut Serial { keep: held }, args);
+    let _ = fmt::Write::write_fmt(&mut Serial { keep: held, level }, args);
     console_unlock(flags, held);
 }
 

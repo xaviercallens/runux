@@ -109,7 +109,7 @@ do
 done
 
 # Each transport must have been exercised, not just whichever device worked.
-for needle in "virtio-blk: capacity=2048" "virtio-net: modern" "virtio-net: legacy"; do
+for needle in "virtio-blk: capacity=2048" "[KLOG] PASS" "virtio-net: modern" "virtio-net: legacy"; do
     if ! grep -qF "$needle" "$LOG"; then
         echo "MISSING output line: $needle" >&2
         FAIL=1

@@ -27,6 +27,8 @@ fn main() {
     build_linux_program(&cc, &out, seccomp, "seccomp_lite.elf", "RUNUX_SECCOMP_ELF");
     let server = "../../bench/user/udp_server.c";
     build_linux_program(&cc, &out, server, "udp_server.elf", "RUNUX_UDPSERVER_ELF");
+    let klog = "../../bench/user/klog_test.c";
+    build_linux_program(&cc, &out, klog, "klog_test.elf", "RUNUX_KLOG_ELF");
     // The benchmark binary that also runs on Linux (scripts/bench/linux_compare.sh).
     let bench = "../../bench/user/lmbench_lite.c";
     build_linux_program(&cc, &out, bench, "lmbench_lite.elf", "RUNUX_LMBENCH_ELF");

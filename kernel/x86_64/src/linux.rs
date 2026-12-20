@@ -44,6 +44,8 @@ const MMAP_HI: u64 = 0x3000_0000;
 const MMAP_MAX: u64 = 64 << 20;
 const PAGE: u64 = frames::PAGE;
 
+pub mod syslog;
+
 type Sys = Result<u64, u64>;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -91,6 +93,8 @@ enum Kind {
     PipeWrite(usize),
     /// The one UDP socket (`netsock`).
     Udp,
+    /// `/dev/kmsg`: the next record to read and the `open` flags.
+    Kmsg { next: u64, flags: u64 },
 }
 
 struct Io {
@@ -431,7 +435,10 @@ pub fn user_trap(f: &mut TrapFrame) -> bool {
                 6 => abi::SIGILL,
                 _ => abi::SIGSEGV,
             };
-            kprintln!("[INFO] linux pid {} signal {}: vector={} rip={:#x}", pid, sig, f.vector, f.rip);
+            serial::print_level(
+                kcore::klog::WARNING,
+                format_args!("[INFO] linux pid {} signal {}: vector={} rip={:#x}\n", pid, sig, f.vector, f.rip),
+            );
             terminate(abi::signal_status(sig));
         }
         _ => {
@@ -507,6 +514,7 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         63 => uname(pid, a[0]),
         // One user: root.
         102 | 104 | 107 | 108 => Ok(0),
+        103 => syslog::syslog(pid, a[0], a[1], a[2]),
         105 | 106 => {
             if a[0] == 0 {
                 Ok(0)
@@ -861,6 +869,7 @@ fn open_path(pid: usize, path: &str, flags: u64) -> Sys {
         return Err(errno::EINVAL);
     }
     let kind = match path {
+        "/dev/kmsg" => syslog::open_kmsg(flags),
         "/dev/null" => Kind::Null,
         "/dev/zero" => Kind::Zero,
         _ => io(|io| {
@@ -915,7 +924,7 @@ fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     let space = space(pid);
     let mut buf = [0u8; CHUNK];
     let readable = match kind {
-        Kind::File { flags, .. } => flags & O_ACCMODE != O_WRONLY,
+        Kind::File { flags, .. } | Kind::Kmsg { flags, .. } => flags & O_ACCMODE != O_WRONLY,
         Kind::PipeWrite(_) => false,
         _ => true,
     };
@@ -929,6 +938,7 @@ fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     match kind {
         Kind::Console | Kind::Null => {}
         Kind::Udp => return Err(errno::EINVAL),
+        Kind::Kmsg { .. } => return syslog::read_kmsg(pid, file, ptr, len),
         Kind::Zero => {
             while done < len {
                 let n = (len - done).min(CHUNK as u64);
@@ -981,7 +991,7 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     let (file, kind) = lookup(pid, fd)?;
     let space = space(pid);
     let writable = match kind {
-        Kind::File { flags, .. } => matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR),
+        Kind::File { flags, .. } | Kind::Kmsg { flags, .. } => matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR),
         Kind::PipeRead(_) => false,
         _ => true,
     };
@@ -995,6 +1005,9 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     let mut done = 0;
     if matches!(kind, Kind::Null | Kind::Zero) {
         return Ok(len);
+    }
+    if matches!(kind, Kind::Kmsg { .. }) {
+        return syslog::write_kmsg(&space, ptr, len);
     }
     if let Kind::File { handle, .. } = kind {
         if io(|io| io.status[file] & O_APPEND != 0) {
@@ -1062,7 +1075,7 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
                 }
                 n
             }
-            Kind::Null | Kind::Zero | Kind::PipeRead(_) => want,
+            Kind::Null | Kind::Zero | Kind::PipeRead(_) | Kind::Kmsg { .. } => want,
         };
         done += n as u64;
     }
@@ -1079,14 +1092,16 @@ fn fstat(pid: usize, fd: u64, out: u64) -> Sys {
         ),
         Kind::PipeRead(p) | Kind::PipeWrite(p) => (p as u64 + 1, 0, FIFO | 0o600),
         Kind::Console | Kind::Null | Kind::Zero => (file as u64 + 1, 0, CHARACTER | 0o666),
+        Kind::Kmsg { .. } => (file as u64 + 1, 0, CHARACTER | 0o644),
         Kind::Udp => (file as u64 + 1, 0, 0o140_000 | 0o666),
     };
     dir::write_stat(&space(pid), out, stat)
 }
 
 fn lseek(pid: usize, fd: u64, offset: u64, whence: u64) -> Sys {
-    let (_, kind) = lookup(pid, fd)?;
+    let (file, kind) = lookup(pid, fd)?;
     let handle = match kind {
+        Kind::Kmsg { flags, .. } => return syslog::seek_kmsg(file, flags, offset, whence),
         Kind::File { handle, .. } => handle,
         Kind::Null | Kind::Zero => return Ok(0),
         _ => return Err(errno::ESPIPE),
