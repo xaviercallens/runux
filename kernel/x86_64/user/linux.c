@@ -26,7 +26,8 @@ enum {
     READ = 0, WRITE = 1, OPEN = 2, CLOSE = 3, FSTAT = 5, LSEEK = 8, MMAP = 9, MUNMAP = 11,
     SIGACTION = 13, SIGRETURN = 15, PIPE = 22, YIELD = 24, GETPID = 39, FORK = 57, EXECVE = 59,
     EXIT = 60, WAIT4 = 61, KILL = 62, GETPPID = 110, CLOCK_GETTIME = 228, EXIT_GROUP = 231,
-    OPENAT = 257, PIPE2 = 293,
+    OPENAT = 257, PIPE2 = 293, SENDFILE = 40, SIGPROCMASK = 14, TIME = 201, READLINKAT = 267,
+    SET_ROBUST_LIST = 273, PRLIMIT64 = 302, RSEQ = 334,
 };
 enum { EINTR = 4, ENOENT = 2, ESRCH = 3, EBADF = 9, ECHILD = 10, EFAULT = 14, EEXIST = 17,
        EINVAL = 22, ESPIPE = 29, EPIPE = 32, ENOSYS = 38 };
@@ -151,6 +152,50 @@ static u64 xmm_round_trip(u64 value, int fork_first) {
 
 // ---- errors ------------------------------------------------------------
 
+// The calls a C library makes at start-up, and their errors.
+static u64 rseq_area[8] __attribute__((aligned(32)));
+static u64 robust_head[3];
+
+static void process_calls(void) {
+    i64 t = 0;
+    check(sys1(TIME, 0) > 1000000 && sys1(TIME, &t) == t && t > 1000000, "time");
+    check(sys1(TIME, KERNEL_ADDRESS) == -EFAULT, "time to kernel pointer");
+    u64 old = 7, set = 1UL << (SIGUSR1 - 1);
+    check(sys4(SIGPROCMASK, 0, &set, &old, 8) == 0 && old == 0, "block a signal");
+    check(sys4(SIGPROCMASK, 2, 0, &old, 8) == 0 && old == set, "read the mask");
+    check(sys4(SIGPROCMASK, 1, &set, 0, 8) == 0 && sys4(SIGPROCMASK, 0, 0, &old, 8) == 0 && old == 0,
+          "unblock a signal");
+    check(sys4(SIGPROCMASK, 3, &set, 0, 8) == -EINVAL, "bad mask operation");
+    check(sys4(SIGPROCMASK, 0, &set, 0, 4) == -EINVAL, "bad mask size");
+    check(sys4(SIGPROCMASK, 0, KERNEL_ADDRESS, 0, 8) == -EFAULT, "mask from kernel pointer");
+    check(sys4(SIGPROCMASK, 2, 0, KERNEL_ADDRESS, 8) == -EFAULT, "mask to kernel pointer");
+    u64 lim[2] = {0, 0}, wanted[2];
+    check(sys4(PRLIMIT64, 0, 7, 0, lim) == 0 && lim[0] > 0 && lim[0] <= lim[1], "prlimit64 NOFILE");
+    wanted[0] = lim[0]; wanted[1] = lim[1];
+    check(sys4(PRLIMIT64, 0, 7, wanted, 0) == 0, "prlimit64 sets the same limit");
+    wanted[0] = 5; wanted[1] = 3;
+    check(sys4(PRLIMIT64, 0, 7, wanted, 0) == -EINVAL, "prlimit64 current above maximum");
+    check(sys4(PRLIMIT64, 0, 99, 0, lim) == -EINVAL, "prlimit64 bad resource");
+    check(sys4(PRLIMIT64, 999999, 7, 0, lim) == -ESRCH, "prlimit64 missing process");
+    check(sys4(PRLIMIT64, 0, 7, KERNEL_ADDRESS, 0) == -EFAULT, "prlimit64 from kernel pointer");
+    check(sys4(PRLIMIT64, 0, 7, 0, KERNEL_ADDRESS) == -EFAULT, "prlimit64 to kernel pointer");
+    robust_head[0] = (u64)robust_head;
+    check(sys2(SET_ROBUST_LIST, robust_head, 24) == 0, "set_robust_list");
+    check(sys2(SET_ROBUST_LIST, robust_head, 8) == -EINVAL, "set_robust_list bad size");
+    char link[8];
+    check(sys4(READLINKAT, -100, "/", link, sizeof link) == -EINVAL, "readlink of a directory");
+    check(sys4(READLINKAT, -100, "lx_missing", link, sizeof link) == -ENOENT, "readlink of a missing file");
+    check(sys4(READLINKAT, -100, "/", link, 0) == -EINVAL, "readlink with no room");
+    check(sys4(SENDFILE, 98, 99, 0, 1) == -EBADF, "sendfile of bad descriptors");
+    u64 sig = 0x53053053;
+    check(sys4(RSEQ, rseq_area, 32, 0x1000, sig) == -EINVAL, "rseq bad flags");
+    check(sys4(RSEQ, (char *)rseq_area + 8, 32, 0, sig) == -EINVAL, "rseq unaligned");
+    check(sys4(RSEQ, rseq_area, 32, 0, sig) == 0, "rseq register");
+    check(sys4(RSEQ, rseq_area, 32, 0, sig) == -16, "rseq registered twice");
+    check(sys4(RSEQ, rseq_area, 32, 1, sig) == 0, "rseq unregister");
+    check(sys4(RSEQ, rseq_area, 32, 1, sig) == -EINVAL, "rseq unregister when none");
+}
+
 static void errors(void) {
     int p[2];
     char c = 0;
@@ -178,6 +223,7 @@ static void errors(void) {
     check(sys2(CLOCK_GETTIME, 99, &p) == -EINVAL, "bad clock");
     check(sys2(CLOCK_GETTIME, 1, KERNEL_ADDRESS) == -EFAULT, "clock to kernel pointer");
     check(sys3(EXECVE, "lx_missing", 0, 0) == -ENOENT, "execve missing file");
+    process_calls();
 }
 
 // ---- files -------------------------------------------------------------
@@ -764,7 +810,7 @@ static void process_corners(void) {
 // ---- descriptor duplication (mode "dup") -------------------------------
 // dup(2), dup2(2), dup3(2) and fcntl(2). Runs unchanged on Linux.
 
-enum { POLL = 7, DUP = 32, DUP2 = 33, CLONE = 56, FCNTL = 72, DUP3 = 292, PRLIMIT64 = 302 };
+enum { POLL = 7, DUP = 32, DUP2 = 33, CLONE = 56, FCNTL = 72, DUP3 = 292 };
 enum { POLLIN = 1, POLLOUT = 4, POLLHUP = 0x10 };
 #define CLONE_PARENT_SETTID 0x00100000UL
 #define CLONE_CHILD_SETTID 0x01000000UL

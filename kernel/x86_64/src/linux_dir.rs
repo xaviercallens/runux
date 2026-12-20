@@ -332,6 +332,19 @@ pub(super) fn faccessat(pid: usize, dirfd: u64, path: u64, mode: u64) -> Sys {
     Ok(0)
 }
 
+/// readlinkat(2): the filesystem has no symbolic links, so an existing path is
+/// not one (EINVAL) and a missing one is ENOENT; /proc does not exist either.
+pub(super) fn readlinkat(pid: usize, dirfd: u64, path: u64, buf: u64, size: u64) -> Sys {
+    if size == 0 || size > i32::MAX as u64 {
+        return Err(errno::EINVAL);
+    }
+    let mut pathbuf = [0u8; PATH_MAX];
+    let (path, _) = at_path(pid, dirfd, path, &mut pathbuf)?;
+    path_stat(path)?;
+    let _ = buf;
+    Err(errno::EINVAL)
+}
+
 /// utimensat(2): path errors are reported, but timestamps are not stored, so
 /// setting them on an existing file is refused with EPERM.
 pub(super) fn utimensat(pid: usize, dirfd: u64, path: u64) -> Sys {
