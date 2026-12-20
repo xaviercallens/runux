@@ -865,6 +865,34 @@ static int dups(const char *self) {
           "poll a pipe without writer");
     sys1(CLOSE, p[0]);
 
+    // A handler that runs during poll ends it with EINTR, even with
+    // SA_RESTART: Linux never restarts poll. The signal is sent until the
+    // child is gone, so one that lands before poll blocks is not a failure;
+    // a restarted poll would wait out its timeout and return 0.
+    int ready[2];
+    char c = 0;
+    sys1(PIPE, p);
+    sys1(PIPE, ready);
+    i64 poller = fork_();
+    if (poller == 0) {
+        action(SIGUSR1, count, SA_RESTART);
+        handled = 0;
+        struct { int fd; short events, revents; } in = {p[0], POLLIN, 0};
+        sys3(WRITE, ready[1], &c, 1);
+        i64 n = sys3(POLL, &in, 1, 2000);
+        leave(!(n == -EINTR && handled));
+    }
+    sys3(READ, ready[0], &c, 1);
+    int poll_status = -1;
+    i64 reaped = 0;
+    for (int i = 0; i < 100 && (reaped = sys4(WAIT4, poller, &poll_status, 1, 0)) == 0; i++) {
+        sys2(KILL, poller, SIGUSR1);
+        pause_ms(20);
+    }
+    if (reaped == 0) reaped = sys4(WAIT4, poller, &poll_status, 0, 0);
+    check(reaped == poller && poll_status == 0, "poll interrupted by a handler, not restarted");
+    for (int i = 0; i < 2; i++) sys1(CLOSE, p[i]), sys1(CLOSE, ready[i]);
+
     // fork inherits duplicates; execve drops only the close-on-exec ones.
     i64 drop = sys3(FCNTL, fd, F_DUPFD_CLOEXEC, 0), keep = sys1(DUP, fd);
     check(sys2(FCNTL, drop, F_GETFD) == FD_CLOEXEC && sys2(FCNTL, keep, F_GETFD) == 0, "F_DUPFD_CLOEXEC");

@@ -344,9 +344,8 @@ fn run_busybox(elf: &[u8], args: &[&[u8]]) -> Option<u32> {
 }
 
 /// Directory applets. scripts/ubuntu_busybox.sh runs the same line with
-/// `busybox sh -c` on Linux and compares the output. Here each command is its
-/// own process (busybox's shell forks with `clone`, which RunuX lacks), and
-/// as with `&&` the first failure stops the line.
+/// `busybox sh -c` on Linux and compares the output; here it runs the same
+/// way, the shell forking (`clone`) for the applets that need a process.
 const DIRS_SCRIPT: &[u8] = b"mkdir -p /tmp/a/b && touch /tmp/a/f && ls /tmp/a && rm -r /tmp/a && ls /tmp";
 
 fn busybox_dirs(elf: &[u8]) -> bool {
@@ -356,23 +355,9 @@ fn busybox_dirs(elf: &[u8]) -> bool {
         return false;
     }
     linux::clear_console();
-    let mut ok = true;
-    for command in DIRS_SCRIPT.split(|&b| b == b'&').filter(|c| !c.is_empty()) {
-        let mut args: [&[u8]; 8] = [b"busybox"; 8];
-        let mut argc = 1;
-        for word in command.split(|&b| b == b' ').filter(|w| !w.is_empty()) {
-            if let Some(slot) = args.get_mut(argc) {
-                *slot = word;
-            }
-            argc += 1;
-        }
-        let status = (argc <= args.len()).then(|| run_busybox(elf, &args[..argc])).flatten();
-        kprintln!("[BUSYBOX] status {:?}", status);
-        if status != Some(exit_status(0)) {
-            ok = false;
-            break;
-        }
-    }
+    let status = run_busybox(elf, &[b"busybox", b"sh", b"-c", DIRS_SCRIPT]);
+    kprintln!("[BUSYBOX] status {:?}", status);
+    let ok = status == Some(exit_status(0));
     let mut out = [0u8; 1024];
     let n = linux::console(&mut out);
     for line in out[..n].split(|&b| b == b'\n') {

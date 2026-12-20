@@ -7,7 +7,7 @@
 // close-on-exec flag belongs to each descriptor. `fork`,
 // `execve`, `close` and process exit already handle every descriptor on its
 // own, so they need nothing more for duplicates.
-use super::{block, drop_file, io, lookup, monotonic, proc, space, Kind, Sys};
+use super::{block, drop_file, io, lookup, monotonic, proc, space, Kind, Sys, RESTART};
 use super::{O_ACCMODE, O_APPEND, O_CLOEXEC, O_NONBLOCK};
 use kcore::linux::{errno, Fd, MAX_FDS};
 
@@ -133,7 +133,9 @@ fn events(kind: Kind) -> Option<u16> {
 /// `poll`: fill in `revents` and count the descriptors that have any. With
 /// no event, a zero timeout returns at once, a negative one waits, and a
 /// positive one waits that many milliseconds. A set with the UDP socket never
-/// waits, since its input cannot be seen in advance.
+/// waits, since its input cannot be seen in advance. A signal handler that
+/// runs while it waits ends it with EINTR: as in Linux (signal(7)), poll is
+/// never restarted, even with SA_RESTART.
 pub(super) fn poll(pid: usize, fds: u64, count: u64, timeout: u64) -> Sys {
     if count > MAX_FDS as u64 {
         return Err(errno::EINVAL);
@@ -174,6 +176,6 @@ pub(super) fn poll(pid: usize, fds: u64, count: u64, timeout: u64) -> Sys {
         if ready > 0 || timeout == 0 || !known || (timeout > 0 && now() >= deadline) {
             return Ok(ready);
         }
-        block(pid)?;
+        block(pid).map_err(|e| if e == RESTART { errno::EINTR } else { e })?;
     }
 }
