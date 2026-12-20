@@ -761,6 +761,141 @@ static void process_corners(void) {
     pause_ms(20);
 }
 
+// ---- descriptor duplication (mode "dup") -------------------------------
+// dup(2), dup2(2), dup3(2) and fcntl(2). Runs unchanged on Linux.
+
+enum { POLL = 7, DUP = 32, DUP2 = 33, CLONE = 56, FCNTL = 72, DUP3 = 292, PRLIMIT64 = 302 };
+enum { POLLIN = 1, POLLOUT = 4, POLLHUP = 0x10 };
+#define CLONE_PARENT_SETTID 0x00100000UL
+#define CLONE_CHILD_SETTID 0x01000000UL
+enum { F_DUPFD = 0, F_GETFD = 1, F_SETFD = 2, F_GETFL = 3, F_SETFL = 4, F_DUPFD_CLOEXEC = 1030,
+       FD_CLOEXEC = 1, O_ACCMODE = 3, O_NONBLOCK = 04000, EAGAIN = 11, EMFILE = 24 };
+
+static void decimal(char *out, u64 v) {
+    char buf[24], *p = buf + 23;
+    *p = 0;
+    do *--p = '0' + v % 10; while (v /= 10);
+    while ((*out++ = *p++)) {}
+}
+
+static int dups(const char *self) {
+    char buf[8] = {0};
+    // A small descriptor limit, so that filling the table is quick on Linux;
+    // RunuX has a fixed table of 16 and refuses the call.
+    u64 limit[2] = {64, 64};
+    sys4(PRLIMIT64, 0, 7 /* RLIMIT_NOFILE */, limit, 0);
+
+    // One open-file description, two descriptors: the offset is shared.
+    i64 fd = sys4(OPENAT, -100, "lx_dup", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    i64 d = sys1(DUP, fd);
+    check(fd >= 3 && d == fd + 1, "dup takes the lowest free descriptor");
+    check(sys3(WRITE, fd, "abcdef", 6) == 6 && sys3(LSEEK, d, 0, 1) == 6, "dup shares the offset");
+    check(sys3(LSEEK, d, 2, 0) == 2 && sys3(READ, fd, buf, 2) == 2 && buf[0] == 'c' && buf[1] == 'd',
+          "a seek through one is seen by the other");
+
+    // Status flags belong to the description, close-on-exec to the descriptor.
+    check((sys2(FCNTL, fd, F_GETFL) & O_ACCMODE) == O_RDWR, "F_GETFL reports the access mode");
+    check(sys3(FCNTL, d, F_SETFL, O_APPEND | O_NONBLOCK | O_WRONLY) == 0 &&
+              (sys2(FCNTL, fd, F_GETFL) & (O_ACCMODE | O_APPEND | O_NONBLOCK)) ==
+                  (O_RDWR | O_APPEND | O_NONBLOCK),
+          "F_SETFL is shared and keeps the access mode");
+    check(sys3(LSEEK, fd, 0, 0) == 0 && sys3(WRITE, fd, "g", 1) == 1 && sys3(LSEEK, d, 0, 1) == 7,
+          "O_APPEND set through a duplicate");
+    check(sys3(FCNTL, fd, F_SETFL, 0) == 0 && (sys2(FCNTL, d, F_GETFL) & (O_APPEND | O_NONBLOCK)) == 0,
+          "F_SETFL clears");
+    check(sys2(FCNTL, fd, F_GETFD) == 0 && sys3(FCNTL, d, F_SETFD, FD_CLOEXEC) == 0 &&
+              sys2(FCNTL, d, F_GETFD) == FD_CLOEXEC && sys2(FCNTL, fd, F_GETFD) == 0,
+          "close-on-exec per descriptor");
+
+    // dup2 and dup3 onto an open descriptor, and onto themselves.
+    check(sys2(DUP2, fd, fd) == fd && sys3(DUP3, fd, fd, 0) == -EINVAL, "same descriptor");
+    check(sys3(DUP3, fd, d, O_WRONLY) == -EINVAL, "dup3 accepts only O_CLOEXEC");
+    check(sys3(DUP3, fd, d, O_CLOEXEC) == d && sys2(FCNTL, d, F_GETFD) == FD_CLOEXEC, "dup3 O_CLOEXEC");
+    check(sys2(DUP2, fd, d) == d && sys2(FCNTL, d, F_GETFD) == 0, "dup2 clears close-on-exec");
+    check(sys2(DUP2, d, fd) == fd && sys3(LSEEK, fd, 0, 1) == sys3(LSEEK, d, 0, 1), "dup2 over an open file");
+
+    // EBADF and EINVAL.
+    i64 gone = d + 1;
+    check(sys1(DUP, gone) == -EBADF && sys2(DUP2, gone, fd) == -EBADF && sys2(DUP2, gone, gone) == -EBADF,
+          "dup of a closed descriptor");
+    check(sys3(DUP3, gone, fd, 0) == -EBADF && sys3(DUP3, gone, gone, 0) == -EINVAL, "dup3 errors");
+    check(sys2(DUP2, fd, -1) == -EBADF && sys2(DUP2, fd, 0x7fffffff) == -EBADF, "dup2 target out of range");
+    check(sys2(FCNTL, gone, F_GETFD) == -EBADF && sys2(FCNTL, gone, 9999) == -EBADF, "fcntl of a closed descriptor");
+    check(sys2(FCNTL, fd, 9999) == -EINVAL, "unknown fcntl command");
+    check(sys3(FCNTL, fd, F_DUPFD, -1) == -EINVAL && sys3(FCNTL, fd, F_DUPFD_CLOEXEC, 0x7fffffff) == -EINVAL,
+          "F_DUPFD bound out of range");
+    check(sys3(FCNTL, fd, F_DUPFD, 10) == 10 && sys3(FCNTL, fd, F_DUPFD, 10) == 11 && sys1(CLOSE, 10) == 0 &&
+              sys1(CLOSE, 11) == 0,
+          "F_DUPFD takes the lowest free at or above the bound");
+
+    // A full table: EMFILE, yet dup2 onto an open descriptor still works.
+    i64 last = -1, got;
+    int n = 0;
+    while (n < 4096 && (got = sys1(DUP, fd)) >= 0) last = got, n++;
+    check(n > 0 && got == -EMFILE, "dup into a full table");
+    check(sys3(FCNTL, fd, F_DUPFD, 0) == -EMFILE && sys3(FCNTL, fd, F_DUPFD_CLOEXEC, last) == -EMFILE,
+          "F_DUPFD into a full table");
+    check(sys2(DUP2, d, last) == last && sys3(DUP3, fd, last, O_CLOEXEC) == last, "dup2 into a full table");
+    for (i64 i = d + 1; i <= last; i++) sys1(CLOSE, i);
+
+    // A pipe written through a dup2'd standard output, then output restored.
+    int p[2];
+    check(sys1(PIPE, p) == 0, "pipe");
+    i64 saved = sys3(FCNTL, 1, F_DUPFD, 10);
+    check(saved >= 10 && sys2(DUP2, p[1], 1) == 1, "redirect standard output");
+    print("piped\n");
+    check(sys2(DUP2, saved, 1) == 1 && sys1(CLOSE, saved) == 0, "restore standard output");
+    char line[8] = {0};
+    check(sys3(READ, p[0], line, 6) == 6 && same(line, "piped\n"), "read what went through fd 1");
+    check((sys2(FCNTL, p[0], F_GETFL) & O_ACCMODE) == O_RDONLY &&
+              (sys2(FCNTL, p[1], F_GETFL) & O_ACCMODE) == O_WRONLY,
+          "pipe access modes");
+    check(sys3(FCNTL, p[0], F_SETFL, O_NONBLOCK) == 0 && sys3(READ, p[0], line, 1) == -EAGAIN,
+          "O_NONBLOCK read of an empty pipe");
+
+    // poll: readiness of a pipe's two ends, and a file that is always ready.
+    struct { int fd; short events, revents; } polled[3] = {{p[0], POLLIN, -1}, {p[1], POLLOUT, -1}, {fd, POLLIN, -1}};
+    check(sys3(POLL, polled, 3, 0) == 2 && polled[0].revents == 0 && polled[1].revents == POLLOUT &&
+              polled[2].revents == POLLIN,
+          "poll an empty pipe");
+    sys3(WRITE, p[1], "z", 1);
+    check(sys3(POLL, polled, 1, -1) == 1 && polled[0].revents == POLLIN, "poll a pipe with data");
+    sys1(CLOSE, p[1]);
+    check(sys3(READ, p[0], line, 1) == 1 && sys3(POLL, polled, 1, 1000) == 1 && polled[0].revents == POLLHUP,
+          "poll a pipe without writer");
+    sys1(CLOSE, p[0]);
+
+    // fork inherits duplicates; execve drops only the close-on-exec ones.
+    i64 drop = sys3(FCNTL, fd, F_DUPFD_CLOEXEC, 0), keep = sys1(DUP, fd);
+    check(sys2(FCNTL, drop, F_GETFD) == FD_CLOEXEC && sys2(FCNTL, keep, F_GETFD) == 0, "F_DUPFD_CLOEXEC");
+    i64 at = sys3(LSEEK, fd, 0, 2);
+    // clone as a C library's fork() calls it.
+    int ptid = 0, ctid = 0;
+    i64 child = sys4(CLONE, CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | SIGCHLD, 0, &ptid, &ctid);
+    if (child == 0) leave(ctid != sys0(GETPID) || sys3(WRITE, keep, "h", 1) != 1);
+    check(child > 0 && ptid == child && ctid == 0, "clone sets the thread ids");
+    check(wait_for(child) == 0 && sys3(LSEEK, d, 0, 1) == at + 1, "a child writes through an inherited duplicate");
+    char closed[24], open_[24];
+    decimal(closed, drop);
+    decimal(open_, keep);
+    child = fork_();
+    if (child == 0) {
+        const char *argv[] = {self, "exec-child", closed, open_, 0};
+        const char *envp[] = {"LX=1", 0};
+        sys3(EXECVE, self, argv, envp);
+        leave(1);
+    }
+    check(wait_for(child) == 42 << 8, "execve closes F_DUPFD_CLOEXEC duplicates only");
+    for (i64 i = fd; i <= keep; i++) sys1(CLOSE, i);
+    check(sys1(CLOSE, fd) == -EBADF, "everything closed");
+    print("lx: dup checks ");
+    number(checks);
+    print(", failed ");
+    number(failures);
+    print("\n");
+    return failures;
+}
+
 static int limits(const char *self) {
     path_errors();
     descriptor_errors();
@@ -942,6 +1077,7 @@ int run(int argc, char **argv) {
     if (argc > 1) {
         if (same(argv[1], "exec-child")) return argc == 4 ? exec_child(argv, argv + argc + 1) : 1;
         if (same(argv[1], "limits")) return limits(argv[0]);
+        if (same(argv[1], "dup")) return dups(argv[0]);
         if (same(argv[1], "names")) return fill_names();
         if (same(argv[1], "heap")) return fill_heap();
         if (same(argv[1], "no-memory")) return no_memory(argv[0]);

@@ -169,6 +169,19 @@ fn limits() -> bool {
     ends(Some("limits"), exit_status(0))
 }
 
+/// dup, dup2, dup3 and fcntl: shared offsets and flags, a pipe behind fd 1,
+/// close-on-exec across execve, and Linux's errno values. Every frame and
+/// file comes back (`ends`), and the program's own summary has no failure.
+fn duplicates() -> bool {
+    linux::clear_console();
+    let ok = ends(Some("dup"), exit_status(0));
+    let mut out = [0u8; 1024];
+    let n = linux::console(&mut out);
+    let text = &out[..n];
+    let summary = text.windows(11).any(|w| w == b"dup checks ") && text.windows(10).any(|w| w == b", failed 0");
+    ok && summary
+}
+
 /// The bounds of the in-memory filesystem. Its names are never removed, so it
 /// is discarded afterwards.
 fn filesystem_full() -> bool {
@@ -220,7 +233,7 @@ pub fn run_all() -> bool {
         kprintln!("[LINUX] FAIL install");
         return false;
     }
-    let cases: [(&str, fn() -> bool); 9] = [
+    let cases: [(&str, fn() -> bool); 10] = [
         ("msrs", msrs),
         ("address_space", address_space),
         ("program_checks", program_checks),
@@ -228,6 +241,7 @@ pub fn run_all() -> bool {
         ("faults", faults),
         ("refusals", refusals),
         ("limits", limits),
+        ("duplicates", duplicates),
         ("out_of_memory", out_of_memory),
         ("filesystem_full", filesystem_full),
     ];
@@ -279,10 +293,14 @@ pub fn busybox() -> bool {
         kprintln!("[BUSYBOX] no boot module");
         return false;
     };
-    let cases: [&[&[u8]]; 3] = [
+    let cases: [&[&[u8]]; 4] = [
         &[b"busybox", b"echo", b"hello from Ubuntu busybox"],
         &[b"busybox", b"uname", b"-a"],
         &[b"busybox", b"sh", b"-c", b"x=$((6*7)); echo answer=$x"],
+        // Redirections: the shell saves and restores fds with fcntl and dup2.
+        // Only the busybox binary exists, so `read` (a builtin) reads the file
+        // back, and a subshell (clone) prints it.
+        &[b"busybox", b"sh", b"-c", b"set -e; echo redirected > /tmp/a; read x < /tmp/a; (echo \"$x\"); echo err=stderr 1>&2"],
     ];
     linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
     let mut passed = 0;
@@ -302,8 +320,8 @@ pub fn busybox() -> bool {
         kprintln!("[BUSYBOX] status {:?}", status);
     }
     linux::TRACE_UNKNOWN.store(false, core::sync::atomic::Ordering::Relaxed);
-    kprintln!("[BUSYBOX] passed={} of 3", passed);
-    passed == 3
+    kprintln!("[BUSYBOX] passed={} of {}", passed, cases.len());
+    passed == cases.len()
 }
 
 /// Run bench/user/udp_server.c until a client tells it to quit.

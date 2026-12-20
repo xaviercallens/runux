@@ -63,7 +63,9 @@ It runs under QEMU and on Google Compute Engine (UEFI VMs).
 ## Linux programs
 
 Supported calls: `read`, `write`, `open`, `openat`, `close`, `fstat`, `lseek`,
-`mmap`, `munmap`, `pipe`, `pipe2`, `fork`, `execve`, `wait4`, `exit`,
+`mmap`, `munmap`, `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl`
+(descriptor and status flags), `fork`, `clone` (as `fork` only), `execve`,
+`wait4`, `exit`,
 `exit_group`, `getpid`, `getppid`, `kill`, `rt_sigaction`, `rt_sigreturn`,
 `clock_gettime`, `sched_yield`. Anything else returns `ENOSYS`.
 [`LinuxAbi.lean`](specs/lean4/RunuxSpec/LinuxAbi.lean) specifies the rules; it
