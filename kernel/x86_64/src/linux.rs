@@ -449,6 +449,7 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
             Ok(0)
         }
         39 => Ok(pid as u64),
+        7 => poll(pid, a[0], a[1]),
         10 => mprotect(pid, a[0], a[1], a[2]),
         12 => Ok(brk(pid, a[0])),
         // No terminals: every descriptor is "not a tty".
@@ -601,6 +602,29 @@ fn arch_prctl(pid: usize, code: u64, addr: u64) -> Sys {
         }
         _ => Err(errno::EINVAL),
     }
+}
+
+/// `poll` that never waits and reports no events: enough for a runtime that
+/// only checks that its standard descriptors are open.
+fn poll(pid: usize, fds: u64, count: u64) -> Sys {
+    if count > kcore::linux::MAX_FDS as u64 {
+        return Err(errno::EINVAL);
+    }
+    let mut bad = 0;
+    for i in 0..count {
+        let at = fds.checked_add(i * 8).ok_or(errno::EFAULT)?;
+        let mut raw = [0u8; 8];
+        space(pid).copy_from_user(at, 8, &mut raw).ok_or(errno::EFAULT)?;
+        let fd = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let invalid = fd >= 0 && lookup(pid, fd as u64).is_err();
+        bad += u64::from(invalid);
+        // POLLNVAL for a descriptor that is not open.
+        let revents: u16 = if invalid { 0x20 } else { 0 };
+        if !space(pid).copy_to_user(at + 6, &revents.to_le_bytes()) {
+            return Err(errno::EFAULT);
+        }
+    }
+    Ok(bad)
 }
 
 fn writev(pid: usize, fd: u64, iov: u64, count: u64) -> Sys {

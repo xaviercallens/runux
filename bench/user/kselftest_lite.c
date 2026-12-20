@@ -25,7 +25,7 @@ enum {
     READ = 0, WRITE = 1, OPEN = 2, CLOSE = 3, FSTAT = 5, LSEEK = 8, MMAP = 9, MUNMAP = 11,
     SIGACTION = 13, PIPE = 22, YIELD = 24, GETPID = 39, FORK = 57, WAIT4 = 61, KILL = 62,
     GETPPID = 110, CLOCK_GETTIME = 228, EXIT_GROUP = 231,
-    MPROTECT = 10, BRK = 12, IOCTL = 16, WRITEV = 20, SOCKET = 41, SENDTO = 44, RECVFROM = 45,
+    MPROTECT = 10, BRK = 12, IOCTL = 16, WRITEV = 20, POLL = 7, SOCKET = 41, SENDTO = 44, RECVFROM = 45,
     BIND = 49, UNAME = 63, GETUID = 102, SETUID = 105, ARCH_PRCTL = 158,
 };
 enum { RDONLY = 0, WRONLY = 1, RDWR = 2, CREAT = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000 };
@@ -208,6 +208,9 @@ static void libc_startup(void) {
     check("writev", sys1(PIPE, p) == 0 && sys3(WRITEV, p[1], v, 2) == 4 &&
                         sys3(READ, p[0], back, 8) == 4 && back[0] == 'a' && back[3] == 'd');
     check("ioctl_not_a_tty", sys3(IOCTL, p[0], 0x5401, back) == -25);
+    struct { int fd; short events, revents; } polled[2] = {{p[0], 0, -1}, {99, 0, -1}};
+    check("poll_open_and_closed_fd",
+          sys3(POLL, polled, 2, 0) == 1 && polled[0].revents == 0 && polled[1].revents == 0x20);
     sys1(CLOSE, p[0]);
     sys1(CLOSE, p[1]);
     static u64 tls[2];

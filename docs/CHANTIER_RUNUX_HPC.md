@@ -3,6 +3,18 @@
 2026-12-20. Plan seulement. RunuX n'est pas un OS : une VM, un programme statique,
 un réseau simple. Pas d'utilisateurs, pas de disque en écriture, pas de `systemd`.
 
+## Résultat de H0 et H1 (2026-12-20)
+
+`scripts/h0_sundials.sh chemin/rusty-SUNDIALS` : l'exemple Robertson, lié en
+statique à 0x400000, donne sur RunuX la même sortie que sur Linux, hors temps
+écoulé. Il a fallu un seul appel de plus, un `poll` minimal (sans attente ni
+événement). Appels encore refusés et tolérés : `set_robust_list`, `rseq`,
+`prlimit64`, `getrandom`, `readlinkat`, `sigaltstack`.
+
+Le temps affiché par le programme est bien plus long sur RunuX (43 ms sous KVM,
+99 ms en émulation, contre 1 ms sous Linux sur l'hôte ; une mesure chacun).
+Cause non analysée : à comparer à un Linux en VM avant toute conclusion.
+
 ## Reprendre Asterinas : ce qui est possible
 
 Le noyau d'[Asterinas](https://github.com/asterinas/asterinas) dépend de son socle
