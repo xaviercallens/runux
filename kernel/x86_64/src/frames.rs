@@ -65,6 +65,14 @@ pub fn init() {
             addr += PAGE;
         }
     });
+    if let Some(module) = mb2::module() {
+        let start = module.as_ptr() as u64;
+        let mut addr = start & !(PAGE - 1);
+        while addr < start + module.len() as u64 && addr / PAGE < MAX_FRAMES {
+            with_map(|m| m.reserve((addr / PAGE) as usize));
+            addr += PAGE;
+        }
+    }
     let info = mb2::info_addr();
     let mut addr = info & !(PAGE - 1);
     while addr < info + u64::from(mb2::total_size()) {

@@ -3,6 +3,7 @@
 
 /// Error numbers, as in `asm-generic/errno*.h`.
 pub mod errno {
+    pub const EPERM: u64 = 1;
     pub const ENOENT: u64 = 2;
     pub const ESRCH: u64 = 3;
     pub const EINTR: u64 = 4;
@@ -21,6 +22,7 @@ pub mod errno {
     pub const EINVAL: u64 = 22;
     pub const ENFILE: u64 = 23;
     pub const EMFILE: u64 = 24;
+    pub const ENOTTY: u64 = 25;
     pub const ENOSPC: u64 = 28;
     pub const ESPIPE: u64 = 29;
     pub const EPIPE: u64 = 32;
@@ -353,14 +355,36 @@ impl Default for SigState {
 // ---- program start and time --------------------------------------------
 
 const AT_PAGESZ: u64 = 6;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_RANDOM: u64 = 25;
+
+/// What the program loader knows about the image, for the auxiliary vector.
+#[derive(Clone, Copy)]
+pub struct AuxInfo {
+    /// Where the program headers are mapped, and how many there are.
+    pub phdr: u64,
+    pub phnum: u64,
+    /// Sixteen bytes for the C library's stack and pointer guards.
+    pub random: [u8; 16],
+}
 
 /// Build the initial stack of a program in `out`, which will be copied to end
-/// at `top` (16-byte aligned): argc, argv, envp, auxv, then the strings.
+/// at `top` (16-byte aligned): argc, argv, envp, auxv, the random bytes, then
+/// the strings.
 /// Returns the stack pointer and the number of bytes used at the end of `out`.
-pub fn build_stack(args: &[&[u8]], envs: &[&[u8]], top: u64, out: &mut [u8]) -> Option<(u64, usize)> {
+pub fn build_stack(
+    args: &[&[u8]],
+    envs: &[&[u8]],
+    aux: AuxInfo,
+    top: u64,
+    out: &mut [u8],
+) -> Option<(u64, usize)> {
     let strings: usize = args.iter().chain(envs).map(|s| s.len() + 1).sum();
-    let words = 1 + args.len() + 1 + envs.len() + 1 + 4;
-    let used = (strings + words * 8).checked_next_multiple_of(16)?;
+    // Five auxiliary entries and the terminator.
+    let words = 1 + args.len() + 1 + envs.len() + 1 + 12;
+    let used = (strings + 16 + words * 8).checked_next_multiple_of(16)?;
     let start = out.len().checked_sub(used)?;
     let sp = top.checked_sub(used as u64)?;
     let image = &mut out[start..];
@@ -380,8 +404,19 @@ pub fn build_stack(args: &[&[u8]], envs: &[&[u8]], top: u64, out: &mut [u8]) -> 
         }
         push(image, 0);
     }
-    push(image, AT_PAGESZ);
-    push(image, 4096);
+    let random = used - strings - 16;
+    let entries = [
+        (AT_PAGESZ, 4096),
+        (AT_PHDR, aux.phdr),
+        (AT_PHENT, 56),
+        (AT_PHNUM, aux.phnum),
+        (AT_RANDOM, sp + random as u64),
+    ];
+    for (key, value) in entries {
+        push(image, key);
+        push(image, value);
+    }
+    image[random..random + 16].copy_from_slice(&aux.random);
     Some((sp, used))
 }
 
@@ -529,7 +564,8 @@ mod tests {
     fn initial_stack_layout() {
         let mut out = [0xAAu8; 256];
         let top = 0x8000_0000;
-        let (sp, used) = build_stack(&[b"ab", b"c"], &[b"X=1"], top, &mut out).unwrap();
+        let aux = AuxInfo { phdr: 0x40_0040, phnum: 7, random: [0x5A; 16] };
+        let (sp, used) = build_stack(&[b"ab", b"c"], &[b"X=1"], aux, top, &mut out).unwrap();
         assert_eq!((sp % 16, top - sp), (0, used as u64));
         let image = &out[256 - used..];
         let word = |i: usize| u64::from_le_bytes(image[i * 8..i * 8 + 8].try_into().unwrap());
@@ -539,8 +575,12 @@ mod tests {
         assert_eq!(text(word(2), 2), b"c\0");
         assert_eq!(word(3), 0);
         assert_eq!(text(word(4), 4), b"X=1\0");
-        assert_eq!([word(5), word(6), word(7), word(8), word(9)], [0, 6, 4096, 0, 0]);
-        assert!(build_stack(&[&[0; 300]], &[], top, &mut out).is_none());
+        assert_eq!([word(5), word(6), word(7)], [0, 6, 4096]);
+        assert_eq!([word(8), word(9), word(10), word(11)], [3, 0x40_0040, 4, 56]);
+        assert_eq!([word(12), word(13), word(14)], [5, 7, 25]);
+        assert_eq!(text(word(15), 16), &[0x5A; 16]);
+        assert_eq!([word(16), word(17)], [0, 0]);
+        assert!(build_stack(&[&[0; 300]], &[], aux, top, &mut out).is_none());
     }
 
     #[test]

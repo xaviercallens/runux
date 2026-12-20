@@ -40,12 +40,19 @@ echo "[1/3] Building kernel/x86_64 (release, x86_64-unknown-none)..."
 echo "[2/3] Building Multiboot2 GRUB ISO..."
 mkdir -p "$ISO_ROOT/boot/grub"
 cp "$KERNEL" "$ISO_ROOT/boot/x86_64_qemu_harness"
+# RUNUX_MODULE: a file the kernel receives as a boot module (never committed).
+MODULE_LINE=""
+if [ -n "${RUNUX_MODULE:-}" ]; then
+    cp "$RUNUX_MODULE" "$ISO_ROOT/boot/module"
+    MODULE_LINE="module2 /boot/module"
+fi
 cat > "$ISO_ROOT/boot/grub/grub.cfg" <<EOF
 set timeout=0
 set default=0
 
 menuentry "RunuX x86_64" {
     multiboot2 /boot/x86_64_qemu_harness ${RUNUX_CMDLINE:-}
+    $MODULE_LINE
     boot
 }
 EOF

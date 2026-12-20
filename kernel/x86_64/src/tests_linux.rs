@@ -2,6 +2,7 @@
 // runs on Linux, checks each call from ring 3. These tests run it and check
 // from outside how it ended and that nothing stayed allocated. They are not
 // part of the 50-item capability score; a failure fails the boot.
+use crate::mb2;
 use crate::process::{self, mode, Status};
 use crate::uspace::{self, AddressSpace, LINUX_BASE, USER_TOP};
 use crate::{cpu, frames, irq, linux, sched};
@@ -269,6 +270,40 @@ fn run_program(name: &str, elf: &'static [u8], path: &[u8], deadline: u64) -> Op
     });
     cpu::irq_restore(flags);
     status
+}
+
+/// Run an unmodified Ubuntu `busybox-static`, given to the bootloader as a
+/// module. It is loaded from there: it is larger than a ramfs file.
+pub fn busybox() -> bool {
+    let Some(elf) = mb2::module() else {
+        kprintln!("[BUSYBOX] no boot module");
+        return false;
+    };
+    let cases: [&[&[u8]]; 3] = [
+        &[b"busybox", b"echo", b"hello from Ubuntu busybox"],
+        &[b"busybox", b"uname", b"-a"],
+        &[b"busybox", b"sh", b"-c", b"x=$((6*7)); echo answer=$x"],
+    ];
+    linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
+    let mut passed = 0;
+    for args in cases {
+        let flags = cpu::irq_save();
+        let status = linux::spawn(elf, args).ok().flatten().and_then(|pid| {
+            let end = irq::ticks() + 3_000;
+            while linux::is_running(pid) && irq::ticks() < end {
+                sched::sleep(1);
+            }
+            let ended = !linux::is_running(pid);
+            linux::abort_all();
+            ended.then(|| linux::last_status(pid))
+        });
+        cpu::irq_restore(flags);
+        passed += usize::from(status == Some(exit_status(0)));
+        kprintln!("[BUSYBOX] status {:?}", status);
+    }
+    linux::TRACE_UNKNOWN.store(false, core::sync::atomic::Ordering::Relaxed);
+    kprintln!("[BUSYBOX] passed={} of 3", passed);
+    passed == 3
 }
 
 /// Run bench/user/udp_server.c until a client tells it to quit.

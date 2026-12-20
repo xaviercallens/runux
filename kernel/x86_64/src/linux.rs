@@ -31,6 +31,8 @@ const ARG_COUNT: usize = 16;
 const MAX_NODES: usize = 32;
 const HEAP_HEADROOM: usize = 256 << 10;
 const MMAP_LO: u64 = 0x1000_0000;
+/// The heap of `brk`, above any image and below the `mmap` area.
+const BRK_BASE: u64 = 0x0800_0000;
 const MMAP_HI: u64 = 0x3000_0000;
 const MMAP_MAX: u64 = 64 << 20;
 const PAGE: u64 = frames::PAGE;
@@ -54,6 +56,8 @@ struct Proc {
     signals: SigState,
     /// `wait4` status of the last process that left this slot.
     last_status: u32,
+    /// Program break; 0 until `brk` first moves it.
+    brk: u64,
 }
 
 const EMPTY: Proc = Proc {
@@ -63,6 +67,7 @@ const EMPTY: Proc = Proc {
     fds: FdTable::EMPTY,
     signals: SigState::new(),
     last_status: 0,
+    brk: 0,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -123,6 +128,16 @@ fn io<R>(f: impl FnOnce(&mut Io) -> R) -> R {
 fn set_start(pid: usize, value: Option<(TrapFrame, Fpu)>) {
     // SAFETY: interrupts are masked and only the new task reads its slot.
     unsafe { (*START.as_ptr())[pid] = value };
+}
+
+/// FS base each new process starts with.
+use crate::sched::MAX_TASKS;
+
+static START_FS: Global<[u64; MAX_TASKS]> = Global::new([0; MAX_TASKS]);
+
+fn set_start_fs(pid: usize, base: u64) {
+    // SAFETY: interrupts are masked and only the new task reads its slot.
+    unsafe { (*START_FS.as_ptr())[pid] = base };
 }
 
 /// Calibrate the clock. Call once before the first process.
@@ -245,6 +260,11 @@ fn start() {
     // SAFETY: the space maps the kernel image, which holds this code, stack,
     // the GDT and `frame`.
     unsafe { cpu::enter_user_cr3(space.cr3()) };
+    // Taken, so that a later program in this slot starts from zero.
+    // SAFETY: interrupts are off and only this task takes its slot.
+    let fs = unsafe { core::mem::take(&mut (*START_FS.as_ptr())[pid]) };
+    gdt::load_user_fs();
+    sched::set_fs(fs);
     // SAFETY: interrupts are off, this task's address space and kernel stack are
     // loaded, and `frame` is a ring-3 frame.
     unsafe { gdt::resume_user(&frame, fpu.0.as_ptr()) };
@@ -429,11 +449,28 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
             Ok(0)
         }
         39 => Ok(pid as u64),
+        10 => mprotect(pid, a[0], a[1], a[2]),
+        12 => Ok(brk(pid, a[0])),
+        // No terminals: every descriptor is "not a tty".
+        16 => Err(errno::ENOTTY),
+        20 => writev(pid, a[0], a[1], a[2]),
         41 => socket(pid, a[0], a[1]),
         44 => sendto(pid, a[0], a[1], a[2], a[4], a[5]),
         45 => recvfrom(pid, a[0], a[1], a[2], a[4], a[5]),
         49 => bind(pid, a[0], a[1], a[2]),
         57 => fork(pid, f),
+        63 => uname(pid, a[0]),
+        // One user: root.
+        102 | 104 | 107 | 108 => Ok(0),
+        105 | 106 => {
+            if a[0] == 0 {
+                Ok(0)
+            } else {
+                Err(errno::EPERM)
+            }
+        }
+        158 => arch_prctl(pid, a[0], a[1]),
+        218 => Ok(pid as u64),
         59 => match execve(pid, a[0], a[1], a[2], f) {
             Ok(()) => return,
             Err(e) => Err(e),
@@ -445,7 +482,12 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         228 => clock_gettime(pid, a[0], a[1]),
         257 => openat(pid, a[0], a[1], a[2]),
         293 => pipe(pid, a[0], a[1]),
-        _ => Err(errno::ENOSYS),
+        _ => {
+            if TRACE_UNKNOWN.load(Ordering::Relaxed) {
+                kprintln!("[INFO] unknown system call {}", nr);
+            }
+            Err(errno::ENOSYS)
+        }
     };
     match result {
         Ok(v) => f.rax = v,
@@ -463,6 +505,9 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
     }
 }
 
+/// Log unimplemented calls while a foreign program is being brought up.
+pub static TRACE_UNKNOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Internal: a signal interrupted a blocked call. Not a Linux errno.
 const RESTART: u64 = 512;
 
@@ -478,6 +523,103 @@ fn block(pid: usize) -> Result<(), u64> {
     // Lets the timer tick even when every task is blocked in the kernel.
     cpu::irq_window();
     Ok(())
+}
+
+// ---- what a C library asks for at start ---------------------------------
+
+fn mprotect(pid: usize, addr: u64, len: u64, prot: u64) -> Sys {
+    if addr % PAGE != 0 || prot > 7 {
+        return Err(errno::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let (write, exec) = (prot & 2 != 0, prot & 4 != 0);
+    if write && exec {
+        return Err(errno::EACCES);
+    }
+    if !usermem::range_ok(LINUX_BASE, USER_TOP, addr, len) {
+        return Err(errno::ENOMEM);
+    }
+    if space(pid).restrict(addr, len.div_ceil(PAGE), prot != 0, write, exec) {
+        Ok(0)
+    } else {
+        Err(errno::ENOMEM)
+    }
+}
+
+/// Returns the break, moved to `to` if that is possible.
+fn brk(pid: usize, to: u64) -> u64 {
+    let old = match proc(pid, |p| p.brk) {
+        0 => BRK_BASE,
+        b => b,
+    };
+    if !(BRK_BASE..=MMAP_LO).contains(&to) {
+        return old;
+    }
+    let (have, want) = (old.next_multiple_of(PAGE), to.next_multiple_of(PAGE));
+    let space = space(pid);
+    if want > have {
+        let pages = (want - have) / PAGE;
+        if space.map_region(have, want, pages, true, true, false).is_none() {
+            return old;
+        }
+    } else if have > want {
+        space.unmap(want, (have - want) / PAGE);
+    }
+    proc(pid, |p| p.brk = to);
+    to
+}
+
+fn uname(pid: usize, out: u64) -> Sys {
+    let mut name = [0u8; 6 * 65];
+    for (i, field) in ["Linux", "runux", "6.0.0-runux", "RunuX", "x86_64", "(none)"].iter().enumerate() {
+        name[i * 65..i * 65 + field.len()].copy_from_slice(field.as_bytes());
+    }
+    if space(pid).copy_to_user(out, &name) {
+        Ok(0)
+    } else {
+        Err(errno::EFAULT)
+    }
+}
+
+fn arch_prctl(pid: usize, code: u64, addr: u64) -> Sys {
+    const SET_FS: u64 = 0x1002;
+    const GET_FS: u64 = 0x1003;
+    match code {
+        SET_FS if addr < USER_TOP => {
+            sched::set_fs(addr);
+            Ok(0)
+        }
+        SET_FS => Err(errno::EPERM),
+        GET_FS => {
+            if space(pid).copy_to_user(addr, &sched::fs_base().to_le_bytes()) {
+                Ok(0)
+            } else {
+                Err(errno::EFAULT)
+            }
+        }
+        _ => Err(errno::EINVAL),
+    }
+}
+
+fn writev(pid: usize, fd: u64, iov: u64, count: u64) -> Sys {
+    if count > 64 {
+        return Err(errno::EINVAL);
+    }
+    let mut total = 0;
+    for i in 0..count {
+        let mut entry = [0u8; 16];
+        let at = iov.checked_add(i * 16).ok_or(errno::EFAULT)?;
+        space(pid).copy_from_user(at, 16, &mut entry).ok_or(errno::EFAULT)?;
+        let word = |k: usize| u64::from_le_bytes(core::array::from_fn(|b| entry[k + b]));
+        let n = write(pid, fd, word(0), word(8))?;
+        total += n;
+        if n < word(8) {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 // ---- UDP sockets -------------------------------------------------------
@@ -1038,6 +1180,7 @@ fn fork(pid: usize, f: &mut TrapFrame) -> Sys {
     frame.rax = 0;
     // SAFETY: `trap_fpu` is the live FXSAVE area of this trap.
     set_start(child, Some((frame, unsafe { *process::trap_fpu(f) })));
+    set_start_fs(child, sched::fs_base());
     io(|io| parent.fds.0.iter().flatten().for_each(|fd| io.files.retain(fd.file)));
     proc(child, |c| {
         *c = Proc {
@@ -1124,8 +1267,10 @@ fn execve(pid: usize, path: u64, argv: u64, envp: u64, f: &mut TrapFrame) -> Res
     })?;
     // Past the point of no return.
     old.destroy();
+    sched::set_fs(0);
     let closed = proc(pid, |p| {
         p.space = Some(space);
+        p.brk = 0;
         p.signals.exec();
         let mut closed = FdTable::EMPTY;
         for (from, to) in p.fds.0.iter_mut().zip(closed.0.iter_mut()) {

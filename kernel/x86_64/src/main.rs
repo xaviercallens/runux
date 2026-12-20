@@ -220,6 +220,10 @@ pub extern "C" fn kmain() -> ! {
     if requested && !tests_linux::lmbench() {
         port::qemu_exit(0x11);
     }
+    // Only on request: `multiboot2 <kernel> busybox` with the binary as module.
+    if mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "busybox")) && !tests_linux::busybox() {
+        port::qemu_exit(0x11);
+    }
     // Only on request: `multiboot2 <kernel> netsrv`.
     let serve = mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "netsrv"));
     if serve && !tests_linux::udp_server() {

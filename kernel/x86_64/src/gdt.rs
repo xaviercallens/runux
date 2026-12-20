@@ -139,7 +139,6 @@ resume_user:
     mov ax, {data}
     mov ds, ax
     mov es, ax
-    mov fs, ax
     mov gs, ax
     mov rsp, rdi
     pop r15
@@ -164,6 +163,13 @@ resume_user:
     data = const USER_DATA,
     code = const USER_CODE,
 );
+
+/// Give FS the user data selector. This zeroes its base, so set the base after.
+pub fn load_user_fs() {
+    // SAFETY: a ring-3 data selector may be loaded in ring 0, and the kernel
+    // does not use FS.
+    unsafe { core::arch::asm!("mov fs, {0:x}", in(reg) USER_DATA, options(nostack, preserves_flags)) };
+}
 
 extern "C" {
     /// # Safety

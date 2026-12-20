@@ -332,6 +332,36 @@ impl AddressSpace {
         true
     }
 
+    /// `mprotect`: take permissions away, or restate them. Write access is never
+    /// added to a page that lacks it (it may be shared); false for that and for
+    /// an unmapped page, with nothing changed.
+    pub fn restrict(&self, start: u64, pages: u64, access: bool, writable: bool, exec: bool) -> bool {
+        let allowed = (0..pages).all(|k| {
+            self.lookup(start + k * PAGE)
+                .is_some_and(|(_, _, e)| !writable || e & (WRITABLE | COW) != 0)
+        });
+        if !allowed {
+            return false;
+        }
+        for k in 0..pages {
+            if let Some((table, i, e)) = self.lookup(start + k * PAGE) {
+                let mut new = e & (ADDR_MASK | PRESENT);
+                if access {
+                    new |= USER;
+                }
+                // A copy-on-write page stays read-only until its fault.
+                if writable {
+                    new |= e & (WRITABLE | COW);
+                }
+                if !exec {
+                    new |= NO_EXECUTE;
+                }
+                set_entry(table, i, new);
+            }
+        }
+        true
+    }
+
     /// Change the permissions of a mapped, unshared page.
     pub fn protect(&self, vaddr: u64, access: bool, writable: bool, exec: bool) {
         if let Some((table, i, e)) = self.lookup(vaddr) {
@@ -490,13 +520,39 @@ pub fn load(data: &[u8]) -> Result<(AddressSpace, u64), LoadError> {
 
 /// Load a static Linux x86_64 executable with its initial stack. Returns the
 /// space, the entry point and the stack pointer.
+/// The auxiliary-vector facts about an image `elf::parse` has accepted. The
+/// program headers are found through the loadable segment that holds them.
+fn aux_info(data: &[u8]) -> kcore::linux::AuxInfo {
+    let word = |at: usize| {
+        data.get(at..at + 8).and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes)
+    };
+    let half = |at: usize| {
+        data.get(at..at + 2).and_then(|b| b.try_into().ok()).map_or(0, u16::from_le_bytes)
+    };
+    let (phoff, phnum) = (word(32), u64::from(half(56)));
+    let mut phdr = 0;
+    for i in 0..phnum {
+        let at = phoff.saturating_add(i * 56) as usize;
+        let (kind, offset, vaddr, size) = (half(at), word(at + 8), word(at + 16), word(at + 32));
+        if kind == 1 && offset <= phoff && phoff - offset < size {
+            phdr = vaddr + (phoff - offset);
+        }
+    }
+    // Not cryptographic: there is no entropy source yet.
+    let mut random = [0; 16];
+    random[..8].copy_from_slice(&cpu::rdtsc().wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+    random[8..].copy_from_slice(&cpu::rdtsc().wrapping_mul(0xBF58_476D_1CE4_E5B9).to_le_bytes());
+    kcore::linux::AuxInfo { phdr, phnum, random }
+}
+
 pub fn load_linux(data: &[u8], args: &[&[u8]], envs: &[&[u8]]) -> Result<(AddressSpace, u64, u64), LoadError> {
     let image = elf::parse(data, LINUX_BASE, LINUX_STACK_BOTTOM - PAGE).map_err(LoadError::Elf)?;
     let space = AddressSpace::new(true).ok_or(LoadError::OutOfMemory)?;
     let mut top = [0u8; 2048];
+    let aux = aux_info(data);
     let stack = space
         .populate(data, &image, LINUX_STACK_BOTTOM)
-        .and_then(|()| kcore::linux::build_stack(args, envs, USER_TOP, &mut top))
+        .and_then(|()| kcore::linux::build_stack(args, envs, aux, USER_TOP, &mut top))
         .filter(|&(sp, used)| space.copy_to_user(sp, &top[top.len() - used..]));
     match stack {
         Some((sp, _)) => Ok((space, image.entry, sp)),

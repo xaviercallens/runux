@@ -37,6 +37,14 @@ Reaching parity is not established to be possible with these.
 | System | users and capabilities, init, `/proc`, `/dev` | large |
 | Real programs | static musl or busybox first, dynamic loading later | medium, then large |
 
+## Ubuntu programs today
+
+`scripts/ubuntu_busybox.sh` downloads Ubuntu's `busybox-static` and runs it unmodified:
+`echo`, `uname -a` and shell arithmetic pass (3 of 3). Seven calls still return
+`ENOSYS` and are tolerated: `set_robust_list`, `rseq`, `prlimit64`, `getrandom`,
+`readlinkat`, `prctl`, `getcwd`. Missing next: `clone`, `stat` and directory
+calls (for `ls`, pipelines and child programs).
+
 ## Network today
 
 `kcore::udp` and `kernel/x86_64/src/netsock.rs`: ARP replies and one IPv4 UDP
