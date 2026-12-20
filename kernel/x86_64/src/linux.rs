@@ -402,6 +402,11 @@ pub fn abort_all() {
 /// Every trap from ring 3, with interrupts off, on the task's kernel stack.
 /// Returns true if the frame may be resumed with `sysretq`.
 pub fn user_trap(f: &mut TrapFrame) -> bool {
+    if f.vector == entry::VECTOR {
+        if let Some(sysret) = fast_call(f) {
+            return sysret;
+        }
+    }
     // SAFETY: the kernel tables map the kernel image, this code and stack
     // included, at the same addresses as the process's tables.
     unsafe { cpu::leave_user_cr3(sched::kernel_cr3()) };
@@ -456,6 +461,33 @@ pub fn user_trap(f: &mut TrapFrame) -> bool {
     // SAFETY: as in `start`; `execve` may have replaced the space.
     unsafe { cpu::enter_user_cr3(space(pid).cr3()) };
     abi::sysret_ok(LINUX_BASE, USER_TOP, f.rip, f.rcx, f.rflags, f.r11)
+}
+
+/// Calls that only read the process table, served on the process's own page
+/// tables. Everything they touch (the process and scheduler tables, the
+/// seccomp modes, this code and the kernel stack) is in the kernel image,
+/// which every address space maps below `LINUX_BASE` (linker.ld asserts it),
+/// so the two CR3 loads of the full path, most of the cost of such a call,
+/// are skipped. None, with nothing changed, when seccomp or a signal has work
+/// to do or the return is not plain: the full path then handles the call.
+fn fast_call(f: &mut TrapFrame) -> Option<bool> {
+    let pid = sched::current_id();
+    if !seccomp::disabled(pid) {
+        return None;
+    }
+    let (signal, parent) = proc(pid, |p| (p.signals.kill_pending() || p.signals.peek().is_some(), p.parent));
+    if signal || !usermem::sys_return_ok(LINUX_BASE, USER_TOP, f.rip, f.rsp) {
+        return None;
+    }
+    // The same values as `system_call`.
+    f.rax = match f.rax {
+        39 => pid as u64,
+        110 => parent.unwrap_or(0) as u64,
+        102 | 104 | 107 | 108 => 0,
+        _ => return None,
+    };
+    SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    Some(abi::sysret_ok(LINUX_BASE, USER_TOP, f.rip, f.rcx, f.rflags, f.r11))
 }
 
 fn space(pid: usize) -> AddressSpace {

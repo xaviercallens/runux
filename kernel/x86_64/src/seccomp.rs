@@ -39,6 +39,12 @@ fn publish(pid: usize, s: &State) {
     MODE[pid].store(s.mode, Ordering::Relaxed);
 }
 
+/// Whether `pid` has no seccomp mode, so that every call is allowed.
+#[inline]
+pub fn disabled(pid: usize) -> bool {
+    MODE[pid].load(Ordering::Relaxed) == sc::SECCOMP_MODE_DISABLED
+}
+
 /// The action for system call `nr` of `pid`. With no mode set this is one
 /// load and one comparison.
 #[inline]

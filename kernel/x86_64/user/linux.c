@@ -170,6 +170,20 @@ static void xmm_switches(void) {
     check(mine == 0x0f0f0f0ff0f0f0f0UL, "xmm across switches");
 }
 
+// getpid, getppid and the user and group ids, answered without a page-table
+// switch, in a parent and in its child.
+static void ids(void) {
+    i64 me = sys0(GETPID), parent = sys0(GETPPID);
+    i64 child = fork_();
+    if (child == 0) {
+        i64 self = sys0(GETPID);
+        int ok = sys0(GETPPID) == me && self != me && sys0(102) == sys0(107) && sys0(104) == sys0(108);
+        sys1(EXIT, ok ? 1 + (self & 63) : 0); // the parent compares it with fork's value
+    }
+    check(wait_for(child) == (1 + (child & 63)) << 8, "process ids in a child");
+    check(child != me && sys0(GETPID) == me && sys0(GETPPID) == parent, "process ids in the parent");
+}
+
 // ---- errors ------------------------------------------------------------
 
 static void errors(void) {
@@ -1337,6 +1351,7 @@ int run(int argc, char **argv) {
     check(xmm_round_trip(0x0123456789abcdefUL, 0) == 0x0123456789abcdefUL, "xmm across syscall");
     check(xmm_round_trip(0xfedcba9876543210UL, 1) == 0xfedcba9876543210UL, "xmm across fork and wait");
     xmm_switches();
+    ids();
     errors();
     files();
     pipes();
