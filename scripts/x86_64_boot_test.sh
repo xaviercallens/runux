@@ -77,7 +77,9 @@ for path in sys.argv[1:]:
 PY
 set +e
 read -r -a QEMU_EXTRA <<< "${QEMU_EXTRA_ARGS:-}"
-timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_L_ARGS[@]}" "${QEMU_EXTRA[@]}" \
+# QEMU_PIN: host CPU list for the guest (timing runs), e.g. "2".
+read -r -a PIN <<< "${QEMU_PIN:+taskset -c $QEMU_PIN}"
+timeout "$TIMEOUT" "${PIN[@]}" qemu-system-x86_64 "${QEMU_L_ARGS[@]}" "${QEMU_EXTRA[@]}" \
     -smp 2 -cdrom "$ISO_PATH" -nographic -vga none -nic none \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
     -netdev user,id=net1 -device virtio-net-pci,netdev=net1,romfile=,disable-modern=on \

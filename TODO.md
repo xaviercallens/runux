@@ -7,11 +7,12 @@ son identifiant.
 ## Vague 1 : assainir
 
 ### Boucle (L0)
-- [ ] Ajouter `scripts/ubuntu_busybox.sh` à `scripts/loop/kernel_loop.sh` — fait quand la boucle l'exécute et échoue s'il échoue.
+- [x] Ajouter `scripts/ubuntu_busybox.sh` à `scripts/loop/kernel_loop.sh` — fait quand la boucle l'exécute et échoue s'il échoue.
 - [ ] Tests démarrés pour `brk`, `mprotect`, `writev`, `uname`, `arch_prctl` et le module de démarrage — fait quand la couverture repasse à 95 % ou plus.
-- [ ] Contrôle du tas : médiane de 3 démarrages, CPU fixé — fait quand 3 boucles de suite donnent le même verdict ; seuil de 5 % inchangé.
+- [x] Contrôle du tas : médiane de 5 démarrages, CPU fixé (`scripts/bench/perf_gate.sh`) — 3 contrôles de suite donnent le même verdict ; seuil de 5 % inchangé.
+- [ ] `heap_8alloc_8free` reste au-dessus du seuil (+5,8 %, +6,0 %, +6,0 % sur KVM local) — fait quand le contrôle passe.
 - [ ] Essayer [talc](https://github.com/SFBdragon/talc) contre l'allocateur actuel — fait quand le tableau de `perf.py` est publié pour les deux.
-- [ ] Ajouter `cargo-deny` à la CI avec la liste de licences de `docs/REUSE.md` — fait quand une dépendance GPL fait échouer la CI dans un essai.
+- [x] Ajouter `cargo-deny` à la CI avec la liste de licences de `docs/REUSE.md` — fait quand une dépendance GPL fait échouer la CI dans un essai.
 
 ### Preuves honnêtes (X0)
 - [ ] Script qui compte `sorry`, `admit` et `axiom` dans RunuX et rusty-SUNDIALS — fait quand il tourne en CI et échoue si un compte augmente.

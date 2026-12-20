@@ -3,10 +3,12 @@
 #
 #   1. host unit tests           cargo test --workspace
 #   2. kernel BIOS boot + tests  QEMU, GRUB Multiboot2          -> target/bench/bios.log
+#      plus Ubuntu's unmodified busybox (scripts/ubuntu_busybox.sh)
 #   3. kernel UEFI boot + tests  QEMU + OVMF, GPT/ESP disk      -> target/bench/uefi.log
 #   4. kernel on GCE (optional)  small VM, serial console       -> target/bench/gce.log
 #   5. score every log against the capability benchmark (docs/BENCHMARK.md)
-#   6. Rust vs C timing gate on the hardware runs (docs/PERFORMANCE.md)
+#   6. Rust vs C timing gate on the hardware runs (docs/PERFORMANCE.md);
+#      locally the median of PERF_BOOTS pinned boots (scripts/bench/perf_gate.sh)
 #   7. line coverage gate, 95%, of host and booted tests (docs/COVERAGE.md);
 #      it boots under instruction tracing and takes about ten minutes
 #
@@ -67,6 +69,18 @@ if [ -w /dev/kvm ]; then
         bash scripts/x86_64_boot_test.sh > "$BENCH_DIR/kvm-build.log" 2>&1
     echo "kvm boot script exit: $? (log: $BENCH_DIR/kvm.log)"
 fi
+
+step "2c. Ubuntu busybox-static, unmodified"
+bash scripts/ubuntu_busybox.sh --timeout 300 > "$BENCH_DIR/busybox.log" 2>&1
+BUSYBOX_STATUS=$?
+case "$BUSYBOX_STATUS" in
+    0) echo "ubuntu busybox: PASS" ;;
+    77) echo "ubuntu busybox: SKIPPED (apt-get download is unavailable, nothing was tested)" ;;
+    *)
+        echo "ubuntu busybox: FAIL, exit $BUSYBOX_STATUS (see $BENCH_DIR/busybox.log)"
+        STATUS=1
+        ;;
+esac
 
 step "3. UEFI boot (QEMU + OVMF)"
 if [ -f "$OVMF_CODE" ]; then
@@ -130,16 +144,24 @@ if [ "$RUN_GCE" -eq 1 ] && ! fresh "$BENCH_DIR/gce.log"; then
 fi
 
 step "6. Rust vs C performance (hardware runs only; emulated timings are meaningless)"
-for env in kvm gce; do
-    fresh "$BENCH_DIR/$env.log" || continue
-    if python3 scripts/bench/perf.py --log "$BENCH_DIR/$env.log" --env "$env" \
-        --md "$SCORE_DIR/perf-$env.md" --max-degradation "${MAX_DEG:-5}" > /dev/null; then
-        echo "$env: PASS (every operation within ${MAX_DEG:-5}% of C)"
+# Local KVM: several pinned boots, median per operation. GCE: the one boot's log.
+if fresh "$BENCH_DIR/kvm.log"; then
+    if scripts/bench/perf_gate.sh > "$BENCH_DIR/perf-gate.log" 2>&1; then
+        echo "kvm: PASS (every operation within ${MAX_DEG:-5}% of C)"
     else
-        echo "$env: FAIL (see docs/benchmark/perf-$env.md)"
+        echo "kvm: FAIL (see $BENCH_DIR/perf-gate.log and docs/benchmark/perf-kvm.md)"
         STATUS=1
     fi
-done
+fi
+if fresh "$BENCH_DIR/gce.log"; then
+    if python3 scripts/bench/perf.py --log "$BENCH_DIR/gce.log" --env gce \
+        --md "$SCORE_DIR/perf-gce.md" --max-degradation "${MAX_DEG:-5}" > /dev/null; then
+        echo "gce: PASS (every operation within ${MAX_DEG:-5}% of C)"
+    else
+        echo "gce: FAIL (see docs/benchmark/perf-gce.md)"
+        STATUS=1
+    fi
+fi
 
 if [ -w /dev/kvm ]; then
     step "6a. lmbench-style rows under KVM (correctness of each operation)"

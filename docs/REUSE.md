@@ -6,7 +6,7 @@ avec citation : il ne reçoit que du code sous licence permissive.
 ## Règles
 
 - Dépendance Cargo à version fixée plutôt que copie ; `cargo-deny` refuse toute
-  licence hors liste (MIT, Apache-2.0, 0BSD, BSD, Zlib, ISC).
+  licence hors liste (MIT, Apache-2.0, 0BSD, BSD, Zlib, ISC, Unicode ; liste dans `deny.toml`).
 - Double licence « X OR GPL » : choisir explicitement la branche permissive.
 - MPL-2.0 (Asterinas) : seulement en dépendance ou en fichier séparé resté MPL.
 - GPL (Linux, LTP, DragonOS, rukernel, Maestro AGPL) : lire, exécuter, jamais copier.

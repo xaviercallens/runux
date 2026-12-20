@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Boot RunuX and run Ubuntu's unmodified busybox-static in it.
 # The package is downloaded (apt-get download, no root) and never committed.
+# Exit 77: the package cannot be downloaded here, so nothing was tested.
+# Usage: scripts/ubuntu_busybox.sh [--timeout SECONDS]
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="${CACHE:-${CARGO_TARGET_DIR:-$REPO/target}/busybox}"
 mkdir -p "$DIR"
 if [ ! -x "$DIR/root/usr/bin/busybox" ]; then
-    (cd "$DIR" && apt-get download busybox-static && dpkg -x busybox-static_*.deb root)
+    if ! (cd "$DIR" && apt-get download busybox-static); then
+        echo "apt-get download busybox-static is unavailable; busybox not tested" >&2
+        exit 77
+    fi
+    (cd "$DIR" && dpkg -x busybox-static_*.deb root)
 fi
 LOG="$DIR/serial.log"
 status=0
