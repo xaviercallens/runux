@@ -149,6 +149,27 @@ static u64 xmm_round_trip(u64 value, int fork_first) {
     return out;
 }
 
+// Each of two processes keeps its own xmm7 across `n` sched_yield calls that
+// switch to the other: the kernel saves the FPU of a system call that switches.
+static u64 xmm_across_yields(u64 value, i64 n) {
+    u64 out;
+    __asm__ volatile("movq %1, %%xmm7\n"
+                     "1: mov $24, %%eax\n syscall\n dec %2\n jnz 1b\n"
+                     "movq %%xmm7, %0"
+                     : "=r"(out), "+r"(value), "+r"(n)
+                     :
+                     : "rax", "rcx", "r11", "xmm7", "memory");
+    return out;
+}
+
+static void xmm_switches(void) {
+    i64 child = fork_();
+    if (child == 0) leave(xmm_across_yields(0x5555aaaa5555aaaaUL, 50) != 0x5555aaaa5555aaaaUL);
+    u64 mine = xmm_across_yields(0x0f0f0f0ff0f0f0f0UL, 50);
+    check(wait_for(child) == 0, "child keeps xmm across switches");
+    check(mine == 0x0f0f0f0ff0f0f0f0UL, "xmm across switches");
+}
+
 // ---- errors ------------------------------------------------------------
 
 static void errors(void) {
@@ -340,9 +361,13 @@ static void memory(void) {
 // ---- signals -----------------------------------------------------------
 
 static volatile int handled, depth, max_depth, seen_sig;
+static volatile u64 handler_xmm7 = 1;
 
 static void count(int sig, void *info, u64 *context) {
     (void)context;
+    u64 x;
+    __asm__ volatile("movq %%xmm7, %0" : "=r"(x));
+    handler_xmm7 |= x; // a handler starts with a clean FPU
     seen_sig = sig == *(int *)info ? sig : -1;
     if (++depth > max_depth) max_depth = depth;
     if (++handled == 1) sys2(KILL, sys0(GETPID), sig); // blocked until return
@@ -388,6 +413,7 @@ static void signals(void) {
     check(rc == 0 && handled == 2 && seen_sig == SIGUSR1, "handler ran, twice");
     check(max_depth == 1, "signal masked in its handler");
     check(kept == 0x1234567 && xmm == 0x1234567, "registers restored by sigreturn");
+    check(handler_xmm7 == 1, "handler starts with clean xmm");
     handled = 1;
     interrupted(0, -EINTR, "read interrupted");
     interrupted(SA_RESTART, 1, "read restarted");
@@ -412,6 +438,9 @@ static void signals(void) {
 
 // ---- execve ------------------------------------------------------------
 
+// xmm7 as the program found it at _start.
+u64 start_xmm7;
+
 static void exec(const char *self) {
     int p[2], q[2];
     sys2(PIPE2, p, O_CLOEXEC);
@@ -421,7 +450,11 @@ static void exec(const char *self) {
     if (child == 0) {
         const char *argv[] = {self, "exec-child", closed, open_, 0};
         const char *envp[] = {"LX=1", 0};
-        sys3(EXECVE, self, argv, envp);
+        // xmm7 set right up to the call: the new program must not see it.
+        __asm__ volatile("movq %1, %%xmm7\n mov $59, %%eax\n syscall"
+                         :
+                         : "D"(self), "r"(0x7777777777777777UL), "S"(argv), "d"(envp)
+                         : "rax", "rcx", "r11", "xmm7", "memory");
         leave(1);
     }
     check(wait_for(child) == 42 << 8, "execve");
@@ -433,6 +466,7 @@ static int exec_child(char **argv, char **envp) {
     int ok = envp[0] && same(envp[0], "LX=1") && !envp[1];
     ok &= sys2(FSTAT, parse(argv[2]), &st) == -EBADF; // close-on-exec
     ok &= sys2(FSTAT, parse(argv[3]), &st) == 0;
+    ok &= start_xmm7 == 0; // execve resets the FPU
     return ok ? 42 : 2;
 }
 
@@ -1302,6 +1336,7 @@ int run(int argc, char **argv) {
     registers_survive();
     check(xmm_round_trip(0x0123456789abcdefUL, 0) == 0x0123456789abcdefUL, "xmm across syscall");
     check(xmm_round_trip(0xfedcba9876543210UL, 1) == 0xfedcba9876543210UL, "xmm across fork and wait");
+    xmm_switches();
     errors();
     files();
     pipes();
@@ -1323,5 +1358,6 @@ int run(int argc, char **argv) {
 }
 
 __asm__(".text\n.global _start\n_start:\n"
+        " movq %xmm7, %rax\n mov %rax, start_xmm7(%rip)\n"
         " xor %ebp, %ebp\n mov (%rsp), %rdi\n lea 8(%rsp), %rsi\n and $-16, %rsp\n"
         " call run\n mov %eax, %edi\n mov $231, %eax\n syscall\n");

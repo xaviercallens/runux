@@ -139,10 +139,18 @@ struct Saved {
 static SAVED: Global<[Saved; sched::MAX_TASKS]> =
     Global::new([const { Saved { child: None, signal_fpu: FPU_INIT } }; sched::MAX_TASKS]);
 
-/// The FXSAVE area `isr_common` made for the trap whose frame is `f`; the CPU's
-/// FPU is reloaded from it when the trap returns.
+/// The FXSAVE area `isr_common` or the system call entry made for the trap
+/// whose frame is `f`, filled from the live registers first if it is still
+/// empty; the CPU's FPU is reloaded from it when the trap returns. `f` must be
+/// a trap of the current task.
 pub(crate) fn trap_fpu(f: &mut TrapFrame) -> *mut Fpu {
-    (((f as *mut TrapFrame as usize) & !15) - 512) as *mut Fpu
+    let area = ((f as *mut TrapFrame as usize) & !15) - 512;
+    // SAFETY: both entry stubs put the "saved" word 16 bytes below the area,
+    // and `f` is a trap of the running task, whose FPU registers have not
+    // been touched since (the kernel does not use them, and a switch away
+    // saves them first).
+    unsafe { crate::entry::save_fpu((area - 16) as *mut u64) };
+    area as *mut Fpu
 }
 
 fn with<R>(pid: usize, f: impl FnOnce(&mut Record) -> R) -> R {

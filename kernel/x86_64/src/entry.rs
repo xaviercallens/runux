@@ -5,6 +5,14 @@
 // an interrupt. Interrupts are masked (FMASK) from entry to return. Only CPU 0
 // runs user programs, so the two scratch words need no per-CPU storage.
 //
+// The FPU/SSE registers are not saved on entry: the kernel is built soft-float
+// and never touches them, so they still hold the caller's values on return.
+// The area is filled on demand instead (`save_fpu`): by any code that reads or
+// replaces the trap's FPU image (fork, execve, signals, through
+// `process::trap_fpu`) and by the scheduler before it switches away (another
+// task's user code would overwrite the live registers). The word below the
+// area says whether it was filled; the return reloads the FPU only then.
+//
 // The return uses `sysretq` only when `linux::sysret_ok` holds; a non-canonical
 // RCX would make it fault in ring 0 on the user's stack. Every other frame goes
 // back through `iretq`.
@@ -12,12 +20,15 @@ use crate::cpu;
 use crate::idt::TrapFrame;
 use crate::{linux, process};
 use core::arch::global_asm;
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// Kernel stack of the running task, kept equal to TSS.rsp0.
 pub static SYSCALL_KERNEL_RSP: AtomicU64 = AtomicU64::new(0);
 /// The user's RSP, only between entry and the first push.
 static SYSCALL_USER_RSP: AtomicU64 = AtomicU64::new(0);
+/// The "saved" word of the running system call's FPU area while the area is
+/// still empty, else 0. Cleared by the return and by `save_fpu`.
+static FPU_PENDING: AtomicU64 = AtomicU64::new(0);
 
 const EFER: u32 = 0xC000_0080;
 const STAR: u32 = 0xC000_0081;
@@ -79,11 +90,16 @@ syscall_entry:
     cld
     mov rbx, rsp
     and rsp, -16
-    sub rsp, 512
-    fxsave64 [rsp]
+    sub rsp, 528            # "saved" word, padding, then the FXSAVE area
+    mov qword ptr [rsp], 0  # the FPU registers are still live
+    mov [rip + {pending}], rsp
     mov rdi, rbx
     call syscall_trap       # returns 1 if sysretq may be used
-    fxrstor64 [rsp]
+    mov qword ptr [rip + {pending}], 0
+    cmp qword ptr [rsp], 0
+    je 3f
+    fxrstor64 [rsp + 16]    # saved on demand: reload it, it may have changed
+3:
     mov rsp, rbx
     test eax, eax
     jz 2f
@@ -100,11 +116,46 @@ syscall_entry:
 "#,
     user_rsp = sym SYSCALL_USER_RSP,
     kernel_rsp = sym SYSCALL_KERNEL_RSP,
+    pending = sym FPU_PENDING,
     vector = const VECTOR,
 );
 
 extern "C" {
     fn syscall_entry();
+}
+
+/// Fill the FXSAVE area of a trap from the live registers, unless it is
+/// filled already; `saved` is the word 16 bytes below the area. Interrupt
+/// traps always save, so this only does work for a system call.
+///
+/// # Safety
+/// `saved` must be the "saved" word of a trap of the current task on this
+/// CPU, and nothing since that trap may have changed the FPU registers, which
+/// holds while the task is not switched away (see `flush_fpu`).
+pub unsafe fn save_fpu(saved: *mut u64) {
+    // SAFETY: per the contract, the area is 16-byte aligned, writable and
+    // ours, and the registers hold the trapped code's state.
+    unsafe {
+        if *saved == 0 {
+            core::arch::asm!("fxsave64 [{}]", in(reg) saved.add(2), options(nostack, preserves_flags));
+            *saved = 1;
+        }
+    }
+    if FPU_PENDING.load(Ordering::Relaxed) == saved as u64 {
+        FPU_PENDING.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Save the running system call's FPU registers into its trap before the
+/// scheduler switches to another task. Interrupts must be off.
+pub fn flush_fpu() {
+    let pending = FPU_PENDING.load(Ordering::Relaxed);
+    if pending != 0 {
+        // SAFETY: a nonzero value is the "saved" word of the system call the
+        // current task is in; the kernel does not use the FPU, so the
+        // registers are still that task's.
+        unsafe { save_fpu(pending as *mut u64) };
+    }
 }
 
 /// Enable `syscall`/`sysret` on this CPU. Call once, after `gdt::install`.

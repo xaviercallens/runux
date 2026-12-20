@@ -214,6 +214,9 @@ fn schedule() {
                 (1..=count).map(|k| (cur + k) % count).find(|&i| (*s).tasks[i].state == State::Ready)
             {
                 if next != cur {
+                    // The next task's user code would overwrite FPU registers
+                    // that a system call of this one has not saved yet.
+                    crate::entry::flush_fpu();
                     (*s).current = next;
                     let save = core::ptr::addr_of_mut!((*s).tasks[cur].rsp);
                     gdt::set_kernel_stack(stack_top(next));
