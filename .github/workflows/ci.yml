@@ -75,6 +75,11 @@ jobs:
         run: |
           python3 scripts/test_proof_debt.py
           python3 scripts/proof_debt.py --check scripts/proof_debt_baseline.json
+      - name: GPU inventory report matches its pinned source (G0)
+        run: |
+          python3 scripts/test_gpu_inventory.py
+          git clone -q --no-checkout https://github.com/xaviercallens/rust-linux-mini-kernel "$RUNNER_TEMP/mini-kernel"
+          python3 scripts/gpu_inventory.py --repo "$RUNNER_TEMP/mini-kernel" --check
       - name: Install elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
