@@ -201,7 +201,15 @@ static int selftests(void) {
 int run(void) {
     i64 child = sys0(FORK);
     if (child == 0) leave(selftests());
-    return child > 0 && wait_status(child) == 0 ? 0 : 1;
+    int status = child > 0 && wait_status(child) == 0 ? 0 : 1;
+    // As Linux init, exiting reboots the machine: let the serial console drain.
+    if (sys0(GETPID) == 1) {
+        struct { i64 sec, nsec; } from, now;
+        sys2(CLOCK_GETTIME, 1, &from);
+        do sys2(CLOCK_GETTIME, 1, &now);
+        while (now.sec < from.sec + 2);
+    }
+    return status;
 }
 
 __asm__(".text\n.global _start\n_start:\n"
