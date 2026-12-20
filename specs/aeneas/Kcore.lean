@@ -699,12 +699,12 @@ def linux.FdTable.remove
   else ok (none, self)
 
 /-- [kcore::linux::PIPE_SIZE]
-    Source: 'crates/kcore/src/linux.rs', lines 208:0-208:34
+    Source: 'crates/kcore/src/linux.rs', lines 215:0-215:34
     Visibility: public -/
 @[global_simps, irreducible] def linux.PIPE_SIZE : Std.Usize := 4096#usize
 
 /-- [kcore::linux::Pipe]
-    Source: 'crates/kcore/src/linux.rs', lines 211:0-215:1
+    Source: 'crates/kcore/src/linux.rs', lines 218:0-222:1
     Visibility: public -/
 structure linux.Pipe where
   buf : Array Std.U8 4096#usize
@@ -712,38 +712,38 @@ structure linux.Pipe where
   len : Std.Usize
 
 /-- [kcore::linux::{kcore::linux::Pipe}::new]:
-    Source: 'crates/kcore/src/linux.rs', lines 218:4-220:5
+    Source: 'crates/kcore/src/linux.rs', lines 225:4-227:5
     Visibility: public -/
 def linux.Pipe.new : Result linux.Pipe := do
   let a := Array.repeat 4096#usize 0#u8
   ok { buf := a, head := 0#usize, len := 0#usize }
 
 /-- [kcore::linux::{kcore::linux::Pipe}::clear]:
-    Source: 'crates/kcore/src/linux.rs', lines 222:4-225:5
+    Source: 'crates/kcore/src/linux.rs', lines 229:4-232:5
     Visibility: public -/
 def linux.Pipe.clear (self : linux.Pipe) : Result linux.Pipe := do
   ok { self with head := 0#usize, len := 0#usize }
 
 /-- [kcore::linux::{kcore::linux::Pipe}::len]:
-    Source: 'crates/kcore/src/linux.rs', lines 227:4-229:5
+    Source: 'crates/kcore/src/linux.rs', lines 234:4-236:5
     Visibility: public -/
 def linux.Pipe.impl.len (self : linux.Pipe) : Result Std.Usize := do
   ok self.len
 
 /-- [kcore::linux::{kcore::linux::Pipe}::is_empty]:
-    Source: 'crates/kcore/src/linux.rs', lines 231:4-233:5
+    Source: 'crates/kcore/src/linux.rs', lines 238:4-240:5
     Visibility: public -/
 def linux.Pipe.is_empty (self : linux.Pipe) : Result Bool := do
   ok (self.len = 0#usize)
 
 /-- [kcore::linux::{kcore::linux::Pipe}::space]:
-    Source: 'crates/kcore/src/linux.rs', lines 235:4-237:5
+    Source: 'crates/kcore/src/linux.rs', lines 242:4-244:5
     Visibility: public -/
 def linux.Pipe.space (self : linux.Pipe) : Result Std.Usize := do
   linux.PIPE_SIZE - self.len
 
 /-- [kcore::linux::{kcore::linux::Pipe}::write]: loop body 0:
-    Source: 'crates/kcore/src/linux.rs', lines 242:8-245:9
+    Source: 'crates/kcore/src/linux.rs', lines 249:8-252:9
     Visibility: public -/
 @[rust_loop_body]
 def linux.Pipe.write_loop.body
@@ -762,7 +762,7 @@ def linux.Pipe.write_loop.body
   else ok (done self)
 
 /-- [kcore::linux::{kcore::linux::Pipe}::write]: loop 0:
-    Source: 'crates/kcore/src/linux.rs', lines 242:8-245:9
+    Source: 'crates/kcore/src/linux.rs', lines 249:8-252:9
     Visibility: public -/
 @[rust_loop]
 def linux.Pipe.write_loop
@@ -774,7 +774,7 @@ def linux.Pipe.write_loop
     (self, k)
 
 /-- [kcore::linux::{kcore::linux::Pipe}::write]:
-    Source: 'crates/kcore/src/linux.rs', lines 239:4-248:5
+    Source: 'crates/kcore/src/linux.rs', lines 246:4-255:5
     Visibility: public -/
 def linux.Pipe.write
   (self : linux.Pipe) (data : Slice Std.U8) :
@@ -788,7 +788,7 @@ def linux.Pipe.write
   ok (n, { self1 with len := i2 })
 
 /-- [kcore::linux::{kcore::linux::Pipe}::read]: loop body 0:
-    Source: 'crates/kcore/src/linux.rs', lines 253:8-256:9
+    Source: 'crates/kcore/src/linux.rs', lines 260:8-263:9
     Visibility: public -/
 @[rust_loop_body]
 def linux.Pipe.read_loop.body
@@ -807,7 +807,7 @@ def linux.Pipe.read_loop.body
   else ok (done out)
 
 /-- [kcore::linux::{kcore::linux::Pipe}::read]: loop 0:
-    Source: 'crates/kcore/src/linux.rs', lines 253:8-256:9
+    Source: 'crates/kcore/src/linux.rs', lines 260:8-263:9
     Visibility: public -/
 @[rust_loop]
 def linux.Pipe.read_loop
@@ -820,7 +820,7 @@ def linux.Pipe.read_loop
     (out, k)
 
 /-- [kcore::linux::{kcore::linux::Pipe}::read]:
-    Source: 'crates/kcore/src/linux.rs', lines 250:4-260:5
+    Source: 'crates/kcore/src/linux.rs', lines 257:4-267:5
     Visibility: public -/
 def linux.Pipe.read
   (self : linux.Pipe) (out : Slice Std.U8) :
@@ -835,32 +835,32 @@ def linux.Pipe.read
   ok (n, { self with head := i2, len := i3 }, out1)
 
 /-- [kcore::linux::NSIG]
-    Source: 'crates/kcore/src/linux.rs', lines 271:0-271:25
+    Source: 'crates/kcore/src/linux.rs', lines 278:0-278:25
     Visibility: public -/
 @[global_simps, irreducible] def linux.NSIG : Std.U64 := 64#u64
 
 /-- [kcore::linux::SIGKILL]
-    Source: 'crates/kcore/src/linux.rs', lines 275:0-275:27
+    Source: 'crates/kcore/src/linux.rs', lines 282:0-282:27
     Visibility: public -/
 @[global_simps, irreducible] def linux.SIGKILL : Std.U64 := 9#u64
 
 /-- [kcore::linux::SIGSTOP]
-    Source: 'crates/kcore/src/linux.rs', lines 279:0-279:28
+    Source: 'crates/kcore/src/linux.rs', lines 286:0-286:28
     Visibility: public -/
 @[global_simps, irreducible] def linux.SIGSTOP : Std.U64 := 19#u64
 
 /-- [kcore::linux::SIG_DFL]
-    Source: 'crates/kcore/src/linux.rs', lines 281:0-281:27
+    Source: 'crates/kcore/src/linux.rs', lines 288:0-288:27
     Visibility: public -/
 @[global_simps, irreducible] def linux.SIG_DFL : Std.U64 := 0#u64
 
 /-- [kcore::linux::SIG_IGN]
-    Source: 'crates/kcore/src/linux.rs', lines 282:0-282:27
+    Source: 'crates/kcore/src/linux.rs', lines 289:0-289:27
     Visibility: public -/
 @[global_simps, irreducible] def linux.SIG_IGN : Std.U64 := 1#u64
 
 /-- [kcore::linux::SigAction]
-    Source: 'crates/kcore/src/linux.rs', lines 289:0-294:1
+    Source: 'crates/kcore/src/linux.rs', lines 296:0-301:1
     Visibility: public -/
 structure linux.SigAction where
   handler : Std.U64
@@ -869,14 +869,14 @@ structure linux.SigAction where
   mask : Std.U64
 
 /-- [kcore::linux::bit]:
-    Source: 'crates/kcore/src/linux.rs', lines 298:0-300:1
+    Source: 'crates/kcore/src/linux.rs', lines 305:0-307:1
     Visibility: public -/
 def linux.bit (sig : Std.U64) : Result Std.U64 := do
   let i ← sig - 1#u64
   1#u64 <<< i
 
 /-- [kcore::linux::blockable]:
-    Source: 'crates/kcore/src/linux.rs', lines 303:0-305:1
+    Source: 'crates/kcore/src/linux.rs', lines 310:0-312:1
     Visibility: public -/
 def linux.blockable (mask : Std.U64) : Result Std.U64 := do
   let i ← linux.bit linux.SIGKILL
@@ -886,7 +886,7 @@ def linux.blockable (mask : Std.U64) : Result Std.U64 := do
   ok (mask &&& i3)
 
 /-- [kcore::linux::ignored_by_default]:
-    Source: 'crates/kcore/src/linux.rs', lines 310:0-315:1 -/
+    Source: 'crates/kcore/src/linux.rs', lines 317:0-322:1 -/
 def linux.ignored_by_default (sig : Std.U64) : Result Bool := do
   if 17#u64 <= sig
   then if sig <= 23#u64
@@ -895,7 +895,7 @@ def linux.ignored_by_default (sig : Std.U64) : Result Bool := do
   else ok (sig = 28#u64)
 
 /-- [kcore::linux::SigState]
-    Source: 'crates/kcore/src/linux.rs', lines 324:0-328:1
+    Source: 'crates/kcore/src/linux.rs', lines 331:0-335:1
     Visibility: public -/
 structure linux.SigState where
   actions : Array linux.SigAction 64#usize
@@ -903,7 +903,7 @@ structure linux.SigState where
   blocked : Std.U64
 
 /-- [kcore::linux::{kcore::linux::SigState}::valid]:
-    Source: 'crates/kcore/src/linux.rs', lines 338:4-340:5
+    Source: 'crates/kcore/src/linux.rs', lines 345:4-347:5
     Visibility: public -/
 def linux.SigState.valid (sig : Std.U64) : Result Bool := do
   if 1#u64 <= sig
@@ -911,7 +911,7 @@ def linux.SigState.valid (sig : Std.U64) : Result Bool := do
   else ok false
 
 /-- [kcore::linux::{kcore::linux::SigState}::action]:
-    Source: 'crates/kcore/src/linux.rs', lines 342:4-344:5
+    Source: 'crates/kcore/src/linux.rs', lines 349:4-351:5
     Visibility: public -/
 def linux.SigState.action
   (self : linux.SigState) (sig : Std.U64) : Result linux.SigAction := do
@@ -920,7 +920,7 @@ def linux.SigState.action
   Array.index_usize self.actions i1
 
 /-- [kcore::linux::{kcore::linux::SigState}::set_action]:
-    Source: 'crates/kcore/src/linux.rs', lines 347:4-353:5
+    Source: 'crates/kcore/src/linux.rs', lines 354:4-360:5
     Visibility: public -/
 def linux.SigState.set_action
   (self : linux.SigState) (sig : Std.U64) (action : linux.SigAction) :
@@ -942,7 +942,7 @@ def linux.SigState.set_action
   else ok (ok1, self)
 
 /-- [kcore::linux::{kcore::linux::SigState}::ignores]:
-    Source: 'crates/kcore/src/linux.rs', lines 355:4-364:5 -/
+    Source: 'crates/kcore/src/linux.rs', lines 362:4-371:5 -/
 def linux.SigState.ignores
   (self : linux.SigState) (sig : Std.U64) : Result Bool := do
   let sa ← linux.SigState.action self sig
@@ -954,7 +954,7 @@ def linux.SigState.ignores
     else ok false
 
 /-- [kcore::linux::{kcore::linux::SigState}::send]:
-    Source: 'crates/kcore/src/linux.rs', lines 366:4-370:5
+    Source: 'crates/kcore/src/linux.rs', lines 373:4-377:5
     Visibility: public -/
 def linux.SigState.send
   (self : linux.SigState) (sig : Std.U64) : Result linux.SigState := do
@@ -971,7 +971,7 @@ def linux.SigState.send
   else ok self
 
 /-- [kcore::linux::{kcore::linux::SigState}::kill_pending]:
-    Source: 'crates/kcore/src/linux.rs', lines 376:4-378:5
+    Source: 'crates/kcore/src/linux.rs', lines 383:4-385:5
     Visibility: public -/
 def linux.SigState.kill_pending (self : linux.SigState) : Result Bool := do
   let i ← linux.bit linux.SIGKILL
@@ -979,7 +979,7 @@ def linux.SigState.kill_pending (self : linux.SigState) : Result Bool := do
   ok (i1 != 0#u64)
 
 /-- [kcore::linux::unix_seconds]:
-    Source: 'crates/kcore/src/linux.rs', lines 499:0-506:1
+    Source: 'crates/kcore/src/linux.rs', lines 506:0-513:1
     Visibility: public -/
 def linux.unix_seconds
   (year : Std.U64) (month : Std.U64) (day : Std.U64) (h : Std.U64)

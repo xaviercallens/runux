@@ -40,14 +40,16 @@ Reaching parity is not established to be possible with these.
 ## Ubuntu programs today
 
 `scripts/ubuntu_busybox.sh` downloads Ubuntu's `busybox-static` and runs it unmodified:
-`echo`, `uname -a`, shell arithmetic and shell redirections (`>`, `<`,
-`1>&2`, through `fcntl` and `dup2`, with a subshell made by `clone`) pass
-(4 of 4). Several calls still return `ENOSYS` and are tolerated:
-`set_robust_list`, `rseq`, `prlimit64`, `getrandom`, `readlinkat`, `prctl`,
-`getcwd`, `rt_sigprocmask`. `clone` is accepted only with the flags of a C
-library's `fork()`. Missing next: `stat` and directory calls, and other
-programs than busybox in the filesystem (for `ls`, pipelines and child
-programs).
+`echo`, `uname -a`, shell arithmetic, shell redirections (`>`, `<`, `1>&2`,
+through `fcntl` and `dup2`, with a subshell made by `clone`) and a line of
+directory applets (compared with the same line run on Linux) pass (5 of 5).
+Several calls still return `ENOSYS` and are tolerated: `set_robust_list`,
+`rseq`, `prlimit64`, `readlinkat`, `rt_sigprocmask`, `time`. `getrandom` and
+`getcwd` are provided; `prctl` answers only the seccomp and no_new_privs
+options (`PR_{GET,SET}_SECCOMP`, `PR_{GET,SET}_NO_NEW_PRIVS`) and refuses the
+others with `EINVAL`. `clone` is accepted only with the flags of a C library's
+`fork()`. Missing next: other programs than busybox in the filesystem (for
+`ls`, pipelines and child programs).
 
 ## Network today
 

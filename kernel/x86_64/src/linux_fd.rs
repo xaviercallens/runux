@@ -7,7 +7,7 @@
 // close-on-exec flag belongs to each descriptor. `fork`,
 // `execve`, `close` and process exit already handle every descriptor on its
 // own, so they need nothing more for duplicates.
-use super::{block, drop_file, io, lookup, monotonic, proc, space, Kind, Sys, RESTART};
+use super::{block, drop_file, io, lookup, monotonic, proc, space, syslog, Kind, Sys, RESTART};
 use super::{O_ACCMODE, O_APPEND, O_CLOEXEC, O_NONBLOCK};
 use kcore::linux::{errno, Fd, MAX_FDS};
 
@@ -97,7 +97,10 @@ pub(super) fn fcntl(pid: usize, fd: u64, cmd: u64, arg: u64) -> Sys {
         // The access mode and the creation flags cannot change; other flags
         // RunuX does not implement are ignored, as Linux ignores unknown ones.
         F_SETFL => {
-            io(|io| io.status[file] = io.status[file] & O_ACCMODE | arg & (O_APPEND | O_NONBLOCK));
+            const SETTABLE: u64 = O_APPEND | O_NONBLOCK;
+            io(|io| io.status[file] = io.status[file] & O_ACCMODE | arg & SETTABLE);
+            // `/dev/kmsg` reads O_NONBLOCK from its own copy of the flags.
+            syslog::set_kmsg_status(file, arg, SETTABLE);
             Ok(0)
         }
         _ => Err(errno::EINVAL),
@@ -105,6 +108,7 @@ pub(super) fn fcntl(pid: usize, fd: u64, cmd: u64, arg: u64) -> Sys {
 }
 
 const POLLIN: u16 = 1;
+const POLLPRI: u16 = 2;
 const POLLOUT: u16 = 4;
 const POLLERR: u16 = 8;
 const POLLHUP: u16 = 0x10;
@@ -115,7 +119,7 @@ const POLLNVAL: u16 = 0x20;
 /// console reads end of file at once, so it is ready too.
 fn events(kind: Kind) -> Option<u16> {
     Some(match kind {
-        Kind::File { .. } | Kind::Null | Kind::Zero | Kind::Console => POLLIN | POLLOUT,
+        Kind::File { .. } | Kind::Null | Kind::Zero | Kind::Random | Kind::Console => POLLIN | POLLOUT,
         Kind::PipeRead(p) => io(|io| {
             let data = if io.pipes[p].is_empty() { 0 } else { POLLIN };
             let hup = if io.files.any(|k| k == Kind::PipeWrite(p)) { 0 } else { POLLHUP };
@@ -126,6 +130,13 @@ fn events(kind: Kind) -> Option<u16> {
             let err = if io.files.any(|k| k == Kind::PipeRead(p)) { 0 } else { POLLERR };
             room | err
         }),
+        // As Linux devkmsg_poll: readable when a record waits, and an error
+        // when the reader has been overtaken.
+        Kind::Kmsg { next, .. } => match syslog::kmsg_ready(next)? {
+            (_, true) => POLLIN | POLLERR | POLLPRI,
+            (true, false) => POLLIN,
+            (false, false) => 0,
+        },
         Kind::Udp => return None,
     })
 }

@@ -21,10 +21,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CC");
     build_user_program(&cc, &out);
     build_linux_program(&cc, &out, "user/linux.c", "linux.elf", "RUNUX_LINUX_ELF");
+    build_linux_program(&cc, &out, "user/random.c", "random.elf", "RUNUX_RANDOM_ELF");
     let selftest = "../../bench/user/kselftest_lite.c";
     build_linux_program(&cc, &out, selftest, "kselftest_lite.elf", "RUNUX_KSELFTEST_ELF");
+    let seccomp = "../../bench/user/seccomp_lite.c";
+    build_linux_program(&cc, &out, seccomp, "seccomp_lite.elf", "RUNUX_SECCOMP_ELF");
     let server = "../../bench/user/udp_server.c";
     build_linux_program(&cc, &out, server, "udp_server.elf", "RUNUX_UDPSERVER_ELF");
+    let klog = "../../bench/user/klog_test.c";
+    build_linux_program(&cc, &out, klog, "klog_test.elf", "RUNUX_KLOG_ELF");
     // The benchmark binary that also runs on Linux (scripts/bench/linux_compare.sh).
     let bench = "../../bench/user/lmbench_lite.c";
     build_linux_program(&cc, &out, bench, "lmbench_lite.elf", "RUNUX_LMBENCH_ELF");

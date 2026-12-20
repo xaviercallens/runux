@@ -12,7 +12,8 @@ use crate::idt::TrapFrame;
 use crate::process::{self, Fpu, FPU_INIT};
 use crate::sync::Global;
 use crate::uspace::{self, AddressSpace, LoadError, LINUX_BASE, USER_TOP};
-use crate::{entry, frames, gdt, heap, irq, port, sched, serial, time};
+use crate::{entry, frames, gdt, heap, irq, port, random, sched, seccomp, serial, time};
+use kcore::seccomp::Action;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::linux::{self as abi, err_ret, errno, Delivery, Fd, FdTable, Files, Pipe, SigAction, SigState};
@@ -42,6 +43,8 @@ const BRK_BASE: u64 = 0x0800_0000;
 const MMAP_HI: u64 = 0x3000_0000;
 const MMAP_MAX: u64 = 64 << 20;
 const PAGE: u64 = frames::PAGE;
+
+pub mod syslog;
 
 type Sys = Result<u64, u64>;
 
@@ -90,6 +93,10 @@ enum Kind {
     PipeWrite(usize),
     /// The one UDP socket (`netsock`).
     Udp,
+    /// `/dev/kmsg`: the next record to read and the `open` flags.
+    Kmsg { next: u64, flags: u64 },
+    /// /dev/random and /dev/urandom (`random`).
+    Random,
 }
 
 struct Io {
@@ -340,6 +347,7 @@ fn release(pid: usize, status: u32) -> bool {
         (core::mem::replace(&mut p.fds, FdTable::EMPTY), p.space.take(), p.parent)
     });
     fds.0.iter().flatten().for_each(|fd| drop_file(fd.file));
+    seccomp::exit(pid);
     if let Some(space) = space {
         space.destroy();
     }
@@ -400,8 +408,16 @@ pub fn user_trap(f: &mut TrapFrame) -> bool {
     let pid = sched::current_id();
     match f.vector {
         entry::VECTOR => system_call(pid, f),
-        // `int 0x80` is the 32-bit Linux ABI, which is not provided.
-        0x80 => f.rax = err_ret(errno::ENOSYS),
+        // `int 0x80` is the 32-bit Linux ABI, which is not provided; seccomp
+        // filters still see it, with the i386 arch, as on Linux.
+        0x80 => {
+            let a = [f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp].map(|r| r & 0xffff_ffff);
+            f.rax = match seccomp::enter(pid, f.rax, a, f.rip, kcore::seccomp::AUDIT_ARCH_I386) {
+                Action::Allow => err_ret(errno::ENOSYS),
+                Action::Return(v) => v,
+                Action::Kill(sig) => terminate(abi::signal_status(sig)),
+            }
+        }
         32 => {
             irq::on_timer();
             irq::eoi(32);
@@ -421,7 +437,10 @@ pub fn user_trap(f: &mut TrapFrame) -> bool {
                 6 => abi::SIGILL,
                 _ => abi::SIGSEGV,
             };
-            kprintln!("[INFO] linux pid {} signal {}: vector={} rip={:#x}", pid, sig, f.vector, f.rip);
+            serial::print_level(
+                kcore::klog::WARNING,
+                format_args!("[INFO] linux pid {} signal {}: vector={} rip={:#x}\n", pid, sig, f.vector, f.rip),
+            );
             terminate(abi::signal_status(sig));
         }
         _ => {
@@ -449,6 +468,14 @@ fn space(pid: usize) -> AddressSpace {
 fn system_call(pid: usize, f: &mut TrapFrame) {
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
     let (nr, a) = (f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
+    match seccomp::enter(pid, nr, a, f.rip, kcore::seccomp::AUDIT_ARCH_X86_64) {
+        Action::Allow => {}
+        Action::Return(v) => {
+            f.rax = v;
+            return;
+        }
+        Action::Kill(sig) => terminate(abi::signal_status(sig)),
+    }
     let result = match nr {
         0 => read(pid, a[0], a[1], a[2]),
         1 => write(pid, a[0], a[1], a[2]),
@@ -489,6 +516,7 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         63 => uname(pid, a[0]),
         // One user: root.
         102 | 104 | 107 | 108 => Ok(0),
+        103 => syslog::syslog(pid, a[0], a[1], a[2]),
         105 | 106 => {
             if a[0] == 0 {
                 Ok(0)
@@ -496,7 +524,9 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
                 Err(errno::EPERM)
             }
         }
+        157 => seccomp::prctl(pid, &space(pid), a),
         158 => arch_prctl(pid, a[0], a[1]),
+        317 => seccomp::seccomp(pid, &space(pid), a[0], a[1], a[2]),
         218 => Ok(pid as u64),
         59 => match execve(pid, a[0], a[1], a[2], f) {
             Ok(()) => return,
@@ -523,6 +553,7 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         269 => dir::faccessat(pid, a[0], a[1], a[2]),
         280 => dir::utimensat(pid, a[0], a[1]),
         293 => pipe(pid, a[0], a[1]),
+        318 => random::getrandom(space(pid), a[0], a[1], a[2], || interrupted(pid)),
         _ => {
             if TRACE_UNKNOWN.load(Ordering::Relaxed) {
                 kprintln!("[INFO] unknown system call {}", nr);
@@ -551,6 +582,13 @@ pub static TRACE_UNKNOWN: core::sync::atomic::AtomicBool = core::sync::atomic::A
 
 /// Internal: a signal interrupted a blocked call. Not a Linux errno.
 const RESTART: u64 = 512;
+
+/// Between chunks of a long request: let others run; true if a signal waits.
+fn interrupted(pid: usize) -> bool {
+    sched::yield_now();
+    cpu::irq_window();
+    proc(pid, |p| p.signals.peek().is_some())
+}
 
 /// Give up the CPU while a call cannot progress.
 fn block(pid: usize) -> Result<(), u64> {
@@ -841,8 +879,10 @@ fn open_path(pid: usize, path: &str, flags: u64) -> Sys {
         return Err(errno::EINVAL);
     }
     let kind = match path {
+        "/dev/kmsg" => syslog::open_kmsg(flags),
         "/dev/null" => Kind::Null,
         "/dev/zero" => Kind::Zero,
+        "/dev/random" | "/dev/urandom" => Kind::Random,
         _ => io(|io| {
             let fs = io.fs.get_or_insert_with(RamFs::new);
             if flags & O_CREAT != 0 {
@@ -895,7 +935,7 @@ fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     let space = space(pid);
     let mut buf = [0u8; CHUNK];
     let readable = match kind {
-        Kind::File { flags, .. } => flags & O_ACCMODE != O_WRONLY,
+        Kind::File { flags, .. } | Kind::Kmsg { flags, .. } => flags & O_ACCMODE != O_WRONLY,
         Kind::PipeWrite(_) => false,
         _ => true,
     };
@@ -909,6 +949,8 @@ fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     match kind {
         Kind::Console | Kind::Null => {}
         Kind::Udp => return Err(errno::EINVAL),
+        Kind::Kmsg { .. } => return syslog::read_kmsg(pid, file, ptr, len),
+        Kind::Random => done = random::to_user(space, ptr, len, || interrupted(pid))?,
         Kind::Zero => {
             while done < len {
                 let n = (len - done).min(CHUNK as u64);
@@ -961,7 +1003,7 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     let (file, kind) = lookup(pid, fd)?;
     let space = space(pid);
     let writable = match kind {
-        Kind::File { flags, .. } => matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR),
+        Kind::File { flags, .. } | Kind::Kmsg { flags, .. } => matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR),
         Kind::PipeRead(_) => false,
         _ => true,
     };
@@ -975,6 +1017,12 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     let mut done = 0;
     if matches!(kind, Kind::Null | Kind::Zero) {
         return Ok(len);
+    }
+    if matches!(kind, Kind::Kmsg { .. }) {
+        return syslog::write_kmsg(&space, ptr, len);
+    }
+    if kind == Kind::Random {
+        return random::mix_user(space, ptr, len);
     }
     if let Kind::File { handle, .. } = kind {
         if io(|io| io.status[file] & O_APPEND != 0) {
@@ -1042,7 +1090,7 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
                 }
                 n
             }
-            Kind::Null | Kind::Zero | Kind::PipeRead(_) => want,
+            Kind::Null | Kind::Zero | Kind::Random | Kind::PipeRead(_) | Kind::Kmsg { .. } => want,
         };
         done += n as u64;
     }
@@ -1058,17 +1106,19 @@ fn fstat(pid: usize, fd: u64, out: u64) -> Sys {
             io(|io| io.fs.as_ref().map_or(Err(FsError::BadFd), |fs| fs.handle_meta(handle))).map_err(fs_errno)?,
         ),
         Kind::PipeRead(p) | Kind::PipeWrite(p) => (p as u64 + 1, 0, FIFO | 0o600),
-        Kind::Console | Kind::Null | Kind::Zero => (file as u64 + 1, 0, CHARACTER | 0o666),
+        Kind::Console | Kind::Null | Kind::Zero | Kind::Random => (file as u64 + 1, 0, CHARACTER | 0o666),
+        Kind::Kmsg { .. } => (file as u64 + 1, 0, CHARACTER | 0o644),
         Kind::Udp => (file as u64 + 1, 0, 0o140_000 | 0o666),
     };
     dir::write_stat(&space(pid), out, stat)
 }
 
 fn lseek(pid: usize, fd: u64, offset: u64, whence: u64) -> Sys {
-    let (_, kind) = lookup(pid, fd)?;
+    let (file, kind) = lookup(pid, fd)?;
     let handle = match kind {
+        Kind::Kmsg { flags, .. } => return syslog::seek_kmsg(file, flags, offset, whence),
         Kind::File { handle, .. } => handle,
-        Kind::Null | Kind::Zero => return Ok(0),
+        Kind::Null | Kind::Zero | Kind::Random => return Ok(0),
         _ => return Err(errno::ESPIPE),
     };
     io(|io| {
@@ -1221,6 +1271,7 @@ fn fork(pid: usize, f: &mut TrapFrame) -> Sys {
     set_start(child, Some((frame, unsafe { *process::trap_fpu(f) })));
     set_start_fs(child, sched::fs_base());
     io(|io| parent.fds.0.iter().flatten().for_each(|fd| io.files.retain(fd.file)));
+    seccomp::fork(pid, child);
     proc(child, |c| {
         *c = Proc {
             state: State::Running,
