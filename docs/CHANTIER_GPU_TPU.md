@@ -29,7 +29,7 @@ eux. Rien n'en est publié (code, description, mesures) sans son accord.
 
 ## Résultat de l'exploration (2026-12-20)
 
-Inventaire mesuré : [PR 87 du mini-kernel](https://github.com/xaviercallens/rust-linux-mini-kernel/pull/87).
+Inventaire mesuré : [PR 87 du mini-kernel](https://github.com/xaviercallens/rust-linux-mini-kernel/pull/87) ; comptes générés par script : [GPU_INVENTORY.md](GPU_INVENTORY.md).
 
 - `iommu_vtd`, `gpu_memory`, `gpu_scheduler`, `gpu_ioctl` sont des modèles en
   mémoire, sans accès au matériel.
