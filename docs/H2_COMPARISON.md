@@ -77,7 +77,7 @@ chacun.
 
 | | RunuX | Asterinas | Hermit |
 |---|---|---|---|
-| Lignes changées pour cet essai | M 0 | M 0 | M 9 (3 dans l'exemple, 7 dans `Cargo.toml` dont 1 remplacée) |
+| Lignes changées pour cet essai | M 0 | M 0 | M 9 ajoutées, 1 retirée (3 dans l'exemple, le reste dans `Cargo.toml`) |
 | Lignes avec le mot `unsafe` / lignes Rust | M 246 / 15 229 (`kernel/`, `crates/`) | M 1438 / 55 778 (`ostd/`) ; 0 / 213 848 (`kernel/`) | M 848 / 43 768 (`src/`) |
 | Licence | MIT avec citation | D [MPL-2.0](https://github.com/asterinas/asterinas) | D [MIT ou Apache-2.0](https://github.com/hermit-os/kernel) |
 | Plusieurs CPU | autotest C47 sur 2 CPU ; programme utilisateur : NT | D [meilleure montée en charge mémoire annoncée](https://github.com/asterinas/asterinas) ; NT | D [fonction `smp`](https://github.com/hermit-os/kernel/blob/main/Cargo.toml) ; NT |
