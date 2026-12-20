@@ -244,7 +244,9 @@ fn start_one(states: &mut Bringup<MAX_CPUS>, page: u64, index: usize, apic_id: u
     }
     // The boot PML4 is in .bss, far below 4 GiB.
     param32(page, 0x38, crate::sched::kernel_cr3() as u32);
-    param32(page, 0x3C, cpu::read_cr4() as u32);
+    // Without PCIDE (bit 17): it cannot be set before long mode, and this CPU
+    // runs no user programs.
+    param32(page, 0x3C, cpu::read_cr4() as u32 & !(1 << 17));
     param32(page, 0x40, cpu::read_cr0() as u32);
     param32(page, 0x44, 0);
     param64(page, 0x48, STACKS.hi(index));

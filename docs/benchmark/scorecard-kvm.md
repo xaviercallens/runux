@@ -1,7 +1,7 @@
 # RunuX capability scorecard: 100.0% (50/50)
 
 - Environment: `kvm`
-- Generated: 2026-12-19T23:17:33+00:00
+- Generated: 2026-12-20T07:57:46+00:00
 - Test run completed: yes
 - Target: 60% -> **MEETS** target
 

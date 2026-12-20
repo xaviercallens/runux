@@ -195,6 +195,7 @@ pub extern "C" fn kmain() -> ! {
     cpu::enable_page_protection();
     gdt::install();
     entry::install();
+    cpu::enable_pcid();
     heap::init();
     frames::init();
     idt::install();

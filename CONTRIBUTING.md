@@ -13,6 +13,11 @@ are small, verifiable changes.
 4. Put the commands and their output in the PR description. Do not claim a
    result you did not run.
 
+## Community challenge
+
+Optimization and test PRs can enter the free challenge: see
+[docs/BOUNTY.md](docs/BOUNTY.md) and [docs/REPRODUCE.md](docs/REPRODUCE.md).
+
 ## Rules
 
 - `no_std` for all kernel crates.

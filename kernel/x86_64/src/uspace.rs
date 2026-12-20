@@ -49,6 +49,7 @@ fn set_entry(table: u64, i: usize, value: u64) {
     // SAFETY: as for `entry`; the table belongs to the address space being
     // built or torn down.
     unsafe { write_volatile((table as *mut u64).add(i), value) };
+    cpu::user_tables_changed();
 }
 
 fn zeroed_frame() -> Option<u64> {
@@ -305,6 +306,30 @@ impl AddressSpace {
                 frames::free(e & ADDR_MASK);
             }
         }
+    }
+
+    /// Fill `len` bytes of freshly mapped, writable, unshared user pages from
+    /// the page-aligned `start`, one frame at a time, without a kernel buffer.
+    /// Stops and returns false if a page is inaccessible or `fill` fails.
+    pub fn fill_pages(&self, start: u64, len: u64, mut fill: impl FnMut(&mut [u8]) -> bool) -> bool {
+        if start % PAGE != 0 || !self.accessible(start, len, true) {
+            return false;
+        }
+        let mut done = 0;
+        while done < len {
+            let Some(phys) = self.translate(start + done, true) else {
+                return false;
+            };
+            let chunk = (len - done).min(PAGE);
+            // SAFETY: the frame is identity-mapped, owned by this space and not
+            // shared (fresh mapping), and `chunk` does not exceed one frame. No
+            // other reference to it exists while `fill` runs.
+            if !fill(unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, chunk as usize) }) {
+                return false;
+            }
+            done += chunk;
+        }
+        true
     }
 
     /// Change the permissions of a mapped, unshared page.
