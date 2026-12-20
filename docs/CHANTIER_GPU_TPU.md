@@ -69,6 +69,28 @@ Conséquence : G5 et G6 sont à écrire, pas à reprendre.
 Exclu : pilote NVIDIA ou TPU dans RunuX ; lecture des registres d'une TPU (refusé
 dans le plan TPU du mini-kernel) ; passage direct (VFIO) d'un GPU NVIDIA à RunuX.
 
+### G1 avec stories15M (2026-12-20)
+
+`scripts/g1_llama.sh --model stories15M --runs 5` : température 0,8, graine 1,
+texte identique octet pour octet sur RunuX et Linux aux 5 répétitions (256
+positions, le maximum du modèle).
+
+| jetons/s | médiane | min | max |
+| --- | --- | --- | --- |
+| RunuX | 25,4 | 24,4 | 28,0 |
+| Linux 7.0.0-48 | 21,1 | 10,0 | 24,4 |
+
+Limites :
+- machine hôte partagée et chargée (charge à 1 min de 5,9 à 14,0) : ces chiffres
+  ne permettent pas de dire que RunuX est plus rapide que Linux ;
+- les jetons/s sont ceux de `run.c` (horloge de l'invité, écritures console
+  comprises), un seul cœur, sans SIMD demandée au compilateur (`-O3`) ;
+- la comparaison porte sur le texte décodé, pas sur les identifiants de jetons ;
+- le modèle (60 Mo) est lié dans le binaire et passé en module de démarrage,
+  avec 512 Mo pour la machine ; le noyau ne gère que le premier Gio ;
+- un démarrage RunuX exécute d'abord toute la suite de tests du noyau et dépasse
+  la limite par défaut de 90 s, portée ici à 600 s.
+
 ## Matériel et coûts
 
 - G1 à G3, G5, G6 : CPU et QEMU, sans coût.

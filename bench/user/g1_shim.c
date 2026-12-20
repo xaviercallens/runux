@@ -55,12 +55,16 @@ static int hold;
 int __real_fflush(FILE *f);
 int __wrap_fflush(FILE *f) { return hold && f == stdout ? 0 : __real_fflush(f); }
 
+#ifndef G1_TEMPERATURE
+#define G1_TEMPERATURE "0.0"
+#endif
+
 int main(void) {
 #ifdef G1_BUFFERED
     static char buffer[1 << 16];
     setvbuf(stdout, buffer, _IOFBF, sizeof buffer);
 #endif
-    static char *args[] = {"run", "model.bin", "-z", "tok.bin", "-t", "0.0", "-s", "1",
+    static char *args[] = {"run", "model.bin", "-z", "tok.bin", "-t", G1_TEMPERATURE, "-s", "1",
                            "-n", "512", "-i", "Once upon a time", NULL};
     puts("G1 BEGIN");
     fflush(stdout);
