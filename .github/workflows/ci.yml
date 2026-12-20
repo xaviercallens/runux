@@ -121,8 +121,8 @@ jobs:
           curl -sSfL "$AENEAS_RELEASE/aeneas-linux-x86_64.tar.gz" | tar xz -C "$AENEAS_DIR"
           rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' "$AENEAS_DIR/rust-toolchain")" \
             --profile minimal -c rustc-dev -c llvm-tools -c rust-src
-      - name: The committed translation of kcore::udp::checksum is current
-        run: scripts/aeneas/translate_checksum.sh --check
+      - name: The committed translation of kcore (udp, elf, linux ABI) is current and has no axiom
+        run: scripts/aeneas/translate_kcore.sh --check
       - name: Build the proofs about the translation (warnings, including sorry, fail)
         working-directory: specs/aeneas
         run: |
@@ -131,3 +131,5 @@ jobs:
           curl -sSfL "$AENEAS_RELEASE/lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz" \
             | tar xz -C .lake/packages/aeneas/backends/lean/.lake/build
           lake build --wfail
+      - name: Every theorem uses only propext, Classical.choice and Quot.sound (AXIOMS.txt is current)
+        run: scripts/aeneas/check_axioms.sh --check

@@ -20,6 +20,1020 @@ set_option maxRecDepth 2048
 
 namespace kcore
 
+/-- [kcore::elf::MAX_SEGMENTS]
+    Source: 'crates/kcore/src/elf.rs', lines 5:0-5:34
+    Visibility: public -/
+@[global_simps, irreducible] def elf.MAX_SEGMENTS : Std.Usize := 8#usize
+
+/-- [kcore::elf::PAGE]
+    Source: 'crates/kcore/src/elf.rs', lines 6:0-6:23 -/
+@[global_simps, irreducible] def elf.PAGE : Std.U64 := 4096#u64
+
+/-- [kcore::elf::EHDR_SIZE]
+    Source: 'crates/kcore/src/elf.rs', lines 7:0-7:28 -/
+@[global_simps, irreducible] def elf.EHDR_SIZE : Std.Usize := 64#usize
+
+/-- [kcore::elf::PHDR_SIZE]
+    Source: 'crates/kcore/src/elf.rs', lines 8:0-8:28 -/
+@[global_simps, irreducible] def elf.PHDR_SIZE : Std.Usize := 56#usize
+
+/-- [kcore::elf::PT_LOAD]
+    Source: 'crates/kcore/src/elf.rs', lines 9:0-9:23 -/
+@[global_simps, irreducible] def elf.PT_LOAD : Std.U32 := 1#u32
+
+/-- [kcore::elf::PF_X]
+    Source: 'crates/kcore/src/elf.rs', lines 10:0-10:20 -/
+@[global_simps, irreducible] def elf.PF_X : Std.U32 := 1#u32
+
+/-- [kcore::elf::PF_W]
+    Source: 'crates/kcore/src/elf.rs', lines 11:0-11:20 -/
+@[global_simps, irreducible] def elf.PF_W : Std.U32 := 2#u32
+
+/-- [kcore::elf::Segment]
+    Source: 'crates/kcore/src/elf.rs', lines 14:0-21:1
+    Visibility: public -/
+structure elf.Segment where
+  vaddr : Std.U64
+  memsz : Std.U64
+  offset : Std.U64
+  filesz : Std.U64
+  writable : Bool
+  exec : Bool
+
+/-- [kcore::elf::{impl core::clone::Clone for kcore::elf::Segment}::clone]:
+    Source: 'crates/kcore/src/elf.rs', lines 13:9-13:14
+    Visibility: public -/
+def elf.Segment.Insts.CoreCloneClone.clone
+  (self : elf.Segment) : Result elf.Segment := do
+  ok self
+
+/-- Trait implementation: [kcore::elf::{impl core::clone::Clone for kcore::elf::Segment}]
+    Source: 'crates/kcore/src/elf.rs', lines 13:9-13:14 -/
+@[reducible]
+def elf.Segment.Insts.CoreCloneClone : core.clone.Clone elf.Segment := {
+  clone := elf.Segment.Insts.CoreCloneClone.clone
+}
+
+/-- [kcore::elf::{impl core::default::Default for kcore::elf::Segment}::default]:
+    Source: 'crates/kcore/src/elf.rs', lines 13:29-13:36
+    Visibility: public -/
+def elf.Segment.Insts.CoreDefaultDefault.default : Result elf.Segment := do
+  let b ← core.default.DefaultBool.default
+  ok
+    {
+      vaddr := (core.default.DefaultU64.default),
+      memsz := (core.default.DefaultU64.default),
+      offset := (core.default.DefaultU64.default),
+      filesz := (core.default.DefaultU64.default),
+      writable := b,
+      exec := b
+    }
+
+/-- [kcore::elf::{kcore::elf::Segment}::first_page]:
+    Source: 'crates/kcore/src/elf.rs', lines 24:4-26:5
+    Visibility: public -/
+def elf.Segment.first_page (self : elf.Segment) : Result Std.U64 := do
+  self.vaddr / elf.PAGE
+
+/-- [kcore::elf::{kcore::elf::Segment}::end_page]:
+    Source: 'crates/kcore/src/elf.rs', lines 28:4-30:5
+    Visibility: public -/
+def elf.Segment.end_page (self : elf.Segment) : Result Std.U64 := do
+  let i ← self.vaddr + self.memsz
+  let i1 ← i - 1#u64
+  let i2 ← i1 / elf.PAGE
+  i2 + 1#u64
+
+/-- [kcore::elf::Image]
+    Source: 'crates/kcore/src/elf.rs', lines 34:0-38:1
+    Visibility: public -/
+structure elf.Image where
+  entry : Std.U64
+  segments : Array elf.Segment 8#usize
+  count : Std.Usize
+
+/-- [kcore::elf::{kcore::elf::Image}::segments]:
+    Source: 'crates/kcore/src/elf.rs', lines 41:4-43:5
+    Visibility: public -/
+def elf.Image.impl.segments
+  (self : elf.Image) : Result (Slice elf.Segment) := do
+  core.array.Array.index (core.ops.index.IndexSlice
+    (core.slice.index.SliceIndexRangeToUsizeSlice elf.Segment)) self.segments
+    { «end» := self.count }
+
+/-- [kcore::elf::ElfError]
+    Source: 'crates/kcore/src/elf.rs', lines 47:0-57:1
+    Visibility: public -/
+@[discriminant isize]
+inductive elf.ElfError where
+| Header : elf.ElfError
+| TooManySegments : elf.ElfError
+| EmptySegment : elf.ElfError
+| FileLargerThanMemory : elf.ElfError
+| FileRange : elf.ElfError
+| AddressRange : elf.ElfError
+| WritableAndExecutable : elf.ElfError
+| Overlap : elf.ElfError
+| Entry : elf.ElfError
+
+/-- [kcore::elf::le]: loop body 0:
+    Source: 'crates/kcore/src/elf.rs', lines 77:4-80:5 -/
+@[rust_loop_body]
+def elf.le_loop.body
+  (data : Slice Std.U8) («at» : Std.Usize) (v : Std.U64) (k : Std.Usize) :
+  Result (ControlFlow (Std.U64 × Std.Usize) Std.U64)
+  := do
+  if k > 0#usize
+  then
+    let k1 ← k - 1#usize
+    let i ← v <<< 8#i32
+    let i1 ← «at» + k1
+    let i2 ← Slice.index_usize data i1
+    let i3 ← lift (UScalar.cast .U64 i2)
+    let v1 ← lift (i ||| i3)
+    ok (cont (v1, k1))
+  else ok (done v)
+
+/-- [kcore::elf::le]: loop 0:
+    Source: 'crates/kcore/src/elf.rs', lines 77:4-80:5 -/
+@[rust_loop]
+def elf.le_loop
+  (data : Slice Std.U8) («at» : Std.Usize) (v : Std.U64) (k : Std.Usize) :
+  Result Std.U64
+  := do
+  loop
+    (fun (v1, k1) => elf.le_loop.body data «at» v1 k1)
+    (v, k)
+
+/-- [kcore::elf::le]:
+    Source: 'crates/kcore/src/elf.rs', lines 71:0-82:1 -/
+def elf.le
+  (data : Slice Std.U8) («at» : Std.Usize) (n : Std.Usize) :
+  Result (core.result.Result Std.U64 elf.ElfError)
+  := do
+  let i := Slice.len data
+  if «at» > i
+  then ok (core.result.Result.Err elf.ElfError.Header)
+  else
+    let i1 := Slice.len data
+    let i2 ← i1 - «at»
+    if i2 < n
+    then ok (core.result.Result.Err elf.ElfError.Header)
+    else let v ← elf.le_loop data «at» 0#u64 n
+         ok (core.result.Result.Ok v)
+
+/-- [kcore::elf::check_segment]:
+    Source: 'crates/kcore/src/elf.rs', lines 85:0-107:1 -/
+def elf.check_segment
+  (s : elf.Segment) (file_len : Std.U64) (user_base : Std.U64)
+  (user_top : Std.U64) :
+  Result (core.result.Result Unit elf.ElfError)
+  := do
+  if s.memsz = 0#u64
+  then ok (core.result.Result.Err elf.ElfError.EmptySegment)
+  else
+    if s.filesz > s.memsz
+    then ok (core.result.Result.Err elf.ElfError.FileLargerThanMemory)
+    else
+      let o ← lift (U64.checked_add s.offset s.filesz)
+      match o with
+      | none => ok (core.result.Result.Err elf.ElfError.FileRange)
+      | some «end» =>
+        if «end» <= file_len
+        then
+          if s.vaddr < user_base
+          then ok (core.result.Result.Err elf.ElfError.AddressRange)
+          else
+            let o1 ← lift (U64.checked_add s.vaddr s.memsz)
+            match o1 with
+            | none => ok (core.result.Result.Err elf.ElfError.AddressRange)
+            | some end1 =>
+              if end1 <= user_top
+              then
+                if s.writable
+                then
+                  if s.exec
+                  then
+                    ok (core.result.Result.Err
+                      elf.ElfError.WritableAndExecutable)
+                  else ok (core.result.Result.Ok ())
+                else ok (core.result.Result.Ok ())
+              else ok (core.result.Result.Err elf.ElfError.AddressRange)
+        else ok (core.result.Result.Err elf.ElfError.FileRange)
+
+/-- [kcore::elf::pages_meet]:
+    Source: 'crates/kcore/src/elf.rs', lines 110:0-112:1 -/
+def elf.pages_meet (a : elf.Segment) (b : elf.Segment) : Result Bool := do
+  let i ← elf.Segment.first_page a
+  let i1 ← elf.Segment.end_page b
+  if i < i1
+  then
+    let i2 ← elf.Segment.first_page b
+    let i3 ← elf.Segment.end_page a
+    ok (i2 < i3)
+  else ok false
+
+/-- [kcore::elf::overlaps]: loop body 0:
+    Source: 'crates/kcore/src/elf.rs', lines 117:4-124:1 -/
+@[rust_loop_body]
+def elf.overlaps_loop.body
+  (image : elf.Image) (s : elf.Segment) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if j < image.count
+  then
+    let s1 ← Array.index_usize image.segments j
+    let b ← elf.pages_meet s s1
+    if b
+    then ok (done true)
+    else let j1 ← j + 1#usize
+         ok (cont j1)
+  else ok (done false)
+
+/-- [kcore::elf::overlaps]: loop 0:
+    Source: 'crates/kcore/src/elf.rs', lines 117:4-124:1 -/
+@[rust_loop]
+def elf.overlaps_loop
+  (image : elf.Image) (s : elf.Segment) (j : Std.Usize) : Result Bool := do
+  loop
+    (fun j1 => elf.overlaps_loop.body image s j1)
+    j
+
+/-- [kcore::elf::overlaps]:
+    Source: 'crates/kcore/src/elf.rs', lines 115:0-124:1 -/
+@[reducible]
+def elf.overlaps (image : elf.Image) (s : elf.Segment) : Result Bool := do
+  elf.overlaps_loop image s 0#usize
+
+/-- [kcore::elf::entry_ok]: loop body 0:
+    Source: 'crates/kcore/src/elf.rs', lines 129:4-137:1 -/
+@[rust_loop_body]
+def elf.entry_ok_loop.body
+  (image : elf.Image) (entry : Std.U64) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if j < image.count
+  then
+    let s ← Array.index_usize image.segments j
+    if s.exec
+    then
+      if s.vaddr <= entry
+      then
+        let i ← entry - s.vaddr
+        if i < s.memsz
+        then ok (done true)
+        else let j1 ← j + 1#usize
+             ok (cont j1)
+      else let j1 ← j + 1#usize
+           ok (cont j1)
+    else let j1 ← j + 1#usize
+         ok (cont j1)
+  else ok (done false)
+
+/-- [kcore::elf::entry_ok]: loop 0:
+    Source: 'crates/kcore/src/elf.rs', lines 129:4-137:1 -/
+@[rust_loop]
+def elf.entry_ok_loop
+  (image : elf.Image) (entry : Std.U64) (j : Std.Usize) : Result Bool := do
+  loop
+    (fun j1 => elf.entry_ok_loop.body image entry j1)
+    j
+
+/-- [kcore::elf::entry_ok]:
+    Source: 'crates/kcore/src/elf.rs', lines 127:0-137:1 -/
+@[reducible]
+def elf.entry_ok (image : elf.Image) (entry : Std.U64) : Result Bool := do
+  elf.entry_ok_loop image entry 0#usize
+
+/-- [kcore::elf::add_header]:
+    Source: 'crates/kcore/src/elf.rs', lines 140:0-171:1 -/
+def elf.add_header
+  (image : elf.Image) (data : Slice Std.U8) (phoff : Std.Usize) (i : Std.Usize)
+  (user_base : Std.U64) (user_top : Std.U64) :
+  Result ((core.result.Result Unit elf.ElfError) × elf.Image)
+  := do
+  let i1 ← i * elf.PHDR_SIZE
+  let o ← lift (Usize.checked_add phoff i1)
+  match o with
+  | none => ok (core.result.Result.Err elf.ElfError.Header, image)
+  | some «at» =>
+    let i2 := Slice.len data
+    if «at» > i2
+    then ok (core.result.Result.Err elf.ElfError.Header, image)
+    else
+      let i3 := Slice.len data
+      let i4 ← i3 - «at»
+      if i4 < elf.PHDR_SIZE
+      then ok (core.result.Result.Err elf.ElfError.Header, image)
+      else
+        let r ← elf.le data «at» 4#usize
+        match r with
+        | core.result.Result.Ok v =>
+          let i5 ← lift (UScalar.cast .U64 elf.PT_LOAD)
+          if v != i5
+          then ok (core.result.Result.Ok (), image)
+          else
+            let i6 ← «at» + 4#usize
+            let r1 ← elf.le data i6 4#usize
+            match r1 with
+            | core.result.Result.Ok v1 =>
+              let i7 ← «at» + 8#usize
+              let r2 ← elf.le data i7 8#usize
+              match r2 with
+              | core.result.Result.Ok v2 =>
+                let i8 ← «at» + 16#usize
+                let r3 ← elf.le data i8 8#usize
+                match r3 with
+                | core.result.Result.Ok v3 =>
+                  let i9 ← «at» + 32#usize
+                  let r4 ← elf.le data i9 8#usize
+                  match r4 with
+                  | core.result.Result.Ok v4 =>
+                    let i10 ← «at» + 40#usize
+                    let r5 ← elf.le data i10 8#usize
+                    match r5 with
+                    | core.result.Result.Ok v5 =>
+                      let i11 ← lift (UScalar.cast .U64 elf.PF_W)
+                      let i12 ← lift (v1 &&& i11)
+                      let i13 ← lift (UScalar.cast .U64 elf.PF_X)
+                      let i14 ← lift (v1 &&& i13)
+                      let i15 := Slice.len data
+                      let i16 ← lift (UScalar.cast .U64 i15)
+                      let r6 ←
+                        elf.check_segment
+                          {
+                            vaddr := v3,
+                            memsz := v5,
+                            offset := v2,
+                            filesz := v4,
+                            writable := (i12 != 0#u64),
+                            exec := (i14 != 0#u64)
+                          } i16 user_base user_top
+                      match r6 with
+                      | core.result.Result.Ok _ =>
+                        let b ←
+                          elf.overlaps image
+                            {
+                              vaddr := v3,
+                              memsz := v5,
+                              offset := v2,
+                              filesz := v4,
+                              writable := (i12 != 0#u64),
+                              exec := (i14 != 0#u64)
+                            }
+                        if b
+                        then
+                          ok (core.result.Result.Err elf.ElfError.Overlap,
+                            image)
+                        else
+                          if image.count >= elf.MAX_SEGMENTS
+                          then
+                            ok (core.result.Result.Err
+                              elf.ElfError.TooManySegments, image)
+                          else
+                            let a ←
+                              Array.update image.segments image.count
+                                ({
+                                   vaddr := v3,
+                                   memsz := v5,
+                                   offset := v2,
+                                   filesz := v4,
+                                   writable := (i12 != 0#u64),
+                                   exec := (i14 != 0#u64)
+                                 } : elf.Segment)
+                            let i17 ← image.count + 1#usize
+                            ok (core.result.Result.Ok (),
+                              { image with segments := a, count := i17 })
+                      | core.result.Result.Err _ => ok (r6, image)
+                    | core.result.Result.Err e =>
+                      ok (core.result.Result.Err e, image)
+                  | core.result.Result.Err e =>
+                    ok (core.result.Result.Err e, image)
+                | core.result.Result.Err e =>
+                  ok (core.result.Result.Err e, image)
+              | core.result.Result.Err e =>
+                ok (core.result.Result.Err e, image)
+            | core.result.Result.Err e => ok (core.result.Result.Err e, image)
+        | core.result.Result.Err e => ok (core.result.Result.Err e, image)
+
+/-- [kcore::elf::parse]: loop body 0:
+    Source: 'crates/kcore/src/elf.rs', lines 207:4-215:5
+    Visibility: public -/
+@[rust_loop_body]
+def elf.parse_loop.body
+  (data : Slice Std.U8) (user_base : Std.U64) (user_top : Std.U64)
+  (phoff : Std.Usize) (phnum : Std.Usize) (image : elf.Image) (i : Std.Usize) :
+  Result (ControlFlow (elf.Image × Std.Usize) (elf.Image ×
+    (core.result.Result Unit elf.ElfError)))
+  := do
+  if i < phnum
+  then
+    let (result, image1) ←
+      elf.add_header image data phoff i user_base user_top
+    match result with
+    | core.result.Result.Ok _ => let i1 ← i + 1#usize
+                                 ok (cont (image1, i1))
+    | core.result.Result.Err _ => ok (done (image1, result))
+  else ok (done (image, core.result.Result.Ok ()))
+
+/-- [kcore::elf::parse]: loop 0:
+    Source: 'crates/kcore/src/elf.rs', lines 207:4-215:5
+    Visibility: public -/
+@[rust_loop]
+def elf.parse_loop
+  (data : Slice Std.U8) (user_base : Std.U64) (user_top : Std.U64)
+  (phoff : Std.Usize) (phnum : Std.Usize) (image : elf.Image) (i : Std.Usize) :
+  Result (elf.Image × (core.result.Result Unit elf.ElfError))
+  := do
+  loop
+    (fun (image1, i1) => elf.parse_loop.body data user_base user_top phoff
+      phnum image1 i1)
+    (image, i)
+
+/-- [kcore::elf::parse]:
+    Source: 'crates/kcore/src/elf.rs', lines 177:0-221:1
+    Visibility: public -/
+def elf.parse
+  (data : Slice Std.U8) (user_base : Std.U64) (user_top : Std.U64) :
+  Result (core.result.Result elf.Image elf.ElfError)
+  := do
+  let i := Slice.len data
+  if i < elf.EHDR_SIZE
+  then ok (core.result.Result.Err elf.ElfError.Header)
+  else
+    let i1 ← Slice.index_usize data 0#usize
+    if i1 != 127#u8
+    then ok (core.result.Result.Err elf.ElfError.Header)
+    else
+      let i2 ← Slice.index_usize data 1#usize
+      if i2 != 69#u8
+      then ok (core.result.Result.Err elf.ElfError.Header)
+      else
+        let i3 ← Slice.index_usize data 2#usize
+        if i3 != 76#u8
+        then ok (core.result.Result.Err elf.ElfError.Header)
+        else
+          let i4 ← Slice.index_usize data 3#usize
+          if i4 != 70#u8
+          then ok (core.result.Result.Err elf.ElfError.Header)
+          else
+            let i5 ← Slice.index_usize data 4#usize
+            if i5 != 2#u8
+            then ok (core.result.Result.Err elf.ElfError.Header)
+            else
+              let i6 ← Slice.index_usize data 5#usize
+              if i6 != 1#u8
+              then ok (core.result.Result.Err elf.ElfError.Header)
+              else
+                let i7 ← Slice.index_usize data 6#usize
+                if i7 != 1#u8
+                then ok (core.result.Result.Err elf.ElfError.Header)
+                else
+                  let r ← elf.le data 16#usize 2#usize
+                  match r with
+                  | core.result.Result.Ok v =>
+                    if v != 2#u64
+                    then ok (core.result.Result.Err elf.ElfError.Header)
+                    else
+                      let r1 ← elf.le data 18#usize 2#usize
+                      match r1 with
+                      | core.result.Result.Ok v1 =>
+                        if v1 != 62#u64
+                        then ok (core.result.Result.Err elf.ElfError.Header)
+                        else
+                          let r2 ← elf.le data 54#usize 2#usize
+                          match r2 with
+                          | core.result.Result.Ok v2 =>
+                            let i8 ← lift (UScalar.cast .U64 elf.PHDR_SIZE)
+                            if v2 != i8
+                            then
+                              ok (core.result.Result.Err elf.ElfError.Header)
+                            else
+                              let r3 ← elf.le data 24#usize 8#usize
+                              match r3 with
+                              | core.result.Result.Ok v3 =>
+                                let r4 ← elf.le data 32#usize 8#usize
+                                match r4 with
+                                | core.result.Result.Ok v4 =>
+                                  let i9 ←
+                                    lift (UScalar.cast .U64 core.num.Usize.MAX)
+                                  if v4 > i9
+                                  then
+                                    ok (core.result.Result.Err
+                                      elf.ElfError.Header)
+                                  else
+                                    let phoff ← lift (UScalar.cast .Usize v4)
+                                    let r5 ← elf.le data 56#usize 2#usize
+                                    match r5 with
+                                    | core.result.Result.Ok v5 =>
+                                      let phnum ←
+                                        lift (UScalar.cast .Usize v5)
+                                      let s ←
+                                        elf.Segment.Insts.CoreDefaultDefault.default
+                                      let a := Array.repeat 8#usize s
+                                      let (image, result) ←
+                                        elf.parse_loop data user_base user_top
+                                          phoff phnum
+                                          {
+                                            entry := v3,
+                                            segments := a,
+                                            count := 0#usize
+                                          } 0#usize
+                                      match result with
+                                      | core.result.Result.Ok _ =>
+                                        let b ← elf.entry_ok image v3
+                                        if b
+                                        then ok (core.result.Result.Ok image)
+                                        else
+                                          ok (core.result.Result.Err
+                                            elf.ElfError.Entry)
+                                      | core.result.Result.Err e =>
+                                        ok (core.result.Result.Err e)
+                                    | core.result.Result.Err e =>
+                                      ok (core.result.Result.Err e)
+                                | core.result.Result.Err e =>
+                                  ok (core.result.Result.Err e)
+                              | core.result.Result.Err e =>
+                                ok (core.result.Result.Err e)
+                          | core.result.Result.Err e =>
+                            ok (core.result.Result.Err e)
+                      | core.result.Result.Err e =>
+                        ok (core.result.Result.Err e)
+                  | core.result.Result.Err e => ok (core.result.Result.Err e)
+
+/-- [kcore::linux::err_ret]:
+    Source: 'crates/kcore/src/linux.rs', lines 37:0-39:1
+    Visibility: public -/
+def linux.err_ret (e : Std.U64) : Result Std.U64 := do
+  ok (core.num.U64.wrapping_sub 0#u64 e)
+
+/-- [kcore::linux::sysret_ok]:
+    Source: 'crates/kcore/src/linux.rs', lines 45:0-47:1
+    Visibility: public -/
+def linux.sysret_ok
+  (base : Std.U64) (top : Std.U64) (rip : Std.U64) (rcx : Std.U64)
+  (rflags : Std.U64) (r11 : Std.U64) :
+  Result Bool
+  := do
+  if base <= rip
+  then
+    if rip < top
+    then if rcx = rip
+         then ok (r11 = rflags)
+         else ok false
+    else ok false
+  else ok false
+
+/-- [kcore::linux::exit_status]:
+    Source: 'crates/kcore/src/linux.rs', lines 49:0-51:1
+    Visibility: public -/
+def linux.exit_status (code : Std.U64) : Result Std.U32 := do
+  let i ← lift (code &&& 255#u64)
+  let i1 ← i <<< 8#i32
+  ok (UScalar.cast .U32 i1)
+
+/-- [kcore::linux::signal_status]:
+    Source: 'crates/kcore/src/linux.rs', lines 53:0-55:1
+    Visibility: public -/
+def linux.signal_status (sig : Std.U64) : Result Std.U32 := do
+  let i ← lift (sig &&& 127#u64)
+  ok (UScalar.cast .U32 i)
+
+/-- [kcore::linux::mxcsr_ok]:
+    Source: 'crates/kcore/src/linux.rs', lines 59:0-61:1
+    Visibility: public -/
+def linux.mxcsr_ok (cpu_mask : Std.U32) (value : Std.U32) : Result Bool := do
+  let cpu_mask1 ← if cpu_mask = 0#u32
+                    then ok 65471#u32
+                    else ok cpu_mask
+  let i ← lift (~~~ cpu_mask1)
+  let i1 ← lift (value &&& i)
+  ok (i1 = 0#u32)
+
+/-- [kcore::linux::MAX_FDS]
+    Source: 'crates/kcore/src/linux.rs', lines 65:0-65:30
+    Visibility: public -/
+@[global_simps, irreducible] def linux.MAX_FDS : Std.Usize := 16#usize
+
+/-- [kcore::linux::Fd]
+    Source: 'crates/kcore/src/linux.rs', lines 68:0-71:1
+    Visibility: public -/
+structure linux.Fd where
+  file : Std.Usize
+  cloexec : Bool
+
+/-- [kcore::linux::FdTable]
+    Source: 'crates/kcore/src/linux.rs', lines 74:0-74:46
+    Visibility: public -/
+@[reducible]
+def linux.FdTable := Array (Option linux.Fd) 16#usize
+
+/-- [kcore::linux::{kcore::linux::FdTable}::insert]: loop body 0:
+    Source: 'crates/kcore/src/linux.rs', lines 83:8-91:5
+    Visibility: public -/
+@[rust_loop_body]
+def linux.FdTable.insert_loop.body
+  (fd : linux.Fd) (self : linux.FdTable) (i : Std.Usize) :
+  Result (ControlFlow (linux.FdTable × Std.Usize) ((Option Std.Usize) ×
+    linux.FdTable))
+  := do
+  if i < linux.MAX_FDS
+  then
+    let o ← Array.index_usize self i
+    let b := core.option.Option.is_none o
+    if b
+    then let a ← Array.update self i (some fd)
+         ok (done (some i, a))
+    else let i1 ← i + 1#usize
+         ok (cont (self, i1))
+  else ok (done (none, self))
+
+/-- [kcore::linux::{kcore::linux::FdTable}::insert]: loop 0:
+    Source: 'crates/kcore/src/linux.rs', lines 83:8-91:5
+    Visibility: public -/
+@[rust_loop]
+def linux.FdTable.insert_loop
+  (self : linux.FdTable) (fd : linux.Fd) (i : Std.Usize) :
+  Result ((Option Std.Usize) × linux.FdTable)
+  := do
+  loop
+    (fun (self1, i1) => linux.FdTable.insert_loop.body fd self1 i1)
+    (self, i)
+
+/-- [kcore::linux::{kcore::linux::FdTable}::insert]:
+    Source: 'crates/kcore/src/linux.rs', lines 81:4-91:5
+    Visibility: public -/
+@[reducible]
+def linux.FdTable.insert
+  (self : linux.FdTable) (fd : linux.Fd) :
+  Result ((Option Std.Usize) × linux.FdTable)
+  := do
+  linux.FdTable.insert_loop self fd 0#usize
+
+/-- [kcore::linux::{kcore::linux::FdTable}::get]:
+    Source: 'crates/kcore/src/linux.rs', lines 93:4-99:5
+    Visibility: public -/
+def linux.FdTable.get
+  (self : linux.FdTable) (fd : Std.U64) : Result (Option linux.Fd) := do
+  let i ← lift (UScalar.cast .U64 linux.MAX_FDS)
+  if fd < i
+  then let i1 ← lift (UScalar.cast .Usize fd)
+       Array.index_usize self i1
+  else ok none
+
+/-- [kcore::linux::{kcore::linux::FdTable}::remove]:
+    Source: 'crates/kcore/src/linux.rs', lines 101:4-109:5
+    Visibility: public -/
+def linux.FdTable.remove
+  (self : linux.FdTable) (fd : Std.U64) :
+  Result ((Option linux.Fd) × linux.FdTable)
+  := do
+  let i ← lift (UScalar.cast .U64 linux.MAX_FDS)
+  if fd < i
+  then
+    let i1 ← lift (UScalar.cast .Usize fd)
+    let old ← Array.index_usize self i1
+    let i2 ← lift (UScalar.cast .Usize fd)
+    let a ← Array.update self i2 none
+    ok (old, a)
+  else ok (none, self)
+
+/-- [kcore::linux::PIPE_SIZE]
+    Source: 'crates/kcore/src/linux.rs', lines 167:0-167:34
+    Visibility: public -/
+@[global_simps, irreducible] def linux.PIPE_SIZE : Std.Usize := 4096#usize
+
+/-- [kcore::linux::Pipe]
+    Source: 'crates/kcore/src/linux.rs', lines 170:0-174:1
+    Visibility: public -/
+structure linux.Pipe where
+  buf : Array Std.U8 4096#usize
+  head : Std.Usize
+  len : Std.Usize
+
+/-- [kcore::linux::{kcore::linux::Pipe}::new]:
+    Source: 'crates/kcore/src/linux.rs', lines 177:4-179:5
+    Visibility: public -/
+def linux.Pipe.new : Result linux.Pipe := do
+  let a := Array.repeat 4096#usize 0#u8
+  ok { buf := a, head := 0#usize, len := 0#usize }
+
+/-- [kcore::linux::{kcore::linux::Pipe}::clear]:
+    Source: 'crates/kcore/src/linux.rs', lines 181:4-184:5
+    Visibility: public -/
+def linux.Pipe.clear (self : linux.Pipe) : Result linux.Pipe := do
+  ok { self with head := 0#usize, len := 0#usize }
+
+/-- [kcore::linux::{kcore::linux::Pipe}::len]:
+    Source: 'crates/kcore/src/linux.rs', lines 186:4-188:5
+    Visibility: public -/
+def linux.Pipe.impl.len (self : linux.Pipe) : Result Std.Usize := do
+  ok self.len
+
+/-- [kcore::linux::{kcore::linux::Pipe}::is_empty]:
+    Source: 'crates/kcore/src/linux.rs', lines 190:4-192:5
+    Visibility: public -/
+def linux.Pipe.is_empty (self : linux.Pipe) : Result Bool := do
+  ok (self.len = 0#usize)
+
+/-- [kcore::linux::{kcore::linux::Pipe}::space]:
+    Source: 'crates/kcore/src/linux.rs', lines 194:4-196:5
+    Visibility: public -/
+def linux.Pipe.space (self : linux.Pipe) : Result Std.Usize := do
+  linux.PIPE_SIZE - self.len
+
+/-- [kcore::linux::{kcore::linux::Pipe}::write]: loop body 0:
+    Source: 'crates/kcore/src/linux.rs', lines 201:8-204:9
+    Visibility: public -/
+@[rust_loop_body]
+def linux.Pipe.write_loop.body
+  (data : Slice Std.U8) (n : Std.Usize) (self : linux.Pipe) (k : Std.Usize) :
+  Result (ControlFlow (linux.Pipe × Std.Usize) linux.Pipe)
+  := do
+  if k < n
+  then
+    let i ← Slice.index_usize data k
+    let i1 ← self.head + self.len
+    let i2 ← i1 + k
+    let i3 ← i2 % linux.PIPE_SIZE
+    let a ← Array.update self.buf i3 i
+    let k1 ← k + 1#usize
+    ok (cont ({ self with buf := a }, k1))
+  else ok (done self)
+
+/-- [kcore::linux::{kcore::linux::Pipe}::write]: loop 0:
+    Source: 'crates/kcore/src/linux.rs', lines 201:8-204:9
+    Visibility: public -/
+@[rust_loop]
+def linux.Pipe.write_loop
+  (self : linux.Pipe) (data : Slice Std.U8) (n : Std.Usize) (k : Std.Usize) :
+  Result linux.Pipe
+  := do
+  loop
+    (fun (self1, k1) => linux.Pipe.write_loop.body data n self1 k1)
+    (self, k)
+
+/-- [kcore::linux::{kcore::linux::Pipe}::write]:
+    Source: 'crates/kcore/src/linux.rs', lines 198:4-207:5
+    Visibility: public -/
+def linux.Pipe.write
+  (self : linux.Pipe) (data : Slice Std.U8) :
+  Result (Std.Usize × linux.Pipe)
+  := do
+  let i := Slice.len data
+  let i1 ← linux.Pipe.space self
+  let n ← lift (core.cmp.impls.OrdUsize.min i i1)
+  let self1 ← linux.Pipe.write_loop self data n 0#usize
+  let i2 ← self1.len + n
+  ok (n, { self1 with len := i2 })
+
+/-- [kcore::linux::{kcore::linux::Pipe}::read]: loop body 0:
+    Source: 'crates/kcore/src/linux.rs', lines 212:8-215:9
+    Visibility: public -/
+@[rust_loop_body]
+def linux.Pipe.read_loop.body
+  (a : Array Std.U8 4096#usize) (i : Std.Usize) (n : Std.Usize)
+  (out : Slice Std.U8) (k : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U8) × Std.Usize) (Slice Std.U8))
+  := do
+  if k < n
+  then
+    let i1 ← i + k
+    let i2 ← i1 % linux.PIPE_SIZE
+    let i3 ← Array.index_usize a i2
+    let s ← Slice.update out k i3
+    let k1 ← k + 1#usize
+    ok (cont (s, k1))
+  else ok (done out)
+
+/-- [kcore::linux::{kcore::linux::Pipe}::read]: loop 0:
+    Source: 'crates/kcore/src/linux.rs', lines 212:8-215:9
+    Visibility: public -/
+@[rust_loop]
+def linux.Pipe.read_loop
+  (a : Array Std.U8 4096#usize) (i : Std.Usize) (out : Slice Std.U8)
+  (n : Std.Usize) (k : Std.Usize) :
+  Result (Slice Std.U8)
+  := do
+  loop
+    (fun (out1, k1) => linux.Pipe.read_loop.body a i n out1 k1)
+    (out, k)
+
+/-- [kcore::linux::{kcore::linux::Pipe}::read]:
+    Source: 'crates/kcore/src/linux.rs', lines 209:4-219:5
+    Visibility: public -/
+def linux.Pipe.read
+  (self : linux.Pipe) (out : Slice Std.U8) :
+  Result (Std.Usize × linux.Pipe × (Slice Std.U8))
+  := do
+  let i := Slice.len out
+  let n ← lift (core.cmp.impls.OrdUsize.min i self.len)
+  let out1 ← linux.Pipe.read_loop self.buf self.head out n 0#usize
+  let i1 ← self.head + n
+  let i2 ← i1 % linux.PIPE_SIZE
+  let i3 ← self.len - n
+  ok (n, { self with head := i2, len := i3 }, out1)
+
+/-- [kcore::linux::NSIG]
+    Source: 'crates/kcore/src/linux.rs', lines 230:0-230:25
+    Visibility: public -/
+@[global_simps, irreducible] def linux.NSIG : Std.U64 := 64#u64
+
+/-- [kcore::linux::SIGKILL]
+    Source: 'crates/kcore/src/linux.rs', lines 234:0-234:27
+    Visibility: public -/
+@[global_simps, irreducible] def linux.SIGKILL : Std.U64 := 9#u64
+
+/-- [kcore::linux::SIGSTOP]
+    Source: 'crates/kcore/src/linux.rs', lines 238:0-238:28
+    Visibility: public -/
+@[global_simps, irreducible] def linux.SIGSTOP : Std.U64 := 19#u64
+
+/-- [kcore::linux::SIG_DFL]
+    Source: 'crates/kcore/src/linux.rs', lines 240:0-240:27
+    Visibility: public -/
+@[global_simps, irreducible] def linux.SIG_DFL : Std.U64 := 0#u64
+
+/-- [kcore::linux::SIG_IGN]
+    Source: 'crates/kcore/src/linux.rs', lines 241:0-241:27
+    Visibility: public -/
+@[global_simps, irreducible] def linux.SIG_IGN : Std.U64 := 1#u64
+
+/-- [kcore::linux::SigAction]
+    Source: 'crates/kcore/src/linux.rs', lines 248:0-253:1
+    Visibility: public -/
+structure linux.SigAction where
+  handler : Std.U64
+  flags : Std.U64
+  restorer : Std.U64
+  mask : Std.U64
+
+/-- [kcore::linux::bit]:
+    Source: 'crates/kcore/src/linux.rs', lines 257:0-259:1
+    Visibility: public -/
+def linux.bit (sig : Std.U64) : Result Std.U64 := do
+  let i ← sig - 1#u64
+  1#u64 <<< i
+
+/-- [kcore::linux::blockable]:
+    Source: 'crates/kcore/src/linux.rs', lines 262:0-264:1
+    Visibility: public -/
+def linux.blockable (mask : Std.U64) : Result Std.U64 := do
+  let i ← linux.bit linux.SIGKILL
+  let i1 ← linux.bit linux.SIGSTOP
+  let i2 ← lift (i ||| i1)
+  let i3 ← lift (~~~ i2)
+  ok (mask &&& i3)
+
+/-- [kcore::linux::ignored_by_default]:
+    Source: 'crates/kcore/src/linux.rs', lines 269:0-274:1 -/
+def linux.ignored_by_default (sig : Std.U64) : Result Bool := do
+  if 17#u64 <= sig
+  then if sig <= 23#u64
+       then ok true
+       else ok (sig = 28#u64)
+  else ok (sig = 28#u64)
+
+/-- [kcore::linux::SigState]
+    Source: 'crates/kcore/src/linux.rs', lines 283:0-287:1
+    Visibility: public -/
+structure linux.SigState where
+  actions : Array linux.SigAction 64#usize
+  pending : Std.U64
+  blocked : Std.U64
+
+/-- [kcore::linux::{kcore::linux::SigState}::valid]:
+    Source: 'crates/kcore/src/linux.rs', lines 297:4-299:5
+    Visibility: public -/
+def linux.SigState.valid (sig : Std.U64) : Result Bool := do
+  if 1#u64 <= sig
+  then ok (sig <= linux.NSIG)
+  else ok false
+
+/-- [kcore::linux::{kcore::linux::SigState}::action]:
+    Source: 'crates/kcore/src/linux.rs', lines 301:4-303:5
+    Visibility: public -/
+def linux.SigState.action
+  (self : linux.SigState) (sig : Std.U64) : Result linux.SigAction := do
+  let i ← sig - 1#u64
+  let i1 ← lift (UScalar.cast .Usize i)
+  Array.index_usize self.actions i1
+
+/-- [kcore::linux::{kcore::linux::SigState}::set_action]:
+    Source: 'crates/kcore/src/linux.rs', lines 306:4-312:5
+    Visibility: public -/
+def linux.SigState.set_action
+  (self : linux.SigState) (sig : Std.U64) (action : linux.SigAction) :
+  Result (Bool × linux.SigState)
+  := do
+  let b ← linux.SigState.valid sig
+  let ok1 ←
+    if b
+    then if sig != linux.SIGKILL
+         then ok (sig != linux.SIGSTOP)
+         else ok false
+    else ok false
+  if ok1
+  then
+    let i ← sig - 1#u64
+    let i1 ← lift (UScalar.cast .Usize i)
+    let a ← Array.update self.actions i1 action
+    ok (ok1, { self with actions := a })
+  else ok (ok1, self)
+
+/-- [kcore::linux::{kcore::linux::SigState}::ignores]:
+    Source: 'crates/kcore/src/linux.rs', lines 314:4-323:5 -/
+def linux.SigState.ignores
+  (self : linux.SigState) (sig : Std.U64) : Result Bool := do
+  let sa ← linux.SigState.action self sig
+  if sa.handler = linux.SIG_IGN
+  then ok true
+  else
+    if sa.handler = linux.SIG_DFL
+    then linux.ignored_by_default sig
+    else ok false
+
+/-- [kcore::linux::{kcore::linux::SigState}::send]:
+    Source: 'crates/kcore/src/linux.rs', lines 325:4-329:5
+    Visibility: public -/
+def linux.SigState.send
+  (self : linux.SigState) (sig : Std.U64) : Result linux.SigState := do
+  let b ← linux.SigState.valid sig
+  if b
+  then
+    let b1 ← linux.SigState.ignores self sig
+    if b1
+    then ok self
+    else
+      let i ← linux.bit sig
+      let i1 ← lift (self.pending ||| i)
+      ok { self with pending := i1 }
+  else ok self
+
+/-- [kcore::linux::{kcore::linux::SigState}::kill_pending]:
+    Source: 'crates/kcore/src/linux.rs', lines 335:4-337:5
+    Visibility: public -/
+def linux.SigState.kill_pending (self : linux.SigState) : Result Bool := do
+  let i ← linux.bit linux.SIGKILL
+  let i1 ← lift (self.pending &&& i)
+  ok (i1 != 0#u64)
+
+/-- [kcore::linux::unix_seconds]:
+    Source: 'crates/kcore/src/linux.rs', lines 458:0-465:1
+    Visibility: public -/
+def linux.unix_seconds
+  (year : Std.U64) (month : Std.U64) (day : Std.U64) (h : Std.U64)
+  (m : Std.U64) (s : Std.U64) :
+  Result Std.U64
+  := do
+  let y ← if month <= 2#u64
+            then year - 1#u64
+            else ok year
+  let i ← month + 9#u64
+  let mp ← i % 12#u64
+  let yoe ← y % 400#u64
+  let i1 ← 153#u64 * mp
+  let i2 ← i1 + 2#u64
+  let i3 ← i2 / 5#u64
+  let i4 ← i3 + day
+  let doy ← i4 - 1#u64
+  let i5 ← y / 400#u64
+  let i6 ← i5 * 146097#u64
+  let i7 ← yoe * 365#u64
+  let i8 ← i6 + i7
+  let i9 ← yoe / 4#u64
+  let i10 ← i8 + i9
+  let i11 ← yoe / 100#u64
+  let i12 ← i10 - i11
+  let i13 ← i12 + doy
+  let days ← i13 - 719468#u64
+  let i14 ← days * 86400#u64
+  let i15 ← h * 3600#u64
+  let i16 ← i14 + i15
+  let i17 ← m * 60#u64
+  let i18 ← i16 + i17
+  i18 + s
+
+/-- [kcore::udp::MAX_PAYLOAD]
+    Source: 'crates/kcore/src/udp.rs', lines 5:0-5:36
+    Visibility: public -/
+@[global_simps, irreducible] def udp.MAX_PAYLOAD : Std.Usize := 1472#usize
+
+/-- [kcore::udp::HEADERS]
+    Source: 'crates/kcore/src/udp.rs', lines 6:0-6:35 -/
+@[global_simps, irreducible]
+def udp.HEADERS : Result Std.Usize := do
+  let i ← 14#usize + 20#usize
+  i + 8#usize
+
+/-- [kcore::udp::Peer]
+    Source: 'crates/kcore/src/udp.rs', lines 9:0-13:1
+    Visibility: public -/
+structure udp.Peer where
+  mac : Array Std.U8 6#usize
+  ip : Array Std.U8 4#usize
+  port : Std.U16
+
 /-- [kcore::udp::checksum]: loop body 0:
     Source: 'crates/kcore/src/udp.rs', lines 23:4-26:5
     Visibility: public -/
@@ -96,5 +1110,399 @@ def udp.checksum (bytes : Slice Std.U8) : Result Std.U16 := do
   let sum2 ← udp.checksum_loop1 sum1
   let i2 ← lift (UScalar.cast .U16 sum2)
   ok (~~~ i2)
+
+/-- [kcore::udp::bytes_equal]: loop body 0:
+    Source: 'crates/kcore/src/udp.rs', lines 43:4-50:1 -/
+@[rust_loop_body]
+def udp.bytes_equal_loop.body
+  (frame : Slice Std.U8) («at» : Std.Usize) (want : Slice Std.U8)
+  (k : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len want
+  if k < i
+  then
+    let i1 ← «at» + k
+    let i2 ← Slice.index_usize frame i1
+    let i3 ← Slice.index_usize want k
+    if i2 != i3
+    then ok (done false)
+    else let k1 ← k + 1#usize
+         ok (cont k1)
+  else ok (done true)
+
+/-- [kcore::udp::bytes_equal]: loop 0:
+    Source: 'crates/kcore/src/udp.rs', lines 43:4-50:1 -/
+@[rust_loop]
+def udp.bytes_equal_loop
+  (frame : Slice Std.U8) («at» : Std.Usize) (want : Slice Std.U8)
+  (k : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun k1 => udp.bytes_equal_loop.body frame «at» want k1)
+    k
+
+/-- [kcore::udp::bytes_equal]:
+    Source: 'crates/kcore/src/udp.rs', lines 38:0-50:1 -/
+def udp.bytes_equal
+  (frame : Slice Std.U8) («at» : Std.Usize) (want : Slice Std.U8) :
+  Result Bool
+  := do
+  let i := Slice.len frame
+  if «at» > i
+  then ok false
+  else
+    let i1 := Slice.len frame
+    let i2 ← i1 - «at»
+    let i3 := Slice.len want
+    if i2 < i3
+    then ok false
+    else udp.bytes_equal_loop frame «at» want 0#usize
+
+/-- [kcore::udp::be16]:
+    Source: 'crates/kcore/src/udp.rs', lines 54:0-56:1 -/
+def udp.be16 (bytes : Slice Std.U8) («at» : Std.Usize) : Result Std.U16 := do
+  let i ← Slice.index_usize bytes «at»
+  let i1 ← lift (UScalar.cast .U16 i)
+  let i2 ← i1 <<< 8#i32
+  let i3 ← «at» + 1#usize
+  let i4 ← Slice.index_usize bytes i3
+  let i5 ← lift (UScalar.cast .U16 i4)
+  ok (i2 ||| i5)
+
+/-- [kcore::udp::arp_reply]:
+    Source: 'crates/kcore/src/udp.rs', lines 65:0-83:1
+    Visibility: public -/
+def udp.arp_reply
+  (frame : Slice Std.U8) (mac : Array Std.U8 6#usize)
+  (ip : Array Std.U8 4#usize) :
+  Result (Option (Array Std.U8 42#usize))
+  := do
+  let i := Slice.len frame
+  if i < 42#usize
+  then ok none
+  else
+    let s ← lift (Array.to_slice (Array.make 2#usize [ 8#u8, 6#u8 ]))
+    let b ← udp.bytes_equal frame 12#usize s
+    if b
+    then
+      let s1 ←
+        lift (Array.to_slice
+          (Array.make 8#usize [
+            0#u8, 1#u8, 8#u8, 0#u8, 6#u8, 4#u8, 0#u8, 1#u8
+            ]))
+      let b1 ← udp.bytes_equal frame 14#usize s1
+      if b1
+      then
+        let s2 ← lift (Array.to_slice ip)
+        let b2 ← udp.bytes_equal frame 38#usize s2
+        if b2
+        then
+          let r := Array.repeat 42#usize 0#u8
+          let (s3, index_mut_back) ←
+            core.array.Array.index_mut (core.ops.index.IndexMutSlice
+              (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) r
+              { «end» := 6#usize }
+          let s4 ←
+            core.slice.index.Slice.index
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) frame
+              { start := 22#usize, «end» := 28#usize }
+          let s5 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s3 s4
+          let r1 := index_mut_back s5
+          let (s6, index_mut_back1) ←
+            core.array.Array.index_mut (core.ops.index.IndexMutSlice
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) r1
+              { start := 6#usize, «end» := 12#usize }
+          let s7 ← lift (Array.to_slice mac)
+          let s8 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s6 s7
+          let r2 := index_mut_back1 s8
+          let (s9, index_mut_back2) ←
+            core.array.Array.index_mut (core.ops.index.IndexMutSlice
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) r2
+              { start := 12#usize, «end» := 22#usize }
+          let s10 ←
+            lift (Array.to_slice
+              (Array.make 10#usize [
+                8#u8, 6#u8, 0#u8, 1#u8, 8#u8, 0#u8, 6#u8, 4#u8, 0#u8, 2#u8
+                ]))
+          let s11 ←
+            core.slice.Slice.copy_from_slice core.marker.CopyU8 s9 s10
+          let r3 := index_mut_back2 s11
+          let (s12, index_mut_back3) ←
+            core.array.Array.index_mut (core.ops.index.IndexMutSlice
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) r3
+              { start := 22#usize, «end» := 28#usize }
+          let s13 ← lift (Array.to_slice mac)
+          let s14 ←
+            core.slice.Slice.copy_from_slice core.marker.CopyU8 s12 s13
+          let r4 := index_mut_back3 s14
+          let (s15, index_mut_back4) ←
+            core.array.Array.index_mut (core.ops.index.IndexMutSlice
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) r4
+              { start := 28#usize, «end» := 32#usize }
+          let s16 ← lift (Array.to_slice ip)
+          let s17 ←
+            core.slice.Slice.copy_from_slice core.marker.CopyU8 s15 s16
+          let r5 := index_mut_back4 s17
+          let (s18, index_mut_back5) ←
+            core.array.Array.index_mut (core.ops.index.IndexMutSlice
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) r5
+              { start := 32#usize, «end» := 38#usize }
+          let s19 ←
+            core.slice.Slice.copy_from_slice core.marker.CopyU8 s18 s4
+          let r6 := index_mut_back5 s19
+          let (s20, index_mut_back6) ←
+            core.array.Array.index_mut (core.ops.index.IndexMutSlice
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) r6
+              { start := 38#usize, «end» := 42#usize }
+          let s21 ←
+            core.slice.index.Slice.index
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) frame
+              { start := 28#usize, «end» := 32#usize }
+          let s22 ←
+            core.slice.Slice.copy_from_slice core.marker.CopyU8 s20 s21
+          let r7 := index_mut_back6 s22
+          ok (some r7)
+        else ok none
+      else ok none
+    else ok none
+
+/-- [kcore::udp::parse]:
+    Source: 'crates/kcore/src/udp.rs', lines 86:0-116:1
+    Visibility: public -/
+def udp.parse
+  (frame : Slice Std.U8) (ip : Array Std.U8 4#usize) (port : Std.U16) :
+  Result (Option (udp.Peer × (Slice Std.U8)))
+  := do
+  let i := Slice.len frame
+  let i1 ← udp.HEADERS
+  if i < i1
+  then ok none
+  else
+    let i2 ← Slice.index_usize frame 12#usize
+    if i2 != 8#u8
+    then ok none
+    else
+      let i3 ← Slice.index_usize frame 13#usize
+      if i3 != 0#u8
+      then ok none
+      else
+        let i4 ← Slice.index_usize frame 14#usize
+        if i4 != 69#u8
+        then ok none
+        else
+          let header ←
+            core.slice.index.Slice.index
+              (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) frame
+              { start := 14#usize, «end» := 34#usize }
+          let i5 ← udp.be16 header 2#usize
+          let total ← lift (UScalar.cast .Usize i5)
+          let i6 ← Slice.index_usize header 9#usize
+          if i6 != 17#u8
+          then ok none
+          else
+            let i7 ← Slice.index_usize header 6#usize
+            let i8 ← lift (i7 &&& 63#u8)
+            if i8 != 0#u8
+            then ok none
+            else
+              let i9 ← Slice.index_usize header 7#usize
+              if i9 != 0#u8
+              then ok none
+              else
+                let s ← lift (Array.to_slice ip)
+                let b ← udp.bytes_equal header 16#usize s
+                if b
+                then
+                  let i10 ← udp.checksum header
+                  if i10 != 0#u16
+                  then ok none
+                  else
+                    let «end» ← 14#usize + total
+                    if «end» < 34#usize
+                    then ok none
+                    else
+                      let i11 := Slice.len frame
+                      if «end» > i11
+                      then ok none
+                      else
+                        let datagram ←
+                          core.slice.index.Slice.index
+                            (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)
+                            frame { start := 34#usize, «end» }
+                        let i12 := Slice.len datagram
+                        if i12 < 8#usize
+                        then ok none
+                        else
+                          let i13 ← udp.be16 datagram 2#usize
+                          if i13 != port
+                          then ok none
+                          else
+                            let i14 ← udp.be16 datagram 4#usize
+                            let len ← lift (UScalar.cast .Usize i14)
+                            if len < 8#usize
+                            then ok none
+                            else
+                              let i15 := Slice.len datagram
+                              if len > i15
+                              then ok none
+                              else
+                                let payload ←
+                                  core.slice.index.Slice.index
+                                    (core.slice.index.SliceIndexRangeUsizeSlice
+                                    Std.U8) datagram
+                                    { start := 8#usize, «end» := len }
+                                let mac := Array.repeat 6#usize 0#u8
+                                let (s1, to_slice_mut_back) ←
+                                  lift (Array.to_slice_mut mac)
+                                let s2 ←
+                                  core.slice.index.Slice.index
+                                    (core.slice.index.SliceIndexRangeUsizeSlice
+                                    Std.U8) frame
+                                    { start := 6#usize, «end» := 12#usize }
+                                let s3 ←
+                                  core.slice.Slice.copy_from_slice
+                                    core.marker.CopyU8 s1 s2
+                                let «from» := Array.repeat 4#usize 0#u8
+                                let (s4, to_slice_mut_back1) ←
+                                  lift (Array.to_slice_mut «from»)
+                                let s5 ←
+                                  core.slice.index.Slice.index
+                                    (core.slice.index.SliceIndexRangeUsizeSlice
+                                    Std.U8) header
+                                    { start := 12#usize, «end» := 16#usize }
+                                let s6 ←
+                                  core.slice.Slice.copy_from_slice
+                                    core.marker.CopyU8 s4 s5
+                                let mac1 := to_slice_mut_back s3
+                                let from1 := to_slice_mut_back1 s6
+                                let i16 ← udp.be16 datagram 0#usize
+                                ok (some
+                                  ({ mac := mac1, ip := from1, port := i16 },
+                                  payload))
+                else ok none
+
+/-- [kcore::udp::build]:
+    Source: 'crates/kcore/src/udp.rs', lines 119:0-139:1
+    Visibility: public -/
+def udp.build
+  (out : Array Std.U8 1514#usize) (mac : Array Std.U8 6#usize)
+  (ip : Array Std.U8 4#usize) (port : Std.U16) («to» : udp.Peer)
+  (payload : Slice Std.U8) :
+  Result ((Option Std.Usize) × (Array Std.U8 1514#usize))
+  := do
+  let i := Slice.len payload
+  if i > udp.MAX_PAYLOAD
+  then ok (none, out)
+  else
+    let i1 := Slice.len payload
+    let i2 ← udp.HEADERS
+    let len ← i2 + i1
+    let (s, index_mut_back) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) out
+        { «end» := i2 }
+    let s1 ← core.slice.Slice.fill core.clone.CloneU8 s 0#u8
+    let out1 := index_mut_back s1
+    let (s2, index_mut_back1) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeToUsizeSlice Std.U8)) out1
+        { «end» := 6#usize }
+    let s3 ← lift (Array.to_slice «to».mac)
+    let s4 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s2 s3
+    let out2 := index_mut_back1 s4
+    let (s5, index_mut_back2) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out2
+        { start := 6#usize, «end» := 12#usize }
+    let s6 ← lift (Array.to_slice mac)
+    let s7 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s5 s6
+    let out3 := index_mut_back2 s7
+    let (s8, index_mut_back3) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out3
+        { start := 12#usize, «end» := 16#usize }
+    let s9 ←
+      lift (Array.to_slice (Array.make 4#usize [ 8#u8, 0#u8, 69#u8, 0#u8 ]))
+    let s10 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s8 s9
+    let out4 := index_mut_back3 s10
+    let (s11, index_mut_back4) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out4
+        { start := 16#usize, «end» := 18#usize }
+    let i3 ← len - 14#usize
+    let i4 ← lift (UScalar.cast .U16 i3)
+    let a ← lift (core.num.U16.to_be_bytes i4)
+    let s12 ← lift (Array.to_slice a)
+    let s13 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s11 s12
+    let out5 := index_mut_back4 s13
+    let (s14, index_mut_back5) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out5
+        { start := 22#usize, «end» := 24#usize }
+    let s15 ← lift (Array.to_slice (Array.make 2#usize [ 64#u8, 17#u8 ]))
+    let s16 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s14 s15
+    let out6 := index_mut_back5 s16
+    let (s17, index_mut_back6) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out6
+        { start := 26#usize, «end» := 30#usize }
+    let s18 ← lift (Array.to_slice ip)
+    let s19 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s17 s18
+    let out7 := index_mut_back6 s19
+    let (s20, index_mut_back7) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out7
+        { start := 30#usize, «end» := 34#usize }
+    let s21 ← lift (Array.to_slice «to».ip)
+    let s22 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s20 s21
+    let out8 := index_mut_back7 s22
+    let s23 ←
+      core.array.Array.index (core.ops.index.IndexSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out8
+        { start := 14#usize, «end» := 34#usize }
+    let sum ← udp.checksum s23
+    let (s24, index_mut_back8) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out8
+        { start := 24#usize, «end» := 26#usize }
+    let a1 ← lift (core.num.U16.to_be_bytes sum)
+    let s25 ← lift (Array.to_slice a1)
+    let s26 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s24 s25
+    let out9 := index_mut_back8 s26
+    let (s27, index_mut_back9) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out9
+        { start := 34#usize, «end» := 36#usize }
+    let a2 ← lift (core.num.U16.to_be_bytes port)
+    let s28 ← lift (Array.to_slice a2)
+    let s29 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s27 s28
+    let out10 := index_mut_back9 s29
+    let (s30, index_mut_back10) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out10
+        { start := 36#usize, «end» := 38#usize }
+    let a3 ← lift (core.num.U16.to_be_bytes «to».port)
+    let s31 ← lift (Array.to_slice a3)
+    let s32 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s30 s31
+    let out11 := index_mut_back10 s32
+    let (s33, index_mut_back11) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out11
+        { start := 38#usize, «end» := 40#usize }
+    let i5 ← len - 34#usize
+    let i6 ← lift (UScalar.cast .U16 i5)
+    let a4 ← lift (core.num.U16.to_be_bytes i6)
+    let s34 ← lift (Array.to_slice a4)
+    let s35 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s33 s34
+    let out12 := index_mut_back11 s35
+    let (s36, index_mut_back12) ←
+      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+        (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)) out12
+        { start := i2, «end» := len }
+    let s37 ← core.slice.Slice.copy_from_slice core.marker.CopyU8 s36 payload
+    let out13 := index_mut_back12 s37
+    ok (some len, out13)
 
 end kcore
