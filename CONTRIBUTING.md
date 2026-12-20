@@ -30,5 +30,5 @@ Optimization and test PRs can enter the free challenge: see
 
 ## Licensing
 
-By contributing you agree that your contribution is licensed under the MIT
-License in [LICENSE](LICENSE).
+By contributing you agree that your contribution is licensed under the GNU
+General Public License, version 2 only (`GPL-2.0-only`).

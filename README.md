@@ -186,7 +186,13 @@ credit. [How to reproduce the measurements](docs/REPRODUCE.md), [guide for AI ag
 
 ## License
 
-MIT License with Citation Requirement. See [LICENSE](LICENSE).
+RunuX is licensed under the GNU General Public License, version 2 only
+(`GPL-2.0-only`), like the Linux kernel. See [LICENSE](LICENSE). Versions up to
+and including v0.3.0 were published under the MIT License with Citation
+Requirement; those copies keep that licence.
+
+Citing RunuX in research is appreciated but is not a condition of the licence:
+Xavier Callens, *RunuX*, https://github.com/xaviercallens/runux.
 
 ## Comparison with Linux
 

@@ -14,7 +14,7 @@ quantification), pas un noyau de système.
 
 ## Ce qui existe déjà (vos dépôts)
 
-| Dépôt | Licence | Réutilisable dans RunuX (MIT) ? | Apport |
+| Dépôt | Licence | Réutilisable dans RunuX (GPL-2.0) ? | Apport |
 |---|---|---|---|
 | [rust-linux-mini-kernel](https://github.com/xaviercallens/rust-linux-mini-kernel) | dépôt MIT avec citation, mais des crates GPU déclarent GPL-2.0 ou rien | après clarification de licence par l'auteur | preuve `GpuCompute.lean`, anneau et contrôle de partitions ; les crates PCI sont déjà dans RunuX |
 | [xLayerStoRm](https://github.com/xaviercallens/xLayerStoRm) | MIT | oui, côté hôte | noyaux CUDA (SM120) et diffusion d'experts MoE par PCIe, mesurés sur RTX 5090/5080 |

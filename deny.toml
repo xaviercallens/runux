@@ -1,14 +1,17 @@
 # License gate for every dependency (docs/REUSE.md). Run for both workspaces:
 #   cargo deny --manifest-path Cargo.toml check licenses
 #   cargo deny --manifest-path kernel/x86_64/Cargo.toml check licenses
-# Anything not listed, GPL included, is refused.
+# RunuX is GPL-2.0-only: only compatible licenses are listed. Apache-2.0 alone,
+# GPL-3.0 and AGPL are not compatible and are refused; for "MIT OR Apache-2.0"
+# the MIT branch applies.
 [graph]
 all-features = true
 
 [licenses]
 allow = [
+    "GPL-2.0-only",
+    "GPL-2.0-or-later",
     "MIT",
-    "Apache-2.0",
     "0BSD",
     "BSD-2-Clause",
     "BSD-3-Clause",

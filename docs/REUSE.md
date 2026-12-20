@@ -1,15 +1,19 @@
 # Dépôts réutilisables pour RunuX
 
-Vérifié le 2026-12-20 (licence, dernière activité sur GitHub). RunuX est sous MIT
-avec citation : il ne reçoit que du code sous licence permissive.
+Vérifié le 2026-12-20 (licence, dernière activité sur GitHub). RunuX est sous
+`GPL-2.0-only`, comme Linux.
 
 ## Règles
 
 - Dépendance Cargo à version fixée plutôt que copie ; `cargo-deny` refuse toute
-  licence hors liste (MIT, Apache-2.0, 0BSD, BSD, Zlib, ISC, Unicode ; liste dans `deny.toml`).
-- Double licence « X OR GPL » : choisir explicitement la branche permissive.
-- MPL-2.0 (Asterinas) : seulement en dépendance ou en fichier séparé resté MPL.
-- GPL (Linux, LTP, DragonOS, rukernel, Maestro AGPL) : lire, exécuter, jamais copier.
+  licence hors liste (voir `deny.toml`).
+- Compatibles : GPL-2.0, MIT, BSD, 0BSD, ISC, Zlib, Unicode.
+- Double licence « MIT OR Apache-2.0 » : prendre la branche MIT.
+- **Incompatibles** : Apache-2.0 seul, GPL-3.0 seul, AGPL-3.0.
+- MPL-2.0 (Asterinas) : compatible sauf mention « Incompatible With Secondary
+  Licenses » ; les fichiers MPL gardent leur en-tête.
+- Code Linux (`GPL-2.0`) : réutilisable ; noter le fichier et le commit d'origine
+  et garder les notices de droits d'auteur.
 - Chaque ajout : compter le code `unsafe` et vérifier qu'il compile en `no_std`.
 
 ## Par besoin
