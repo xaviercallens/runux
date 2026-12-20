@@ -57,3 +57,5 @@ others with `EINVAL`. `clone` is accepted only with the flags of a C library's
 socket at 10.0.2.15, polled. `scripts/bench/dual_run.sh` runs the same server
 (`bench/user/udp_server.c`) in both VMs and queries them in parallel: 6 of 6
 replies identical; round trip about 991 us (RunuX) against 315 us (Linux).
+`socket` accepts `SOCK_CLOEXEC` (Rust's `std::net::UdpSocket` sets it) and
+refuses `SOCK_NONBLOCK`; `scripts/h3_sweep.sh` runs a Rust worker on it (H3).
