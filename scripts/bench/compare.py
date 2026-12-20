@@ -36,7 +36,9 @@ BW = ("Both run the same user-mode loop on the same CPU, so this mostly measures
 # Applies to every row that enters the kernel.
 ENTRY = "Linux: speculative-execution mitigations on every system call, fault and switch. "
 NOTES = {
-    "lat_syscall_null": SYSCALL,
+    "lat_syscall_null": SYSCALL.replace(
+        "but it switches CR3 twice per call",
+        "and getppid is answered on the process's own page tables (no CR3 switch; other calls switch twice)"),
     "lat_syscall_read": SYSCALL + " Linux also goes through VFS permission and LSM checks for read.",
     "lat_syscall_write": SYSCALL + " Linux also goes through VFS permission and LSM checks for write.",
     "lat_pipe": ENTRY + PIPE,
