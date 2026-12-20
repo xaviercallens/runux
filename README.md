@@ -178,6 +178,12 @@ Contributions are welcome. Please keep claims tied to commands you have run:
 include the command and its output when you report that something works. See
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Community challenge and leaderboard
+
+Help make RunuX faster and better tested. It is a free challenge: no money, only
+credit. [How to reproduce the measurements](docs/REPRODUCE.md), [guide for AI agents](AGENTS.md),
+[open targets and rules](docs/BOUNTY.md), [leaderboard](LEADERBOARD.md).
+
 ## License
 
 MIT License with Citation Requirement. See [LICENSE](LICENSE).
