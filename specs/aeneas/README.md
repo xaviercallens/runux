@@ -1,56 +1,153 @@
-# Aeneas translation of `kcore` code
+# Aeneas translation of `kcore` code (level N2)
 
-Two independent translations live here: `kcore::udp::checksum` (X2 spike,
-`Kcore.lean` and `KcoreProofs.lean`) and the integer kernels of
-`kcore::int8` (G2/G3, `KcoreInt8.lean` and `KcoreInt8Proofs.lean`, section
-at the end).
+`Kcore.lean` is generated: Charon and Aeneas translate Rust functions of
+`crates/kcore` (the UDP stack `udp.rs`, the ELF loader `elf.rs` and the Linux
+ABI helpers `linux.rs`) to Lean 4. Nobody edits it by hand. The files
+`KcoreProofs.lean` and `KcoreProofs/*.lean` prove theorems about that
+generated code. That is level N2 of `docs/CHANTIER_XAVUNTU.md`: "this Rust
+function has property P", proved on its translation.
 
-## `udp::checksum` (X2)
+A statement `f x ⦃ r => P r ⦄` means that the translated `f x` returns a value
+(no arithmetic overflow, no out-of-bounds index or slice: Aeneas turns each
+into a failure) and that the value satisfies `P`. A statement `f x = ok v`
+gives the exact result.
 
-`Kcore.lean` is generated: Charon and Aeneas translate the Rust function
-`kcore::udp::checksum` (`crates/kcore/src/udp.rs`) to Lean 4. Nobody edits it
-by hand. `KcoreProofs.lean` proves a theorem about that generated code.
+What the proofs rest on:
 
-## What is proved
+- **Standard axioms only.** `specs/aeneas/AXIOMS.txt` is the `#print axioms`
+  output for every theorem (63). Each one depends on `propext`,
+  `Classical.choice` and `Quot.sound` at most. There is no `sorry`, `admit`,
+  `native_decide` or `bv_decide`. `scripts/aeneas/check_axioms.sh` checks
+  this.
+- **No axiom in the translation.** `scripts/aeneas/translate_kcore.sh` fails
+  if the generated `Kcore.lean` contains an `axiom` (Aeneas emits one for
+  every Rust function or library item it cannot model).
+- **The model of Rust is Aeneas's.** It is the Aeneas Lean library at the
+  commit named in `lakefile.lean`. The theorems say nothing about the
+  compiler (`rustc`, LLVM) or about `unsafe` code. None of the functions
+  below uses `unsafe`.
 
-`kcore.udp.proof.checksum_spec`: for every byte slice of at most 131072 bytes,
-the translated `udp.checksum` returns a value (no arithmetic overflow, no
-out-of-bounds index: Aeneas turns both into failures) and that value is
-`0xFFFF - r`, where `r` is the RFC 1071 one's-complement sum of the big-endian
-16-bit words (odd last byte padded with zero):
+## What is proved, function by function
 
-- `r ≤ 0xFFFF`,
-- `r ≡ wordSum bytes (mod 0xFFFF)`, `wordSum` being the plain sum of the words,
-- `r ≠ 0` whenever `wordSum bytes ≠ 0`.
+### `udp.rs` (`KcoreProofs.lean`, `KcoreProofs/Udp.lean`)
 
-The proof has no `sorry` or `admit`; `#print axioms` at the end of
-`KcoreProofs.lean` prints `[propext, Classical.choice, Quot.sound]`.
+| Rust function | Theorem | Statement |
+|---|---|---|
+| `checksum` | `kcore.udp.proof.checksum_spec` | For at most 131072 bytes: no panic, and the result is `0xFFFF - r`. Here `r` is the RFC 1071 one's-complement sum of the big-endian 16-bit words, with `r ≤ 0xFFFF`, `r ≡ wordSum bytes (mod 0xFFFF)`, and `r ≠ 0` when `wordSum bytes ≠ 0`. |
+| `parse` | `kcore.udp.proof.parse_spec` | For **every** frame: no panic. If it returns `(peer, payload)`, then: `42 + len payload ≤ len frame`; the EtherType is `0x0800`; version/IHL is `0x45`; the protocol is 17; the destination IP is `ip`; the destination port is `port`; the IPv4 header sum is `0 mod 0xFFFF` (a valid checksum); and `payload` is the frame bytes from offset 42. |
+| `arp_reply` | `kcore.udp.proof.arp_reply_spec` | For every frame: no panic. It returns a reply only when the frame has at least 42 bytes, bytes 12..22 are ARP/Ethernet/IPv4/request (`08 06 00 01 08 00 06 04 00 01`), and the target IP (bytes 38..42) is `ip`. |
+| `build` | `kcore.udp.proof.build_spec` | For every input: no panic. It returns `None` exactly when the payload is longer than 1472 bytes. Otherwise it returns `Some(42 + len payload)`, with the payload copied at offset 42. |
+| `bytes_equal` (helper) | `kcore.udp.proof.bytes_equal_spec` | No panic. True exactly when `want` fits at `at` and equals those bytes. |
+| `be16` (helper) | `kcore.udp.proof.be16_spec` | When `at + 1 < len`: no panic, and the value is `bytes[at] * 256 + bytes[at+1]`. |
+| `HEADERS` (constant) | `kcore.udp.proof.headers_spec` | It is 42. |
 
-Not covered: slices longer than 131072 bytes (the Rust `u32` sum could
-overflow there; frames are at most 1514 bytes), and the callers `parse` and
-`build`.
+### `elf.rs` (`KcoreProofs/Elf.lean`, namespace `kcore.elf.proof`)
 
-## The Rust change it needed
+| Rust function | Theorem | Statement |
+|---|---|---|
+| `parse` | `parse_spec` | For **every** byte slice and user range: no panic. When it returns `Ok(image)`, then: `count ≤ 8`; every segment satisfies `SegmentOk` (non-empty, `filesz ≤ memsz`, file bytes inside the file, `[vaddr, vaddr + memsz)` inside `[user_base, user_top)`, no overflow); the page ranges of any two segments are disjoint; and the entry point lies in an executable segment. |
+| `check_segment` | `check_segment_spec` | No panic. `Ok` exactly when `SegmentOk`. |
+| `Segment::first_page`, `Segment::end_page` | `first_page_spec`, `end_page_spec` | `vaddr / 4096` and `(vaddr + memsz - 1) / 4096 + 1`. The second holds for a non-empty segment that does not overflow. |
+| `pages_meet` | `pages_meet_spec` | True exactly when the page ranges are not disjoint. |
+| `overlaps` | `overlaps_spec` | True exactly when the pages of some loaded segment meet those of the new one. |
+| `entry_ok` | `entry_ok_spec` | True exactly when some loaded segment is executable and contains the entry point. |
+| `add_header`, the loop of `parse` | `add_header_spec`, `parse_loop_spec` | Keep the invariant `ImageOk` and the entry point. |
+| `le` (helper) | `le_spec` | For `n ≤ 8`: no panic, and an `Ok` value is `< 2^(8n)`. |
+| `Image::segments` | `segments_spec` | The first `count` segments. |
 
-`checksum` used `bytes.chunks(2)`. Aeneas translates the `Chunks` iterator as
-an opaque `axiom`, so nothing can be proved about it with standard axioms
-only. The function now uses an index loop; the host test
-`checksum_matches_the_chunks_version` compares it with the old `chunks(2)`
-version on every length from 0 to 2000 bytes of pseudo-random data and on
-long runs of `0xFF`.
+### `linux.rs` (`KcoreProofs/Abi.lean`, namespace `kcore.linux.proof`)
+
+| Rust function | Theorem | Statement |
+|---|---|---|
+| `err_ret` | `err_ret_spec` | For `e > 0`: the value is `2^64 - e` (the Linux `-errno` return). |
+| `sysret_ok` | `sysret_ok_spec` | Exactly `base ≤ rip < top ∧ rcx = rip ∧ r11 = rflags`. |
+| `exit_status`, `signal_status` | `exit_status_spec`, `signal_status_spec` | `(code mod 256) * 256` and `sig mod 128`. |
+| `mxcsr_ok` | `mxcsr_ok_spec` | Exactly when `value` has no bit outside the CPU mask (`0xFFBF` when the mask is 0). |
+| `bit` | `bit_spec` | For `1 ≤ sig ≤ 64`: `2^(sig-1)`. |
+| `blockable` | `blockable_spec` | `mask &&& 0xFFFFFFFFFFFBFEFF` (SIGKILL and SIGSTOP cleared). |
+| `FdTable::insert` | `fd_insert_spec` | Fills the lowest free slot and changes nothing else. Returns `None` only when all 16 slots are taken, and then the table is unchanged. |
+| `FdTable::get`, `FdTable::remove` | `fd_get_spec`, `fd_remove_spec` | Slot `fd` when `fd < 16`, else `None`. `remove` empties exactly that slot. |
+| `Pipe::new`, `Pipe::clear` | `pipe_new_spec`, `pipe_clear_spec` | An empty pipe that satisfies the invariant `PipeInv`. |
+| `Pipe::len`, `Pipe::is_empty`, `Pipe::space` | `pipe_len_spec`, `pipe_is_empty_spec`, `pipe_space_spec` | The number of queued bytes, whether the pipe is empty, and `4096 - len`. |
+| `Pipe::write` | `write_spec` | Writes `n = min(len data, 4096 - len)` bytes. The contents become `old ++ take n data`, and the invariant holds. |
+| `Pipe::read` | `read_spec` | Reads `n = min(len out, len)` bytes. The first `n` bytes of `out` are the oldest `n` bytes of the pipe and the rest of `out` is unchanged. The contents become `drop n old`, and the invariant holds. |
+| `SigState::valid` | `valid_spec` | Exactly `1 ≤ sig ≤ 64`. |
+| `SigState::action` | `action_spec` | For `1 ≤ sig ≤ 64`: slot `sig - 1`. |
+| `SigState::set_action` | `set_action_spec` | Succeeds exactly for a valid signal other than SIGKILL (9) and SIGSTOP (19). Only slot `sig - 1` changes, and the pending and blocked masks stay the same. |
+| `SigState::send` | `send_spec` | For every `sig`: no panic. The actions and the blocked mask are unchanged. The pending mask is either unchanged or gains exactly bit `sig - 1` (for `1 ≤ sig ≤ 64`). |
+| `SigState::kill_pending` | `kill_pending_spec` | Bit 8 (SIGKILL) of the pending mask. |
+| `ignored_by_default`, `SigState::ignores` (helpers) | `ignored_by_default_spec`, `ignores_spec` | No panic (for `ignores`, when `1 ≤ sig ≤ 64`). |
+| `unix_seconds` | `unix_seconds_spec` | For `1970 ≤ year < 2^32` and a valid month, day, hour, minute and second: no overflow, and the value is `daysFromCivil(year, month, day) * 86400 + h * 3600 + m * 60 + s`. |
+
+## What is not covered
+
+No theorem covers the following, although they are in the three modules:
+
+- `linux.rs`: `build_stack` (the initial process stack: argv, envp, auxv);
+  the generic `Files<T, N>` table (`new`, `open`, `get`, `retain`,
+  `release`, `any`, `count`); `SigState::new`, `ready`, `peek`, `take`,
+  `forked` and `exec`; the `Default` impls. These are not in the
+  translation at all (`peek` and `Files::any` use closures, and `Files` is
+  generic over a const parameter).
+- `udp.rs`: there is no round-trip theorem (`parse(build(...))` returns the
+  payload). No theorem says that `build` writes a valid IPv4 checksum or the
+  right header fields: `build_spec` covers only the length and the payload
+  bytes. `parse_spec` says nothing about the returned `peer`.
+- `elf.rs`: `parse_spec` says nothing about the error kind
+  (`ElfError::Magic`, `Class`, …). It does not say which header fields
+  (magic, class, machine, type) were checked, or that the segment fields are
+  the ones read from the file. `le_spec` bounds the value but does not state
+  that it is the little-endian reading.
+- Weak statements: `ignored_by_default_spec` and `ignores_spec` only prove
+  the absence of panics. `send_spec` does not say when the bit is added,
+  only that nothing else changes.
+- Outside the stated preconditions: `checksum` on more than 131072 bytes,
+  `err_ret 0`, `unix_seconds` outside its ranges, and `bit`, `action` and
+  `ignores` outside `1..=64` (`action 0` underflows; Aeneas reports it as a
+  failure and the theorem excludes it).
+- The constants (except `HEADERS`) and the `Debug`/`Clone`/`PartialEq` impls.
+
+## Rust changes this needed, and the tests that pin them
+
+Aeneas cannot model iterator adapters, closures, `?`, `try_from`,
+`wrapping_neg`, `RangeInclusive::contains`, `matches!`, `Option::then`,
+`Result::is_err`, or an early `return` inside a nested loop. It turns them
+into opaque `axiom`s, or refuses the function. The functions above were
+rewritten with plain loops, comparisons and explicit `match`es. Each rewrite
+has a host test that compares it with the old version:
+
+- `udp`: `checksum_matches_the_chunks_version`,
+  `parse_matches_the_slice_version` (100 000 random or mutated frames),
+  `arp_reply_matches_the_slice_version`, `be16_matches_from_be_bytes`.
+- `elf`: `parse_matches_the_iterator_version` (200 000 random or mutated
+  images; it checks that more than 10 000 are errors and more than 1 000 are
+  `Ok`), `check_segment_matches_the_closure_version`,
+  `le_reads_little_endian_and_refuses_out_of_range`.
+- `linux`: `rewritten_abi_helpers_match_the_iterator_versions` (`err_ret`,
+  `valid`, `ignored_by_default`, `ignores`, and `FdTable`
+  insert/get/remove over all 65 536 occupancy patterns), and
+  `rewritten_pipe_matches_the_enumerate_version` (2 000 random operations).
 
 ## Reproduce
 
 1. Unpack `aeneas-linux-x86_64.tar.gz` from the Aeneas release
-   `nightly-2026.12.20-ab0f217` into a directory `$AENEAS_DIR`, and install the
+   `nightly-2026.12.20-ab0f217` into a directory `$AENEAS_DIR`. Install the
    Rust nightly named in `$AENEAS_DIR/rust-toolchain` with the `rustc-dev`,
    `llvm-tools` and `rust-src` components.
-2. `AENEAS_DIR=... scripts/aeneas/translate_checksum.sh --check` re-runs the
-   translation and fails if it differs from the committed `Kcore.lean`.
-3. In `specs/aeneas/`: `lake exe cache get` (Mathlib), optionally unpack the
-   release's `lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz` into
+2. Run `AENEAS_DIR=... scripts/aeneas/translate_kcore.sh --check` to re-run
+   the translation. It fails if the result differs from the committed
+   `Kcore.lean` or contains an `axiom`. (`translate_checksum.sh` is the
+   former name and runs the same script.)
+3. In `specs/aeneas/`, run `lake exe cache get` to fetch Mathlib.
+   Optionally, unpack the release's
+   `lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz` into
    `.lake/packages/aeneas/backends/lean/.lake/build` to skip building the
-   Aeneas library, then `lake build --wfail`.
+   Aeneas library. Then run `lake build --wfail`.
+4. Run `scripts/aeneas/check_axioms.sh --check`. It prints `#print axioms`
+   for every theorem, and fails if a theorem uses an axiom outside the
+   standard three or if `AXIOMS.txt` is out of date.
+
+The CI job `aeneas` (`.github/workflows/ci.yml`) runs steps 2 to 4.
 
 ## `int8`: INT8 matrix product and integer attention (G2, G3)
 
