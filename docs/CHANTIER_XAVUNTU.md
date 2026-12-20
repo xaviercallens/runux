@@ -30,19 +30,19 @@ traite pas `unsafe` ni la concurrence.
 - rusty-SUNDIALS : 36 `sorry` et 40 occurrences d'`axiom` dans `proofs/` et
   `formal_proofs/`. Son README dit « formally verified » : à corriger d'abord.
 
-## Étapes
+## Phases et étapes
 
-| # | Livrable | Vérification |
-|---|---|---|
-| X0 | Inventaire des preuves des deux dépôts ; README ramenés au vrai niveau | script qui compte `sorry`/axiomes, en CI, ne peut que baisser |
-| X1 | N0 sur RunuX | deux builds depuis deux clones : mêmes empreintes |
-| X2 | Essai Aeneas sur une fonction de `kcore` sans `unsafe` (`udp::checksum`) | traduction générée en CI, un théorème prouvé |
-| X3 | N2 sur 3 modules `kcore` (ABI, ELF, UDP) | `lake build --wfail`, `#print axioms` publié |
-| X4 | Module Rust « hello » puis module partageant du code `kcore`, en VM | 100 chargements sans message dans `dmesg` |
-| X5 | Paquet DKMS | reconstruction après mise à jour du noyau |
-| X6 | N1/N2 sur une brique de rusty-SUNDIALS : opérations `nvector` série ou contrôle de pas | 0 `sorry` dans le périmètre ; les flottants sont à évaluer en essai |
-| X7 | Xavuntu lance la micro-VM RunuX, lui envoie un problème ODE, reçoit la solution | même résultat que sur Linux, à la tolérance fixée |
-| X8 | N3 : manifeste d'attestation vérifié avant de lancer la micro-VM | une image altérée d'un octet est refusée |
+| Phase | # | Livrable | Code réutilisé | Vérification |
+|---|---|---|---|---|
+| Φ0 Assainir | X0 | inventaire des preuves des deux dépôts ; README au vrai niveau | — | script qui compte `sorry`/axiomes en CI, ne peut que baisser |
+| Φ0 | X1 | N0 sur RunuX | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny), `SOURCE_DATE_EPOCH` | deux builds depuis deux clones : mêmes empreintes |
+| Φ1 Preuves du code | X2 | Aeneas sur `udp::checksum` | [Aeneas](https://github.com/AeneasVerif/aeneas), [Charon](https://github.com/AeneasVerif/charon) | traduction générée en CI, un théorème prouvé |
+| Φ1 | X3 | N2 sur 3 modules `kcore` (ABI, ELF, UDP) | idem ; [Kani](https://github.com/model-checking/kani) pour le code `unsafe` voisin | `lake build --wfail`, `#print axioms` publié |
+| Φ2 Modules Rust Ubuntu | X4 | module « hello », puis module partageant du code `kcore`, en VM | [rust-out-of-tree-module](https://github.com/Rust-for-Linux/rust-out-of-tree-module) (GPL, dossier séparé) ; `linux-lib-rust` | 100 chargements sans message dans `dmesg` |
+| Φ2 | X5 | paquet DKMS | `dkms` d'Ubuntu | reconstruction après mise à jour du noyau |
+| Φ3 Solveur certifié | X6 | N1/N2 sur une brique de rusty-SUNDIALS (`nvector` série ou contrôle de pas) | Aeneas ; [SocrateAI-Lean-Lib](https://github.com/xaviercallens/SocrateAI-Lean-Lib) si ses théorèmes s'appliquent | 0 `sorry` dans le périmètre ; les flottants sont à évaluer en essai |
+| Φ4 Compagnon | X7 | Xavuntu lance la micro-VM RunuX, lui envoie un problème ODE, reçoit la solution | [Firecracker](https://github.com/firecracker-microvm/firecracker) ou QEMU ; virtio-vsock ([virtio-drivers](https://github.com/rcore-os/virtio-drivers)) ; [postcard](https://github.com/jamesmunns/postcard) | même résultat que sur Linux, à la tolérance fixée |
+| Φ4 | X8 | N3 : manifeste d'attestation vérifié avant lancement | [RustCrypto](https://github.com/RustCrypto/hashes) SHA-256, [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) | une image altérée d'un octet est refusée |
 
 X2 est le point de décision : si Aeneas ne traduit pas le code utile, on reste en
 N1 avec des tests différentiels, et on le dit.

@@ -1,0 +1,63 @@
+# Chantier 3 : RunuX, GPU, TPU et noyaux de calcul IA
+
+2026-12-20. Plan seulement, appuyé sur les dépôts existants listés plus bas.
+
+## Principe
+
+Les GPU NVIDIA et les TPU n'ont pas de documentation publique de leurs registres :
+ils restent pilotés par Linux (Xavuntu), avec les pilotes et bibliothèques du
+fabricant. RunuX accède à l'accélérateur **à travers** l'hôte, ou à un
+périphérique virtio standard. Écrire un pilote NVIDIA ou TPU dans RunuX est exclu.
+
+« Noyau IA » désigne ici des noyaux de calcul (produit matriciel, attention,
+quantification), pas un noyau de système.
+
+## Ce qui existe déjà (vos dépôts)
+
+| Dépôt | Licence | Réutilisable dans RunuX (MIT) ? | Apport |
+|---|---|---|---|
+| [rust-linux-mini-kernel](https://github.com/xaviercallens/rust-linux-mini-kernel) | MIT avec citation (même auteur) | oui | sondage PCI réel, relecture des données d'une VM TPU, `iommu_vtd`, `gpu_memory`, `gpu_scheduler`, preuve `GpuCompute.lean` ; plan virtio-gpu (REQ-HW-001 à 009) |
+| [xLayerStoRm](https://github.com/xaviercallens/xLayerStoRm) | MIT | oui, côté hôte | noyaux CUDA (SM120) et diffusion d'experts MoE par PCIe, mesurés sur RTX 5090/5080 |
+| [HiveMind](https://github.com/xaviercallens/HiveMind) | AGPL-3.0 | **non** (copie) ; oui comme service séparé | réseau de GPU, passerelle compatible OpenAI |
+| [xavuntu-AIRustLinux](https://github.com/xaviercallens/xavuntu-AIRustLinux) | MIT | non pour les mesures | sa latence TPU de 185 ns est une constante du code : à retirer |
+
+## Composants privés de l'auteur
+
+L'auteur peut apporter des composants non publics. Ils restent hors de ce dépôt :
+dépendance optionnelle, construite à part ; la CI publique compile et teste sans
+eux. Rien n'en est publié (code, description, mesures) sans son accord.
+
+## Code externe
+
+| Besoin | Dépôt | Licence |
+|---|---|---|
+| Inférence CPU minimale, référence | [llama2.c](https://github.com/karpathy/llama2.c) | MIT |
+| virtio-gpu, virtio-vsock | [virtio-drivers](https://github.com/rcore-os/virtio-drivers) | MIT |
+| Calcul GPU côté hôte, en Rust | [Burn](https://github.com/tracel-ai/burn), [CubeCL](https://github.com/tracel-ai/cubecl), [Candle](https://github.com/huggingface/candle) | Apache-2.0 / MIT |
+| Noyaux CUDA écrits en Rust | [Rust-CUDA](https://github.com/Rust-GPU/rust-cuda) | Apache-2.0 / MIT |
+| TPU | [PJRT / OpenXLA](https://github.com/openxla/xla) via JAX, sur l'hôte | Apache-2.0 |
+| Messages entre VM et hôte | [postcard](https://github.com/jamesmunns/postcard) | Apache-2.0 / MIT |
+| Preuve des noyaux entiers | [Aeneas](https://github.com/AeneasVerif/aeneas) | Apache-2.0 |
+
+## Phases
+
+| Phase | Livrable | Code réutilisé | Vérification |
+|---|---|---|---|
+| G0 Assainir | inventaire des crates GPU du mini-kernel (lignes, `unsafe`, tests) ; chiffres TPU non mesurés retirés de xavuntu ; revue de ce qui peut être dévoilé avant toute reprise | — | rapport généré par script, en CI |
+| G1 Inférence CPU sur RunuX | `llama2.c` compilé en statique, lancé tel quel sur RunuX avec un petit modèle (stories15M) | llama2.c | mêmes jetons que sur Linux (graine fixée) ; jetons/s comparés, 5 répétitions |
+| G2 Noyaux IA en Rust `no_std` | produit matriciel INT8 et attention entière (softmax par table), dans `kcore`, avec SIMD AVX2 | réimplémentation à partir des publications | égal bit à bit à une référence ; jetons/s contre G1 |
+| G3 Preuves | Aeneas sur le code entier de G2 : bornes, absence de débordement, softmax monotone | Aeneas, Charon | `lake build --wfail`, 0 `sorry`, `#print axioms` publié |
+| G4 Déport vers l'hôte | RunuX envoie un calcul par virtio-vsock à un service de Xavuntu qui l'exécute sur GPU (Burn/Candle ou noyaux xLayerStoRm), puis sur TPU (JAX/PJRT) | virtio-drivers, postcard, Burn, PJRT | résultat égal à la référence CPU à la tolérance fixée ; surcoût du déport mesuré |
+| G5 virtio-gpu dans RunuX | création de ressource, transfert, barrière (fence), remise à zéro à la libération | virtio-drivers, `gpu_memory` et `GpuCompute.lean` du mini-kernel | barrière atteinte sous QEMU ; une ressource relue après libération est nulle ; test de fuzzing propre |
+| G6 Isolation DMA | domaine IOMMU par périphérique dans RunuX (VT-d, d'abord en identité vérifiée) | `iommu_vtd` | preuve Lean : tout DMA accepté reste dans le domaine ; test QEMU avec IOMMU émulé |
+| G7 Rust dans le pilote GPU de Linux | suivi de [nova](https://docs.kernel.org/gpu/nova/index.html), le pilote NVIDIA en Rust de Linux (GPL) | — | veille ; essai en VM quand il fera du calcul |
+
+Exclu : pilote NVIDIA ou TPU dans RunuX ; lecture des registres d'une TPU (refusé
+dans le plan TPU du mini-kernel) ; passage direct (VFIO) d'un GPU NVIDIA à RunuX.
+
+## Matériel et coûts
+
+- G1 à G3, G5, G6 : CPU et QEMU, sans coût.
+- G4 GPU : la T4 partagée ou les RTX ; réserver la carte avant chaque essai.
+- G4 TPU : VM TPU sur GCP, payante, lancée seulement avec votre accord et arrêtée
+  après la mesure.

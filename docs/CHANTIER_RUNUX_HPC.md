@@ -17,17 +17,17 @@ Le noyau d'[Asterinas](https://github.com/asterinas/asterinas) dépend de son so
 R3 n'est pas Asterinas, mais correspond mieux à « calcul, pas OS ». Un essai
 comparatif (H2) décide, avant tout développement.
 
-## Étapes
+## Phases et étapes
 
-| # | Livrable | Vérification |
-|---|---|---|
-| H0 | Un exemple rusty-SUNDIALS (Robertson) compilé en statique musl, lancé tel quel sur RunuX comme busybox | même sortie que sur Linux |
-| H1 | Liste des appels manquants, corrigés un à un | H0 passe ; aucun appel inconnu dans le journal |
-| H2 | Essai de 3 jours d'`OSTD` et de Hermit avec le même exemple | tableau : temps de calcul, démarrage, taille, lignes écrites, code `unsafe` |
-| H3 | Balayage de paramètres sur N micro-VM : un coordinateur sur l'hôte, requêtes UDP | résultats égaux au calcul sur une machine ; accélération mesurée pour N = 1, 2, 4 |
-| H4 | Pannes : une VM tuée pendant le balayage | la tâche est redistribuée, résultat complet |
-| H5 | Parallélisme dans une VM (voie retenue en H2) | accélération mesurée sur 4 CPU |
-| H6 | Démonstration edge sur une seconde machine avec KVM | H3 reproduit avec un script |
+| Phase | # | Livrable | Code réutilisé | Vérification |
+|---|---|---|---|---|
+| Φ0 Calcul seul | H0 | Robertson (rusty-SUNDIALS) en statique musl, lancé tel quel sur RunuX | musl ; `scripts/ubuntu_busybox.sh` comme modèle ; [tar-no-std](https://github.com/phip1611/tar-no-std) pour livrer programme et données | même sortie que sur Linux |
+| Φ0 | H1 | appels manquants corrigés un à un | [linux-raw-sys](https://github.com/sunfishcode/linux-raw-sys) pour les constantes | aucun appel inconnu dans le journal |
+| Φ1 Choix de base | H2 | essai de 3 jours d'`OSTD` et de Hermit avec le même exemple | [Asterinas OSDK](https://github.com/asterinas/asterinas), [Hermit](https://github.com/hermit-os/kernel), [uhyve](https://github.com/hermit-os/uhyve) | tableau : calcul, démarrage, taille, lignes écrites, `unsafe` |
+| Φ2 Distribué | H3 | balayage de paramètres sur N micro-VM, coordinateur sur l'hôte | [postcard](https://github.com/jamesmunns/postcard) ; UDP existant | résultats égaux au calcul local ; accélération pour N = 1, 2, 4 |
+| Φ2 | H4 | une VM tuée pendant le balayage | — | tâche redistribuée, résultat complet |
+| Φ3 Parallèle | H5 | parallélisme dans une VM (voie retenue en H2) | [acpi](https://github.com/rust-osdev/acpi), [x2apic-rs](https://github.com/kwzhao/x2apic-rs), [loom](https://github.com/tokio-rs/loom) | accélération mesurée sur 4 CPU ; tests loom des verrous |
+| Φ3 | H6 | démonstration edge sur une seconde machine KVM | scripts de H3 | H3 reproduit par un seul script |
 
 Le balayage de paramètres vient en premier : les tâches sont indépendantes, il ne
 faut ni MPI, ni TCP, ni threads. Le protocole UDP doit réémettre les requêtes

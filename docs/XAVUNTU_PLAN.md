@@ -1,5 +1,7 @@
 # Xavuntu : intégrer RunuX et Ubuntu
 
+> Remplacé par `ROADMAP.md` et les fichiers `docs/CHANTIER_*.md` ; gardé pour l'analyse et les sources.
+
 Plan du 2026-12-20. Rien ici n'est implémenté au-delà de la section « Point de départ ».
 Une phase est terminée quand ses vérifications passent, pas avant.
 

@@ -1,5 +1,7 @@
 # Toward a Rust Linux, and RunuX inside Ubuntu
 
+> Remplacé par `ROADMAP.md` et les fichiers `docs/CHANTIER_*.md` ; gardé pour l'analyse et les sources.
+
 Written 2026-12-20. A step is done only when its command passes.
 
 ## What the literature says
