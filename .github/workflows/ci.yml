@@ -61,6 +61,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Proof debt gate (sorry, admit and axiom counts cannot rise)
+        run: |
+          python3 scripts/test_proof_debt.py
+          python3 scripts/proof_debt.py --check scripts/proof_debt_baseline.json
       - name: Install elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
