@@ -16,7 +16,7 @@ son identifiant.
 
 ### Preuves honnêtes (X0)
 - [ ] Script qui compte `sorry`, `admit` et `axiom` dans RunuX et rusty-SUNDIALS — fait quand il tourne en CI et échoue si un compte augmente.
-- [ ] README de rusty-SUNDIALS : remplacer « formally verified » par le vrai état (36 `sorry`, 40 `axiom` aujourd'hui) — fait quand la PR est fusionnée.
+- [ ] README de rusty-SUNDIALS : remplacer « formally verified » par le vrai état (mesuré le 2026-12-20 sur `70c1d1c` : 17 `sorry`, 33 `axiom` dans le code) — fait quand la PR est fusionnée.
 
 ### Build reproductible (X1)
 - [ ] Deux builds du noyau depuis deux clones — fait quand les empreintes SHA-256 sont égales, vérifié en CI.

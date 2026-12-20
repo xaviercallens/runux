@@ -12,10 +12,20 @@ pub struct Peer {
     pub port: u16,
 }
 
+/// Internet checksum (RFC 1071) of `bytes`, an odd last byte padded with 0.
+///
+/// Written with an index loop rather than `chunks(2)` so that Charon/Aeneas
+/// translate it without opaque library iterators; see
+/// `specs/aeneas/` for the generated Lean code and the proof about it.
 pub fn checksum(bytes: &[u8]) -> u16 {
     let mut sum = 0u32;
-    for pair in bytes.chunks(2) {
-        sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        sum += (bytes[i] as u32) << 8 | bytes[i + 1] as u32;
+        i += 2;
+    }
+    if i < bytes.len() {
+        sum += (bytes[i] as u32) << 8;
     }
     while sum > 0xFFFF {
         sum = (sum & 0xFFFF) + (sum >> 16);
@@ -117,5 +127,42 @@ mod tests {
         assert_eq!((&r[..6], r[21], &r[38..42]), (&[9u8; 6][..], 2, &[10u8, 0, 2, 2][..]));
         assert_eq!(arp_reply(&f, [2; 6], [10, 0, 2, 16]), None);
         assert_eq!(arp_reply(&f[..20], [2; 6], [10, 0, 2, 15]), None);
+    }
+
+    /// The `chunks(2)` version that `checksum` replaced, kept as the reference.
+    fn checksum_by_chunks(bytes: &[u8]) -> u16 {
+        let mut sum = 0u32;
+        for pair in bytes.chunks(2) {
+            sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+        }
+        while sum > 0xFFFF {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn checksum_matches_the_chunks_version() {
+        // RFC 1071 section 3 example: words 0001 f203 f4f5 f6f7 sum to ddf2.
+        assert_eq!(checksum(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]), !0xddf2);
+        assert_eq!(checksum(&[]), 0xFFFF);
+        assert_eq!(checksum(&[0xAB]), !0xAB00);
+        // Pseudo-random bytes (xorshift), every length up to 2000, odd and even.
+        let mut x = 0x2545_F491u32;
+        let mut buf = [0u8; 2000];
+        for b in buf.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        for n in 0..=buf.len() {
+            assert_eq!(checksum(&buf[..n]), checksum_by_chunks(&buf[..n]), "length {n}");
+        }
+        // Carries: all 0xFF, long enough to wrap several times.
+        let ff = [0xFFu8; 4001];
+        for n in [1, 2, 3, 4, 1000, 4000, 4001] {
+            assert_eq!(checksum(&ff[..n]), checksum_by_chunks(&ff[..n]), "0xFF length {n}");
+        }
     }
 }
