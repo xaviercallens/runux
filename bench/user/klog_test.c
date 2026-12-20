@@ -17,10 +17,11 @@ static i64 sys4(i64 nr, i64 a, i64 b, i64 c, i64 d) {
 #define sys2(n, a, b) sys4(n, (i64)(a), (i64)(b), 0, 0)
 #define sys3(n, a, b, c) sys4(n, (i64)(a), (i64)(b), (i64)(c), 0)
 
-enum { READ = 0, WRITE = 1, OPEN = 2, CLOSE = 3, LSEEK = 8, YIELD = 24, FORK = 57, WAIT4 = 61,
-       MKDIR = 83, SYSLOG = 103, MKNOD = 133, CLOCK_GETTIME = 228, EXIT_GROUP = 231 };
+enum { READ = 0, WRITE = 1, OPEN = 2, CLOSE = 3, POLL = 7, LSEEK = 8, YIELD = 24, FORK = 57, WAIT4 = 61,
+       FCNTL = 72, MKDIR = 83, SYSLOG = 103, MKNOD = 133, CLOCK_GETTIME = 228, EXIT_GROUP = 231 };
 enum { EBADF = 9, EAGAIN = 11, EFAULT = 14, EINVAL = 22, ESPIPE = 29, EPIPE = 32 };
 enum { O_RDONLY = 0, O_WRONLY = 1, O_NONBLOCK = 04000 };
+enum { F_GETFL = 3, F_SETFL = 4, POLLIN = 1 };
 
 static unsigned checks, failures;
 static char big[2 << 20];
@@ -146,11 +147,34 @@ static void syslog_reads(i64 w) {
           "consumed text is not returned again");
 }
 
-// Readers that wait must be woken by a new record.
-static void blocking(i64 w, int use_syslog) {
+// fcntl(F_SETFL) changes O_NONBLOCK on /dev/kmsg, and poll sees records.
+static void status_flags(i64 w) {
+    char rec[8192];
+    i64 r = kmsg(O_RDONLY);
+    check(r >= 0 && sys3(LSEEK, r, 0, 2) == 0, "open a blocking reader at the end");
+    check((sys2(FCNTL, r, F_GETFL) & O_NONBLOCK) == 0, "F_GETFL: blocking");
+    check(sys3(FCNTL, r, F_SETFL, O_NONBLOCK) == 0, "F_SETFL O_NONBLOCK");
+    check((sys2(FCNTL, r, F_GETFL) & O_NONBLOCK) != 0, "F_GETFL: non-blocking");
+    check(sys3(READ, r, rec, sizeof rec) == -EAGAIN, "F_SETFL O_NONBLOCK: an empty read does not block");
+    struct { int fd; short events, revents; } p = { (int)r, POLLIN, -1 };
+    check(sys3(POLL, &p, 1, 0) == 0 && p.revents == 0, "poll: nothing to read at the end");
+    say(w, "<6>klogtest polled\n");
+    p.revents = -1;
+    check(sys3(POLL, &p, 1, 0) == 1 && (p.revents & POLLIN), "poll: a new record is readable");
+    u64 prio, seq, us;
+    check(next_record(r, "klogtest polled", &prio, &seq, &us), "the polled record is read");
+    sys1(CLOSE, r);
+}
+
+// Readers that wait must be woken by a new record. With `cleared`, the reader
+// is opened non-blocking and made blocking with fcntl(F_SETFL).
+static void blocking(i64 w, int use_syslog, int cleared) {
     static char rec[8192];
     while (klog(9, 0, 0) > 0 && klog(2, rec, sizeof rec) > 0) {}
-    i64 r = kmsg(O_RDONLY);
+    i64 r = kmsg(cleared ? O_RDONLY | O_NONBLOCK : O_RDONLY);
+    if (cleared)
+        check(sys3(FCNTL, r, F_SETFL, 0) == 0 && (sys2(FCNTL, r, F_GETFL) & O_NONBLOCK) == 0,
+              "F_SETFL clears O_NONBLOCK");
     sys3(LSEEK, r, 0, 2);
     i64 child = sys0(FORK);
     if (child == 0) {
@@ -165,7 +189,7 @@ static void blocking(i64 w, int use_syslog) {
     check(sys4(WAIT4, child, (i64)&status, 1 /* WNOHANG */, 0) == 0, "the reader waits");
     say(w, "<6>klogtest wake\n");
     check(sys4(WAIT4, child, (i64)&status, 0, 0) == child && status == 0,
-          use_syslog ? "syslog read wakes" : "kmsg read wakes");
+          use_syslog ? "syslog read wakes" : cleared ? "kmsg read made blocking wakes" : "kmsg read wakes");
     sys1(CLOSE, r);
 }
 
@@ -215,8 +239,10 @@ __attribute__((force_align_arg_pointer, noreturn)) void _start(void) {
     check(w >= 0, "open for writing");
     kmsg_records(w);
     syslog_reads(w);
-    blocking(w, 0);
-    blocking(w, 1);
+    status_flags(w);
+    blocking(w, 0, 0);
+    blocking(w, 1, 0);
+    blocking(w, 0, 1);
     clearing(w);
     wrap_around(w);
     print("klog: checks ");

@@ -136,6 +136,16 @@ pub(super) fn kmsg_ready(next: u64) -> Option<(bool, bool)> {
     with(|_, log| (log.get(next).is_some(), next < log.first_seq())).ok()
 }
 
+/// `fcntl(F_SETFL)`: the bits of `mask` take their value in `status`; the
+/// read position stays.
+pub(super) fn set_kmsg_status(file: usize, status: u64, mask: u64) {
+    io(|io| {
+        if let Some(Kind::Kmsg { next, flags }) = io.files.get(file) {
+            io.files.set(file, Kind::Kmsg { next, flags: flags & !mask | status & mask });
+        }
+    });
+}
+
 /// One whole record per call.
 pub(super) fn read_kmsg(pid: usize, file: usize, ptr: u64, len: u64) -> Sys {
     loop {

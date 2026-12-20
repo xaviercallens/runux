@@ -97,7 +97,10 @@ pub(super) fn fcntl(pid: usize, fd: u64, cmd: u64, arg: u64) -> Sys {
         // The access mode and the creation flags cannot change; other flags
         // RunuX does not implement are ignored, as Linux ignores unknown ones.
         F_SETFL => {
-            io(|io| io.status[file] = io.status[file] & O_ACCMODE | arg & (O_APPEND | O_NONBLOCK));
+            const SETTABLE: u64 = O_APPEND | O_NONBLOCK;
+            io(|io| io.status[file] = io.status[file] & O_ACCMODE | arg & SETTABLE);
+            // `/dev/kmsg` reads O_NONBLOCK from its own copy of the flags.
+            syslog::set_kmsg_status(file, arg, SETTABLE);
             Ok(0)
         }
         _ => Err(errno::EINVAL),
