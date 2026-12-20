@@ -253,7 +253,7 @@ pub fn kselftest() -> bool {
 
 /// Install `elf` as `name`, run it, and return its wait status if it ended in
 /// time. Remaining processes are killed.
-fn run_program(name: &str, elf: &'static [u8], path: &[u8], deadline: u64) -> Option<u32> {
+pub fn run_program(name: &str, elf: &'static [u8], path: &[u8], deadline: u64) -> Option<u32> {
     if !linux::install(name, elf) {
         kprintln!("[{}] install failed", name);
         return None;

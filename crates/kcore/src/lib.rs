@@ -9,6 +9,7 @@ pub mod elf;
 pub mod funnel;
 pub mod udp;
 pub mod heap;
+pub mod klog;
 pub mod logring;
 pub mod queue;
 pub mod ramfs;

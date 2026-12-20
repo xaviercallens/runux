@@ -37,6 +37,7 @@ mod tests_acpi;
 mod tests_deferred;
 mod tests_errors;
 mod tests_fork;
+mod tests_klog;
 mod tests_linux;
 mod tests_smp;
 mod tests_user;
@@ -190,6 +191,7 @@ long_mode_entry:
 #[no_mangle]
 pub extern "C" fn kmain() -> ! {
     serial::init();
+    linux::syslog::start_clock();
     cpu::enable_sse();
     kprintln!("[INFO] RunuX x86_64 kernel: long mode, Multiboot2 handoff");
 
@@ -210,6 +212,9 @@ pub extern "C" fn kmain() -> ! {
         port::qemu_exit(0x11);
     }
     if !tests_errors::run_all() {
+        port::qemu_exit(0x11);
+    }
+    if !tests_klog::run_all() {
         port::qemu_exit(0x11);
     }
     if !tests_linux::kselftest() {
@@ -235,6 +240,6 @@ pub extern "C" fn kmain() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    kprintln!("\n[PANIC] {}", info);
+    serial::print_level(kcore::klog::EMERG, format_args!("\n[PANIC] {}\n", info));
     port::qemu_exit(0x11)
 }

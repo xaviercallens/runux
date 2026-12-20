@@ -129,6 +129,13 @@ impl<T: Copy, const N: usize> Files<T, N> {
         self.slots.get(i)?.map(|s| s.0)
     }
 
+    /// Replace the description in slot `i`, such as a moved read position.
+    pub fn set(&mut self, i: usize, kind: T) {
+        if let Some(Some((old, _))) = self.slots.get_mut(i) {
+            *old = kind;
+        }
+    }
+
     pub fn retain(&mut self, i: usize) {
         if let Some(Some((_, rc))) = self.slots.get_mut(i) {
             *rc += 1;
