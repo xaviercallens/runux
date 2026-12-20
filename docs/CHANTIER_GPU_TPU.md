@@ -16,7 +16,7 @@ quantification), pas un noyau de système.
 
 | Dépôt | Licence | Réutilisable dans RunuX (MIT) ? | Apport |
 |---|---|---|---|
-| [rust-linux-mini-kernel](https://github.com/xaviercallens/rust-linux-mini-kernel) | MIT avec citation (même auteur) | oui | sondage PCI réel, relecture des données d'une VM TPU, `iommu_vtd`, `gpu_memory`, `gpu_scheduler`, preuve `GpuCompute.lean` ; plan virtio-gpu (REQ-HW-001 à 009) |
+| [rust-linux-mini-kernel](https://github.com/xaviercallens/rust-linux-mini-kernel) | dépôt MIT avec citation, mais des crates GPU déclarent GPL-2.0 ou rien | après clarification de licence par l'auteur | preuve `GpuCompute.lean`, anneau et contrôle de partitions ; les crates PCI sont déjà dans RunuX |
 | [xLayerStoRm](https://github.com/xaviercallens/xLayerStoRm) | MIT | oui, côté hôte | noyaux CUDA (SM120) et diffusion d'experts MoE par PCIe, mesurés sur RTX 5090/5080 |
 | [HiveMind](https://github.com/xaviercallens/HiveMind) | AGPL-3.0 | **non** (copie) ; oui comme service séparé | réseau de GPU, passerelle compatible OpenAI |
 | [xavuntu-AIRustLinux](https://github.com/xaviercallens/xavuntu-AIRustLinux) | MIT | non pour les mesures | sa latence TPU de 185 ns est une constante du code : à retirer |
@@ -26,6 +26,20 @@ quantification), pas un noyau de système.
 L'auteur peut apporter des composants non publics. Ils restent hors de ce dépôt :
 dépendance optionnelle, construite à part ; la CI publique compile et teste sans
 eux. Rien n'en est publié (code, description, mesures) sans son accord.
+
+## Résultat de l'exploration (2026-12-20)
+
+Inventaire mesuré : [PR 87 du mini-kernel](https://github.com/xaviercallens/rust-linux-mini-kernel/pull/87).
+
+- `iommu_vtd`, `gpu_memory`, `gpu_scheduler`, `gpu_ioctl` sont des modèles en
+  mémoire, sans accès au matériel.
+- `GpuCompute.lean` se construit sans `sorry` ni axiome, mais n'est pas relié au
+  code Rust.
+- Défauts à corriger avant toute reprise : `map_page` contrôle l'adresse IOVA et
+  non l'adresse physique ; une IOVA peut être projetée deux fois ; la barrière de
+  `gpu_ioctl` se dit terminée dès la soumission.
+
+Conséquence : G5 et G6 sont à écrire, pas à reprendre.
 
 ## Code externe
 
