@@ -21,6 +21,9 @@ use kcore::{signal, usermem};
 
 #[path = "linux_fd.rs"]
 mod fd;
+#[path = "linux_dir.rs"]
+mod dir;
+pub use dir::fs_nodes;
 
 const MAX_FILES: usize = 32;
 const MAX_PIPES: usize = 8;
@@ -61,6 +64,8 @@ struct Proc {
     last_status: u32,
     /// Program break; 0 until `brk` first moves it.
     brk: u64,
+    /// Working directory and umask.
+    fsctx: dir::FsContext,
 }
 
 const EMPTY: Proc = Proc {
@@ -71,6 +76,7 @@ const EMPTY: Proc = Proc {
     signals: SigState::new(),
     last_status: 0,
     brk: 0,
+    fsctx: dir::FsContext::ROOT,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -501,7 +507,21 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         62 => kill(a[0], a[1]),
         110 => Ok(proc(pid, |p| p.parent).unwrap_or(0) as u64),
         228 => clock_gettime(pid, a[0], a[1]),
-        257 => openat(pid, a[0], a[1], a[2]),
+        257 => dir::openat(pid, a[0], a[1], a[2]),
+        4 | 6 => dir::newfstatat(pid, u64::from(AT_FDCWD), a[0], a[1], 0),
+        21 => dir::faccessat(pid, u64::from(AT_FDCWD), a[0], a[1]),
+        79 => dir::getcwd(pid, a[0], a[1]),
+        80 => dir::chdir(pid, a[0]),
+        83 => dir::mkdirat(pid, u64::from(AT_FDCWD), a[0]),
+        84 => dir::unlinkat(pid, u64::from(AT_FDCWD), a[0], 0x200),
+        87 => dir::unlinkat(pid, u64::from(AT_FDCWD), a[0], 0),
+        95 => dir::umask(pid, a[0]),
+        217 => dir::getdents64(pid, a[0], a[1], a[2]),
+        258 => dir::mkdirat(pid, a[0], a[1]),
+        262 => dir::newfstatat(pid, a[0], a[1], a[2], a[3]),
+        263 => dir::unlinkat(pid, a[0], a[1], a[2]),
+        269 => dir::faccessat(pid, a[0], a[1], a[2]),
+        280 => dir::utimensat(pid, a[0], a[1]),
         293 => pipe(pid, a[0], a[1]),
         _ => {
             if TRACE_UNKNOWN.load(Ordering::Relaxed) {
@@ -750,7 +770,10 @@ fn fs_errno(e: FsError) -> u64 {
         FsError::IsDir => errno::EISDIR,
         FsError::BadFd => errno::EBADF,
         FsError::NoSpace => errno::ENOSPC,
-        FsError::NotEmpty | FsError::Invalid => errno::EINVAL,
+        FsError::NotEmpty => errno::ENOTEMPTY,
+        FsError::Busy => errno::EBUSY,
+        FsError::TooLong => errno::ENAMETOOLONG,
+        FsError::Invalid => errno::EINVAL,
     }
 }
 
@@ -775,15 +798,11 @@ fn user_string(space: &AddressSpace, ptr: u64, out: &mut [u8]) -> Result<usize, 
     Err(errno::ENAMETOOLONG)
 }
 
-/// The absolute form of the path at `ptr` (the working directory is `/`).
+/// The absolute form of the path at `ptr`, relative to the working directory.
 fn user_path(pid: usize, ptr: u64, out: &mut [u8; PATH_MAX]) -> Result<&str, u64> {
-    let n = user_string(&space(pid), ptr, &mut out[1..])?;
-    if n == 0 {
-        return Err(errno::ENOENT);
-    }
-    out[0] = b'/';
-    let start = usize::from(out[1] == b'/');
-    core::str::from_utf8(&out[start..=n]).map_err(|_| errno::ENOENT)
+    let mut raw = [0u8; PATH_MAX];
+    let n = user_string(&space(pid), ptr, &mut raw)?;
+    dir::resolve(pid, &raw[..n], out)
 }
 
 /// A new description of `kind` with the `open` flags `flags`, at the lowest
@@ -813,7 +832,11 @@ fn add_fd(pid: usize, kind: Kind, flags: u64) -> Result<u64, u64> {
 
 fn open(pid: usize, path: u64, flags: u64) -> Sys {
     let mut buf = [0u8; PATH_MAX];
-    let path = user_path(pid, path, &mut buf)?;
+    open_path(pid, user_path(pid, path, &mut buf)?, flags)
+}
+
+fn open_path(pid: usize, path: &str, flags: u64) -> Sys {
+    dir::check_open_flags(flags)?;
     if flags & O_ACCMODE == O_ACCMODE {
         return Err(errno::EINVAL);
     }
@@ -840,7 +863,7 @@ fn open(pid: usize, path: u64, flags: u64) -> Sys {
                     Err(e) => return Err(fs_errno(e)),
                 }
             }
-            let handle = fs.open(path).map_err(fs_errno)?;
+            let handle = dir::open_node(fs, path, flags)?;
             if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
                 fs.truncate(handle).map_err(fs_errno)?;
             }
@@ -859,16 +882,6 @@ fn nonblocking(file: usize) -> bool {
 /// its share of the heap, which panics when exhausted.
 fn heap_has(extra: usize) -> bool {
     heap::free_bytes() >= HEAP_HEADROOM + extra
-}
-
-fn openat(pid: usize, dir: u64, path: u64, flags: u64) -> Sys {
-    let mut first = [0];
-    space(pid).copy_from_user(path, 1, &mut first).ok_or(errno::EFAULT)?;
-    // No directory descriptors: only the working directory or absolute paths.
-    if dir as u32 != AT_FDCWD && first[0] != b'/' {
-        return Err(if lookup(pid, dir).is_ok() { errno::ENOTDIR } else { errno::EBADF });
-    }
-    open(pid, path, flags)
 }
 
 fn close(pid: usize, fd: u64) -> Sys {
@@ -1039,32 +1052,16 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
 fn fstat(pid: usize, fd: u64, out: u64) -> Sys {
     const FIFO: u32 = 0o010_000;
     const CHARACTER: u32 = 0o020_000;
-    const REGULAR: u32 = 0o100_000;
     let (file, kind) = lookup(pid, fd)?;
-    let (ino, size, mode) = match kind {
-        Kind::File { handle, .. } => {
-            let (ino, size, _) =
-                io(|io| io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.stat(handle))).map_err(fs_errno)?;
-            (ino, size, REGULAR | 0o644)
-        }
-        Kind::PipeRead(p) | Kind::PipeWrite(p) => (p, 0, FIFO | 0o600),
-        Kind::Console | Kind::Null | Kind::Zero => (file, 0, CHARACTER | 0o666),
-        Kind::Udp => (file, 0, 0o140_000 | 0o666),
+    let stat = match kind {
+        Kind::File { handle, .. } => dir::meta_stat(
+            io(|io| io.fs.as_ref().map_or(Err(FsError::BadFd), |fs| fs.handle_meta(handle))).map_err(fs_errno)?,
+        ),
+        Kind::PipeRead(p) | Kind::PipeWrite(p) => (p as u64 + 1, 0, FIFO | 0o600),
+        Kind::Console | Kind::Null | Kind::Zero => (file as u64 + 1, 0, CHARACTER | 0o666),
+        Kind::Udp => (file as u64 + 1, 0, 0o140_000 | 0o666),
     };
-    // struct stat of x86_64: ino 8, nlink 16, mode 24, size 48, blksize 56,
-    // blocks 64; owner, device and times are zero.
-    let mut st = [0u8; 144];
-    st[8..16].copy_from_slice(&(ino as u64 + 1).to_le_bytes());
-    st[16..24].copy_from_slice(&1u64.to_le_bytes());
-    st[24..28].copy_from_slice(&mode.to_le_bytes());
-    st[48..56].copy_from_slice(&(size as u64).to_le_bytes());
-    st[56..64].copy_from_slice(&PAGE.to_le_bytes());
-    st[64..72].copy_from_slice(&(size as u64).div_ceil(512).to_le_bytes());
-    if space(pid).copy_to_user(out, &st) {
-        Ok(0)
-    } else {
-        Err(errno::EFAULT)
-    }
+    dir::write_stat(&space(pid), out, stat)
 }
 
 fn lseek(pid: usize, fd: u64, offset: u64, whence: u64) -> Sys {
@@ -1145,6 +1142,7 @@ fn mmap(pid: usize, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Sy
         None
     } else {
         match lookup(pid, fd)?.1 {
+            Kind::File { handle, .. } if dir::is_dir_handle(handle) => return Err(errno::ENODEV),
             Kind::File { handle, flags } if flags & O_ACCMODE != O_WRONLY => Some(handle),
             Kind::File { .. } => return Err(errno::EACCES),
             _ => return Err(errno::ENODEV),

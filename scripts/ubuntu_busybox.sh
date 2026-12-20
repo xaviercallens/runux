@@ -19,9 +19,29 @@ status=0
 RUNUX_CMDLINE=busybox RUNUX_MODULE="$DIR/root/usr/bin/busybox" SERIAL_OUT="$LOG" \
     "$REPO/scripts/x86_64_boot_test.sh" "$@" > "$DIR/boot.log" 2>&1 || status=$?
 grep -a -A0 -E "BUSYBOX|unknown system call|hello from|^Linux runux|answer=|redirected|err=|FAULT|PANIC|panic" "$LOG" || true
-grep -aq "\[BUSYBOX\] passed=4 of 4" "$LOG" || status=1
+grep -aq "\[BUSYBOX\] passed=5 of 5" "$LOG" || status=1
 # The redirection case: the file written by "echo >" is read back by "read <"
 # and printed by a subshell, and "1>&2" still reaches the console.
 grep -aqx "redirected" "$LOG" || status=1
 grep -aqx "err=stderr" "$LOG" || status=1
+
+# The directory applets: the same line on Linux, with an empty directory
+# standing for /tmp, must print what RunuX printed.
+BB="$DIR/root/usr/bin/busybox"
+LINE="$(sed -n 's/^const DIRS_SCRIPT: &\[u8\] = b"\(.*\)";$/\1/p' "$REPO/kernel/x86_64/src/tests_linux.rs")"
+HOST="$(mktemp -d "$DIR/host.XXXXXX")"
+mkdir "$HOST/tmp"
+want="$("$BB" sh -c "${LINE//\/tmp/$HOST/tmp}" 2>&1)" || true
+rm -r "$HOST"
+got="$(grep -a '^\[BUSYBOX-DIRS\] ' "$LOG" | sed 's/^\[BUSYBOX-DIRS\] //' | tr -d '\r')"
+if [ -n "$LINE" ] && [ "$got" = "$want" ]; then
+    echo "directory applets: same output as Linux"
+else
+    printf 'directory applets differ from Linux\n--- Linux\n%s\n--- RunuX\n%s\n' "$want" "$got"
+    status=1
+fi
+# None of the directory calls may be missing.
+if grep -aE "unknown system call (79|80|83|84|87|217|258|263)([^0-9]|$)" "$LOG"; then
+    status=1
+fi
 exit "$status"

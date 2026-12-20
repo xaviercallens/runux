@@ -67,14 +67,20 @@ Supported calls: `read`, `write`, `open`, `openat`, `close`, `fstat`, `lseek`,
 (descriptor and status flags), `fork`, `clone` (as `fork` only), `execve`,
 `wait4`, `exit`,
 `exit_group`, `getpid`, `getppid`, `kill`, `rt_sigaction`, `rt_sigreturn`,
-`clock_gettime`, `sched_yield`. Anything else returns `ENOSYS`.
+`clock_gettime`, `sched_yield`, and for directories `mkdir`, `mkdirat`,
+`rmdir`, `unlink`, `unlinkat`, `getdents64`, `getcwd`, `chdir`, `stat`,
+`lstat`, `newfstatat`, `access`, `faccessat`, `umask`
+([`linux_dir.rs`](kernel/x86_64/src/linux_dir.rs)). Anything else returns `ENOSYS`.
 [`LinuxAbi.lean`](specs/lean4/RunuxSpec/LinuxAbi.lean) specifies the rules; it
 is a model, not a proof about the Rust code.
 
 This runs small static programs, not Linux distributions. Known differences:
 
 - No dynamic linking, libc support (`arch_prctl`, `brk`, TLS), threads, vDSO,
-  directories listing, `unlink`, sockets or process groups. The executable is
+  sockets or process groups. No symbolic links, owners, permissions or
+  timestamps (`utimensat` on an existing file gives `EPERM`); a directory
+  descriptor as `dirfd` gives `EOPNOTSUPP`; open files and directories cannot
+  be removed (`EBUSY`). The executable is
   embedded in the kernel and installed in the in-memory filesystem.
 - At most 7 processes, 16 descriptors each, 32 open files, 8 pipes of 4 KiB,
   files of 64 KiB, a 128 KiB stack that does not grow, 128-byte paths.

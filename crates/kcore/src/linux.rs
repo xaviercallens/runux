@@ -17,6 +17,7 @@ pub mod errno {
     pub const EFAULT: u64 = 14;
     pub const EEXIST: u64 = 17;
     pub const ENODEV: u64 = 19;
+    pub const EBUSY: u64 = 16;
     pub const ENOTDIR: u64 = 20;
     pub const EISDIR: u64 = 21;
     pub const EINVAL: u64 = 22;
@@ -26,8 +27,11 @@ pub mod errno {
     pub const ENOSPC: u64 = 28;
     pub const ESPIPE: u64 = 29;
     pub const EPIPE: u64 = 32;
+    pub const ERANGE: u64 = 34;
     pub const ENAMETOOLONG: u64 = 36;
     pub const ENOSYS: u64 = 38;
+    pub const ENOTEMPTY: u64 = 39;
+    pub const EOPNOTSUPP: u64 = 95;
 }
 
 /// `errRet`: the `rax` value for failure `e`.
