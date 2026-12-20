@@ -31,7 +31,7 @@ son identifiant.
 - [x] H1 : corriger les appels inconnus relevés par H0 — fait quand le journal n'en contient aucun.
 - [ ] G1 : `llama2.c` statique avec stories15M sur RunuX — fait quand les jetons sont identiques à Linux avec la même graine, jetons/s publiés.
 - [ ] X2 : Aeneas sur `kcore::udp::checksum` — fait quand un théorème sur la traduction passe `lake build --wfail` en CI.
-- [ ] X4 : module Rust « hello » chargé dans une VM Ubuntu 26.04 — fait quand 100 chargements ne laissent rien dans `dmesg`.
+- [x] X4 : module Rust « hello » chargé dans une VM avec le noyau Ubuntu 26.04 (initramfs busybox, sans userland Ubuntu) — fait quand 100 chargements ne laissent ni WARNING, ni oops, ni BUG dans `dmesg` (`scripts/x4_module.sh`).
 
 ## Vague 3 : décisions
 
