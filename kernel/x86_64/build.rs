@@ -21,6 +21,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CC");
     build_user_program(&cc, &out);
     build_linux_program(&cc, &out, "user/linux.c", "linux.elf", "RUNUX_LINUX_ELF");
+    build_linux_program(&cc, &out, "user/random.c", "random.elf", "RUNUX_RANDOM_ELF");
     let selftest = "../../bench/user/kselftest_lite.c";
     build_linux_program(&cc, &out, selftest, "kselftest_lite.elf", "RUNUX_KSELFTEST_ELF");
     let server = "../../bench/user/udp_server.c";

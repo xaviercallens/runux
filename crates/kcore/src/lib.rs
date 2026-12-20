@@ -25,3 +25,4 @@ pub mod dhcp;
 pub mod gpt;
 pub mod scsi;
 pub mod int8;
+pub mod random;

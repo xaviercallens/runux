@@ -27,6 +27,7 @@ mod mem;
 mod paging;
 mod port;
 mod process;
+mod random;
 mod sched;
 mod smp;
 mod sync;
@@ -38,6 +39,7 @@ mod tests_deferred;
 mod tests_errors;
 mod tests_fork;
 mod tests_linux;
+mod tests_random;
 mod tests_smp;
 mod tests_user;
 mod tests_v2;
@@ -202,6 +204,7 @@ pub extern "C" fn kmain() -> ! {
     idt::install();
     irq::init();
     sched::init();
+    random::init();
 
     let (_passed, _failed) = testing::run_all(tests::ALL);
     bench::run();
@@ -213,6 +216,9 @@ pub extern "C" fn kmain() -> ! {
         port::qemu_exit(0x11);
     }
     if !tests_linux::kselftest() {
+        port::qemu_exit(0x11);
+    }
+    if !tests_random::run_all() {
         port::qemu_exit(0x11);
     }
     // Only on request: `multiboot2 <kernel> lmbench`.
