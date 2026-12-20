@@ -85,6 +85,12 @@ if [ "$(sha256sum "$DISK" | cut -d' ' -f1)" != "$BOOT_SHA" ]; then
     FAIL=1
 fi
 
+# A failed capability does not stop the kernel, so look for it here.
+if grep -E "\[CAP\] C[0-9]+ (FAIL|TODO)" "$LOG" >&2; then
+    echo "FAIL: a kernel capability did not pass" >&2
+    FAIL=1
+fi
+
 if [ "$FAIL" -ne 0 ]; then
     echo "FAIL: UEFI boot test did not pass" >&2
     exit 1
