@@ -25,6 +25,16 @@ Timings need `/dev/kvm`. Without it, the functional tests still run.
 | Everything local | `scripts/loop/kernel_loop.sh` | exit 0 |
 | Against Linux (KVM) | `scripts/bench/linux_compare.sh --runs 5` | rewrites `LINUX_COMPARISON.md` |
 
+Both kernels at once, in two KVM VMs on two different cores (the host drives
+them; there is no network link into either guest):
+
+```bash
+scripts/bench/dual_run.sh --runs 5 --cpus 2,3
+```
+
+It compares every selftest result and every benchmark row, and writes
+`DUAL_RUN.md` in `target/dual/run-*/`.
+
 For lmbench-style row checks, boot with the `lmbench` command line:
 
 ```bash
