@@ -18,8 +18,9 @@ fn chacha20_vector() -> bool {
         && out[56..] == [0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e]
 }
 
-/// Seeded exactly when CPUID offered a source that passed its checks, and
-/// kernel-internal output then works and does not repeat.
+/// Seeded exactly when CPUID offered a source that passed its checks, seeded
+/// whenever CPUID offers RDRAND or RDSEED, and kernel-internal output then
+/// works and does not repeat.
 fn probe() -> bool {
     let (rdrand, rdseed) = random::cpuid_sources();
     let (use_rdrand, use_rdseed) = random::sources();
@@ -34,6 +35,12 @@ fn probe() -> bool {
     let consistent = (!use_rdrand || rdrand) && (!use_rdseed || rdseed);
     let seeded = random::is_seeded();
     if seeded != (use_rdrand || use_rdseed) || !consistent {
+        return false;
+    }
+    // A source CPUID offers must seed the generator: otherwise a working
+    // machine would silently boot with getrandom refusing everything.
+    if (rdrand || rdseed) && !seeded {
+        kprintln!("[RANDOM] CPUID offers a hardware source but the generator is not seeded");
         return false;
     }
     let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
