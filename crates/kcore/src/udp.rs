@@ -33,46 +33,84 @@ pub fn checksum(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+/// Do the bytes of `frame` at `at` equal `want`? False when they run past
+/// the end of `frame`.
+fn bytes_equal(frame: &[u8], at: usize, want: &[u8]) -> bool {
+    if at > frame.len() || frame.len() - at < want.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < want.len() {
+        if frame[at + k] != want[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The big-endian 16-bit word at `at`.
+fn be16(bytes: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([bytes[at], bytes[at + 1]])
+}
+
+// `arp_reply` and `parse` compare bytes one by one and test lengths before
+// slicing, instead of slice-to-array comparisons, `get(..)?` and
+// `try_into()`, so that Charon and Aeneas translate them (see
+// `specs/aeneas/`). The tests `*_matches_the_slice_version` compare them
+// with the previous versions.
+
 /// If `frame` is an ARP request for `ip`, the reply to send.
 pub fn arp_reply(frame: &[u8], mac: [u8; 6], ip: [u8; 4]) -> Option<[u8; 42]> {
-    let f = frame.get(..42)?;
     // Ethernet/IPv4 request (opcode 1) whose target is us.
-    if f[12..14] != [0x08, 0x06] || f[14..22] != [0, 1, 8, 0, 6, 4, 0, 1] || f[38..42] != ip {
+    if frame.len() < 42
+        || !bytes_equal(frame, 12, &[0x08, 0x06])
+        || !bytes_equal(frame, 14, &[0, 1, 8, 0, 6, 4, 0, 1])
+        || !bytes_equal(frame, 38, &ip)
+    {
         return None;
     }
     let mut r = [0u8; 42];
-    r[..6].copy_from_slice(&f[22..28]);
+    r[..6].copy_from_slice(&frame[22..28]);
     r[6..12].copy_from_slice(&mac);
     r[12..22].copy_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 2]);
     r[22..28].copy_from_slice(&mac);
     r[28..32].copy_from_slice(&ip);
-    r[32..38].copy_from_slice(&f[22..28]);
-    r[38..42].copy_from_slice(&f[28..32]);
+    r[32..38].copy_from_slice(&frame[22..28]);
+    r[38..42].copy_from_slice(&frame[28..32]);
     Some(r)
 }
 
 /// If `frame` is a whole UDP datagram for `ip`:`port`, its sender and payload.
 pub fn parse(frame: &[u8], ip: [u8; 4], port: u16) -> Option<(Peer, &[u8])> {
-    if frame.len() < HEADERS || frame[12..14] != [0x08, 0x00] || frame[14] != 0x45 {
+    if frame.len() < HEADERS || frame[12] != 0x08 || frame[13] != 0x00 || frame[14] != 0x45 {
         return None;
     }
     let header = &frame[14..34];
-    let total = usize::from(u16::from_be_bytes([header[2], header[3]]));
+    let total = be16(header, 2) as usize;
     // UDP, not a fragment, for us, with a good header checksum.
-    if header[9] != 17 || header[6] & 0x3F != 0 || header[7] != 0 || header[16..20] != ip || checksum(header) != 0 {
+    if header[9] != 17 || header[6] & 0x3F != 0 || header[7] != 0 || !bytes_equal(header, 16, &ip) || checksum(header) != 0 {
         return None;
     }
-    let udp = frame.get(34..14 + total)?;
-    if udp.len() < 8 || u16::from_be_bytes([udp[2], udp[3]]) != port {
+    let end = 14 + total;
+    if end < 34 || end > frame.len() {
         return None;
     }
-    let len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
-    let payload = udp.get(8..len)?;
-    let peer = Peer {
-        mac: frame[6..12].try_into().ok()?,
-        ip: header[12..16].try_into().ok()?,
-        port: u16::from_be_bytes([udp[0], udp[1]]),
-    };
+    // Not named `udp`: the Lean translation would confuse it with the module.
+    let datagram = &frame[34..end];
+    if datagram.len() < 8 || be16(datagram, 2) != port {
+        return None;
+    }
+    let len = be16(datagram, 4) as usize;
+    if len < 8 || len > datagram.len() {
+        return None;
+    }
+    let payload = &datagram[8..len];
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(&frame[6..12]);
+    let mut from = [0u8; 4];
+    from.copy_from_slice(&header[12..16]);
+    let peer = Peer { mac, ip: from, port: be16(datagram, 0) };
     Some((peer, payload))
 }
 
@@ -164,5 +202,116 @@ mod tests {
         for n in [1, 2, 3, 4, 1000, 4000, 4001] {
             assert_eq!(checksum(&ff[..n]), checksum_by_chunks(&ff[..n]), "0xFF length {n}");
         }
+    }
+
+    // ---- the versions rewritten for Aeneas, kept as references ----------
+
+    fn arp_reply_ref(frame: &[u8], mac: [u8; 6], ip: [u8; 4]) -> Option<[u8; 42]> {
+        let f = frame.get(..42)?;
+        if f[12..14] != [0x08, 0x06] || f[14..22] != [0, 1, 8, 0, 6, 4, 0, 1] || f[38..42] != ip {
+            return None;
+        }
+        let mut r = [0u8; 42];
+        r[..6].copy_from_slice(&f[22..28]);
+        r[6..12].copy_from_slice(&mac);
+        r[12..22].copy_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 2]);
+        r[22..28].copy_from_slice(&mac);
+        r[28..32].copy_from_slice(&ip);
+        r[32..38].copy_from_slice(&f[22..28]);
+        r[38..42].copy_from_slice(&f[28..32]);
+        Some(r)
+    }
+
+    fn parse_ref(frame: &[u8], ip: [u8; 4], port: u16) -> Option<(Peer, &[u8])> {
+        if frame.len() < HEADERS || frame[12..14] != [0x08, 0x00] || frame[14] != 0x45 {
+            return None;
+        }
+        let header = &frame[14..34];
+        let total = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        if header[9] != 17 || header[6] & 0x3F != 0 || header[7] != 0 || header[16..20] != ip || checksum(header) != 0 {
+            return None;
+        }
+        let udp = frame.get(34..14 + total)?;
+        if udp.len() < 8 || u16::from_be_bytes([udp[2], udp[3]]) != port {
+            return None;
+        }
+        let len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+        let payload = udp.get(8..len)?;
+        let peer = Peer {
+            mac: frame[6..12].try_into().ok()?,
+            ip: header[12..16].try_into().ok()?,
+            port: u16::from_be_bytes([udp[0], udp[1]]),
+        };
+        Some((peer, payload))
+    }
+
+    struct Rng(u32);
+
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+    }
+
+    #[test]
+    fn parse_matches_the_slice_version() {
+        let mut rng = Rng(0x2545_F491);
+        let mut accepted = 0;
+        for round in 0..100_000 {
+            let mut f = [0u8; 1514];
+            let n = (rng.next() % 1473) as usize;
+            let mut payload = [0u8; 1472];
+            for b in payload[..n].iter_mut() {
+                *b = rng.next() as u8;
+            }
+            let to = Peer { mac: [4; 6], ip: [10, 0, 2, 15], port: 7777 };
+            let len = build(&mut f, A.mac, A.ip, A.port, to, &payload[..n]).unwrap();
+            // Corrupt a header byte, the lengths or the end of the frame.
+            match rng.next() % 4 {
+                0 => {
+                    let at = (rng.next() % 42) as usize;
+                    f[at] ^= 1 << (rng.next() % 8);
+                }
+                1 => {
+                    let v = (rng.next() % 1600) as u16;
+                    let at = [16usize, 38][(rng.next() % 2) as usize];
+                    f[at..at + 2].copy_from_slice(&v.to_be_bytes());
+                }
+                _ => {}
+            }
+            let cut = if round % 4 == 0 { (rng.next() as usize) % (len + 2) } else { len };
+            let frame = &f[..cut.min(1514)];
+            let (ip, port) = if round % 7 == 0 { ([10, 0, 2, 16], 7777) } else { ([10, 0, 2, 15], 7777) };
+            let got = parse(frame, ip, port);
+            accepted += usize::from(got.is_some());
+            assert_eq!(got, parse_ref(frame, ip, port), "round {round}");
+        }
+        assert!(accepted > 20_000, "{accepted}");
+    }
+
+    #[test]
+    fn arp_reply_matches_the_slice_version() {
+        let mut rng = Rng(0x1234_5678);
+        let mut answered = 0;
+        for round in 0..100_000 {
+            let mut f = [0u8; 64];
+            for b in f.iter_mut() {
+                *b = rng.next() as u8;
+            }
+            f[12..22].copy_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 1]);
+            f[38..42].copy_from_slice(&[10, 0, 2, 15]);
+            if rng.next() % 2 == 0 {
+                let at = 12 + (rng.next() % 30) as usize;
+                f[at] ^= 1 << (rng.next() % 8);
+            }
+            let len = if round % 3 == 0 { (rng.next() % 65) as usize } else { 42 + (rng.next() % 23) as usize };
+            let got = arp_reply(&f[..len], [2; 6], [10, 0, 2, 15]);
+            answered += usize::from(got.is_some());
+            assert_eq!(got, arp_reply_ref(&f[..len], [2; 6], [10, 0, 2, 15]), "round {round}");
+        }
+        assert!(answered > 10_000, "{answered}");
     }
 }

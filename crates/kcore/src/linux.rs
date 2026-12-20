@@ -31,8 +31,11 @@ pub mod errno {
 }
 
 /// `errRet`: the `rax` value for failure `e`.
+///
+/// `0 - e` modulo 2^64, written with `wrapping_sub` because Aeneas has no
+/// model of `wrapping_neg` (see `specs/aeneas/`).
 pub const fn err_ret(e: u64) -> u64 {
-    e.wrapping_neg()
+    0u64.wrapping_sub(e)
 }
 
 /// RFLAGS bits `syscall` clears: TF IF DF IOPL NT AC.
@@ -73,19 +76,36 @@ pub struct FdTable(pub [Option<Fd>; MAX_FDS]);
 impl FdTable {
     pub const EMPTY: Self = Self([None; MAX_FDS]);
 
-    /// `lowestFree`.
+    /// `lowestFree`. Index loops instead of iterator adapters so that
+    /// Aeneas translates these methods (see `specs/aeneas/`).
     pub fn insert(&mut self, fd: Fd) -> Option<usize> {
-        let i = self.0.iter().position(Option::is_none)?;
-        self.0[i] = Some(fd);
-        Some(i)
+        let mut i = 0;
+        while i < MAX_FDS {
+            if self.0[i].is_none() {
+                self.0[i] = Some(fd);
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
     }
 
     pub fn get(&self, fd: u64) -> Option<Fd> {
-        *self.0.get(usize::try_from(fd).ok()?)?
+        if fd < MAX_FDS as u64 {
+            self.0[fd as usize]
+        } else {
+            None
+        }
     }
 
     pub fn remove(&mut self, fd: u64) -> Option<Fd> {
-        self.0.get_mut(usize::try_from(fd).ok()?)?.take()
+        if fd < MAX_FDS as u64 {
+            let old = self.0[fd as usize];
+            self.0[fd as usize] = None;
+            old
+        } else {
+            None
+        }
     }
 }
 
@@ -177,8 +197,10 @@ impl Pipe {
 
     pub fn write(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(self.space());
-        for (k, &b) in data[..n].iter().enumerate() {
-            self.buf[(self.head + self.len + k) % PIPE_SIZE] = b;
+        let mut k = 0;
+        while k < n {
+            self.buf[(self.head + self.len + k) % PIPE_SIZE] = data[k];
+            k += 1;
         }
         self.len += n;
         n
@@ -186,8 +208,10 @@ impl Pipe {
 
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.len);
-        for (k, b) in out[..n].iter_mut().enumerate() {
-            *b = self.buf[(self.head + k) % PIPE_SIZE];
+        let mut k = 0;
+        while k < n {
+            out[k] = self.buf[(self.head + k) % PIPE_SIZE];
+            k += 1;
         }
         self.head = (self.head + n) % PIPE_SIZE;
         self.len -= n;
@@ -242,7 +266,9 @@ pub const fn blockable(mask: u64) -> u64 {
 /// CHLD, CONT, URG, WINCH are ignored by default. There is no job control, so
 /// the stop signals are ignored too.
 fn ignored_by_default(sig: u64) -> bool {
-    matches!(sig, 17..=23 | 28)
+    // Comparisons rather than a `matches!` on ranges: the Lean translation
+    // of a match on integer literals is slow to reason about.
+    (17 <= sig && sig <= 23) || sig == 28
 }
 
 #[derive(Debug, PartialEq)]
@@ -264,7 +290,7 @@ impl SigState {
     }
 
     pub fn valid(sig: u64) -> bool {
-        (1..=NSIG).contains(&sig)
+        1 <= sig && sig <= NSIG
     }
 
     pub fn action(&self, sig: u64) -> SigAction {
@@ -281,10 +307,13 @@ impl SigState {
     }
 
     fn ignores(&self, sig: u64) -> bool {
-        match self.action(sig).handler {
-            SIG_IGN => true,
-            SIG_DFL => ignored_by_default(sig),
-            _ => false,
+        let handler = self.action(sig).handler;
+        if handler == SIG_IGN {
+            true
+        } else if handler == SIG_DFL {
+            ignored_by_default(sig)
+        } else {
+            false
         }
     }
 
@@ -581,6 +610,124 @@ mod tests {
         assert_eq!(text(word(15), 16), &[0x5A; 16]);
         assert_eq!([word(16), word(17)], [0, 0]);
         assert!(build_stack(&[&[0; 300]], &[], aux, top, &mut out).is_none());
+    }
+
+    // ---- the versions rewritten for Aeneas, kept as references ----------
+
+    fn insert_by_position(t: &mut FdTable, fd: Fd) -> Option<usize> {
+        let i = t.0.iter().position(Option::is_none)?;
+        t.0[i] = Some(fd);
+        Some(i)
+    }
+
+    fn get_by_try_from(t: &FdTable, fd: u64) -> Option<Fd> {
+        *t.0.get(usize::try_from(fd).ok()?)?
+    }
+
+    fn remove_by_try_from(t: &mut FdTable, fd: u64) -> Option<Fd> {
+        t.0.get_mut(usize::try_from(fd).ok()?)?.take()
+    }
+
+    #[test]
+    fn rewritten_abi_helpers_match_the_iterator_versions() {
+        for e in [0, 1, 2, errno::EFAULT, 4095, 4096, u64::MAX / 2, u64::MAX - 1, u64::MAX] {
+            assert_eq!(err_ret(e), e.wrapping_neg(), "err_ret {e}");
+        }
+        for sig in [0, 1, 2, 63, 64, 65, 1000, u64::MAX] {
+            assert_eq!(SigState::valid(sig), (1..=NSIG).contains(&sig), "valid {sig}");
+        }
+        for sig in 0..=NSIG + 1 {
+            assert_eq!(ignored_by_default(sig), matches!(sig, 17..=23 | 28), "default {sig}");
+        }
+        let mut s = SigState::new();
+        for (sig, handler) in [(10, SIG_IGN), (11, 0x1000), (17, 0x1000), (18, SIG_IGN)] {
+            assert!(s.set_action(sig, SigAction { handler, ..SigAction::default() }));
+        }
+        for sig in 1..=NSIG {
+            let by_match = match s.action(sig).handler {
+                SIG_IGN => true,
+                SIG_DFL => matches!(sig, 17..=23 | 28),
+                _ => false,
+            };
+            assert_eq!(s.ignores(sig), by_match, "ignores {sig}");
+        }
+        // Every set of occupied slots; a sample of them for get and remove.
+        let fd = |file| Fd { file, cloexec: file % 2 == 0 };
+        for mask in 0u32..(1 << MAX_FDS) {
+            let mut table = FdTable::EMPTY;
+            for i in 0..MAX_FDS {
+                if mask & (1 << i) != 0 {
+                    table.0[i] = Some(fd(i));
+                }
+            }
+            let (mut a, mut b) = (table, table);
+            assert_eq!(a.insert(fd(99)), insert_by_position(&mut b, fd(99)));
+            assert_eq!(a.0, b.0);
+            if mask % 97 == 0 {
+                for probe in [0, 1, 7, 15, 16, 17, u64::MAX] {
+                    assert_eq!(table.get(probe), get_by_try_from(&table, probe));
+                    let (mut a, mut b) = (table, table);
+                    assert_eq!(a.remove(probe), remove_by_try_from(&mut b, probe));
+                    assert_eq!(a.0, b.0);
+                }
+            }
+        }
+    }
+
+    /// The enumerate-based pipe that the index loops replaced.
+    struct RefPipe(Pipe);
+
+    impl RefPipe {
+        fn write(&mut self, data: &[u8]) -> usize {
+            let p = &mut self.0;
+            let n = data.len().min(p.space());
+            for (k, &b) in data[..n].iter().enumerate() {
+                p.buf[(p.head + p.len + k) % PIPE_SIZE] = b;
+            }
+            p.len += n;
+            n
+        }
+
+        fn read(&mut self, out: &mut [u8]) -> usize {
+            let p = &mut self.0;
+            let n = out.len().min(p.len);
+            for (k, b) in out[..n].iter_mut().enumerate() {
+                *b = p.buf[(p.head + k) % PIPE_SIZE];
+            }
+            p.head = (p.head + n) % PIPE_SIZE;
+            p.len -= n;
+            n
+        }
+    }
+
+    #[test]
+    fn rewritten_pipe_matches_the_enumerate_version() {
+        let mut p = Pipe::new();
+        let mut r = RefPipe(Pipe::new());
+        let mut x = 0x2545_F491u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let mut data = [0u8; 5000];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i * 7 + 3) as u8;
+        }
+        for _ in 0..2000 {
+            let n = next() as usize % 5000;
+            let start = next() as usize % (5000 - n + 1);
+            if next() % 2 == 0 {
+                assert_eq!(p.write(&data[start..start + n]), r.write(&data[start..start + n]));
+            } else {
+                let (mut a, mut b) = ([0u8; 5000], [0u8; 5000]);
+                assert_eq!(p.read(&mut a[..n]), r.read(&mut b[..n]));
+                assert_eq!(a, b);
+            }
+            assert_eq!((p.head, p.len), (r.0.head, r.0.len));
+            assert_eq!(p.buf, r.0.buf);
+        }
     }
 
     #[test]
