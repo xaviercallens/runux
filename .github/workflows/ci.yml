@@ -105,6 +105,8 @@ jobs:
             --profile minimal -c rustc-dev -c llvm-tools -c rust-src
       - name: The committed translation of kcore::udp::checksum is current
         run: scripts/aeneas/translate_checksum.sh --check
+      - name: The committed translation of kcore::int8 is current
+        run: scripts/aeneas/translate_int8.sh --check
       - name: Build the proofs about the translation (warnings, including sorry, fail)
         working-directory: specs/aeneas
         run: |
