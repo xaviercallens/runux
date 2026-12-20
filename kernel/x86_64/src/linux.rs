@@ -470,7 +470,17 @@ pub fn user_trap(f: &mut TrapFrame) -> bool {
 /// so the two CR3 loads of the full path, most of the cost of such a call,
 /// are skipped. None, with nothing changed, when seccomp or a signal has work
 /// to do or the return is not plain: the full path then handles the call.
+/// Every other call pays only the first comparison.
+#[inline(always)]
 fn fast_call(f: &mut TrapFrame) -> Option<bool> {
+    if !matches!(f.rax, 39 | 110 | 102 | 104 | 107 | 108) {
+        return None;
+    }
+    fast_value(f)
+}
+
+#[inline(never)]
+fn fast_value(f: &mut TrapFrame) -> Option<bool> {
     let pid = sched::current_id();
     if !seccomp::disabled(pid) {
         return None;
@@ -483,8 +493,7 @@ fn fast_call(f: &mut TrapFrame) -> Option<bool> {
     f.rax = match f.rax {
         39 => pid as u64,
         110 => parent.unwrap_or(0) as u64,
-        102 | 104 | 107 | 108 => 0,
-        _ => return None,
+        _ => 0, // 102, 104, 107, 108: one user, root
     };
     SYSCALLS.fetch_add(1, Ordering::Relaxed);
     Some(abi::sysret_ok(LINUX_BASE, USER_TOP, f.rip, f.rcx, f.rflags, f.r11))
