@@ -1,7 +1,7 @@
-# RunuX capability scorecard: 96.0% (48/50)
+# RunuX capability scorecard: 100.0% (50/50)
 
-- Environment: `gce`
-- Generated: 2026-12-19T19:11:06+00:00
+- Environment: `uefi`
+- Generated: 2026-12-19T23:17:33+00:00
 - Test run completed: yes
 - Target: 60% -> **MEETS** target
 
@@ -54,6 +54,6 @@
 | C45 | fork_copy_on_write | PASS | fork (Linux: kernel/fork.c) |
 | C46 | signals | PASS | Signals (Linux: kernel/signal.c) |
 | C47 | smp_secondary_cpu | PASS | SMP bring-up (Linux: arch/x86/kernel/smpboot.c) |
-| C48 | virtio_block_io | FAIL | Block I/O (Linux: drivers/block/virtio_blk.c) |
-| C49 | virtio_net_io | FAIL | Networking (Linux: drivers/net/virtio_net.c) |
+| C48 | virtio_block_io | PASS | Block I/O (Linux: drivers/block/virtio_blk.c) |
+| C49 | virtio_net_io | PASS | Networking (Linux: drivers/net/virtio_net.c) |
 | C50 | acpi_table_parsing | PASS | ACPI (Linux: drivers/acpi) |

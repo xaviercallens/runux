@@ -28,7 +28,7 @@ def main() -> int:
     ap.add_argument("--log", required=True)
     ap.add_argument("--env", default="local")
     ap.add_argument("--md")
-    ap.add_argument("--max-degradation", type=float, default=20.0)
+    ap.add_argument("--max-degradation", type=float, default=10.0)
     args = ap.parse_args()
 
     text = pathlib.Path(args.log).read_text(errors="replace")
@@ -38,7 +38,7 @@ def main() -> int:
     out = [
         f"# Rust vs C, like for like ({args.env})",
         "",
-        "Median cycles per operation, 31 samples; brackets give the ~95% interval of the median.",
+        "Median cycles per operation, 201 short samples; brackets give the ~95% interval of the median.",
         "Positive difference means Rust is slower.",
         "",
         "| Operation | C (gcc -O2) | RunuX Rust | Difference | Within limit |",

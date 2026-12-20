@@ -196,7 +196,10 @@ __attribute__((noinline)) uint64_t c_queue_round(uint64_t n)
 #define HUGE_PAGE (1ULL << 7)
 #define ADDR_MASK 0x000FFFFFFFFFF000ULL
 
-static volatile uint64_t *walk(uint64_t virt)
+/* Same placement as the Rust paging path: one page-aligned block (linker.ld). */
+#define HOT_PAGING __attribute__((section(".text.hot.c_paging")))
+
+HOT_PAGING static volatile uint64_t *walk(uint64_t virt)
 {
     uint64_t cr3;
     __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
@@ -215,7 +218,7 @@ static void invlpg(uint64_t virt)
     __asm__ volatile("invlpg (%0)" ::"r"(virt) : "memory");
 }
 
-__attribute__((noinline)) static int map_page(uint64_t virt, uint64_t phys)
+HOT_PAGING __attribute__((noinline)) static int map_page(uint64_t virt, uint64_t phys)
 {
     volatile uint64_t *slot = walk(virt);
     if (!slot || (*slot & PRESENT))
@@ -225,7 +228,7 @@ __attribute__((noinline)) static int map_page(uint64_t virt, uint64_t phys)
     return 1;
 }
 
-__attribute__((noinline)) static int unmap_page(uint64_t virt)
+HOT_PAGING __attribute__((noinline)) static int unmap_page(uint64_t virt)
 {
     volatile uint64_t *slot = walk(virt);
     if (!slot || !(*slot & PRESENT))
@@ -235,7 +238,7 @@ __attribute__((noinline)) static int unmap_page(uint64_t virt)
     return 1;
 }
 
-__attribute__((noinline)) uint64_t c_paging_round(uint64_t n, uint64_t virt, uint64_t phys)
+HOT_PAGING __attribute__((noinline)) uint64_t c_paging_round(uint64_t n, uint64_t virt, uint64_t phys)
 {
     uint64_t ok = 0;
     for (uint64_t k = 0; k < n; k++) {

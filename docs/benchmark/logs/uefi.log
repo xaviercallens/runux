@@ -1,7 +1,6 @@
 rom: file kvmvapic.bin        : error Failed to open file “kvmvapic.bin”: No such file or directory
-[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: failed to load Boot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0): Not Found
-BdsDxe: loading Boot0003 "UEFI Misc Device 2" from PciRoot(0x0)/Pci(0x3,0x0)
-BdsDxe: starting Boot0003 "UEFI Misc Device 2" from PciRoot(0x0)/Pci(0x3,0x0)
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: loading Boot0002 "UEFI QEMU QEMU HARDDISK " from PciRoot(0x0)/Pci(0x1,0x0)/Scsi(0x1,0x0)
+BdsDxe: starting Boot0002 "UEFI QEMU QEMU HARDDISK " from PciRoot(0x0)/Pci(0x1,0x0)/Scsi(0x1,0x0)
 WARNING: no console will be available to OS
 error: no suitable video mode found.
 [INFO] RunuX x86_64 kernel: long mode, Multiboot2 handoff
@@ -46,55 +45,96 @@ WARNING: no console will be available to OS
 [CAP] C38 PASS ramfs_directories
 [CAP] C39 PASS file_descriptor_table
 [CAP] C40 PASS user_mode_ring3
-[INFO] pid 1 killed: bad return rip=0x40000667 rsp=0x800000000000
+[INFO] pid 1 killed: bad return rip=0x40000677 rsp=0x800000000000
 [CAP] C41 PASS user_syscall_path
-[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000054f addr=0x155300
-[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000055f addr=0x18afb0
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000557 addr=0x18afb0
 [CAP] C42 PASS user_memory_protection
-[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000724 addr=0x40000000
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000741 addr=0x40000000
 [INFO] pid 1 killed: vector=14 error=0x15 rip=0x40002010 addr=0x40002010
 [CAP] C43 PASS elf_loader
-[INFO] pid 3 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
-[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000053b addr=0x0
-[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000714 addr=0x0
-[INFO] pid 1 killed: vector=13 error=0x0 rip=0x4000070e addr=0x0
-[INFO] pid 1 killed: vector=0 error=0x0 rip=0x40000740 addr=0x0
-[INFO] pid 1 killed: vector=6 error=0x0 rip=0x40000730 addr=0x0
-[INFO] pid 1 killed: vector=13 error=0x1a rip=0x40000747 addr=0x0
-[INFO] pid 1 killed: vector=13 error=0x102 rip=0x40000534 addr=0x0
-[INFO] pid 1 killed: vector=14 error=0x6 rip=0x4000047a addr=0x7fffbf90
+[INFO] pid 3 killed: vector=14 error=0x7 rip=0x40000557 addr=0x18afb0
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000054b addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000731 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x4000072b addr=0x0
+[INFO] pid 1 killed: vector=0 error=0x0 rip=0x4000075d addr=0x0
+[INFO] pid 1 killed: vector=6 error=0x0 rip=0x4000074d addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x1a rip=0x40000764 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x102 rip=0x40000544 addr=0x0
+[INFO] pid 1 killed: vector=14 error=0x6 rip=0x4000048a addr=0x7fffbf90
 [CAP] C44 PASS user_fault_isolation
 [CAP] C45 PASS fork_copy_on_write
-[INFO] pid 1 killed: bad return rip=0x117780 rsp=0x40002220
-[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000a60 addr=0x0
+[INFO] pid 1 killed: bad return rip=0x11a840 rsp=0x40002220
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000a80 addr=0x0
 [INFO] pid 1 killed: bad return rip=0x800000000000 rsp=0x40002220
 [CAP] C46 PASS signals
 [INFO] smp console cpu=1 line=0 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=1 abcdefghijklmnopqrstuvwxyz
-[INFO] smp console cpu=1 line=2 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=0 line=0 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=0 line=1 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=0 line=2 abcdefghijklmnopqrstuvwxyz
-[INFO] smp console cpu=0 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=1 line=2 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=3 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=4 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=3 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=0 line=4 abcdefghijklmnopqrstuvwxyz
-[INFO] smp console cpu=0 line=5 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=5 abcdefghijklmnopqrstuvwxyz
-[INFO] smp: cpus=2 count=200000 handovers=3216
+[INFO] smp console cpu=0 line=5 abcdefghijklmnopqrstuvwxyz
+[INFO] smp: cpus=2 count=200000 handovers=8718
 [CAP] C47 PASS smp_secondary_cpu
-[INFO] virtio-blk: capacity=2048 queued=2 requests=65600 free=8/8
+[PCI] virtio 00:02.0 device=1000 rev=0 bar0=0x6141 caps: 0x11/0 0x09/5 0x09/2 0x09/4 0x09/3 0x09/1
+[PCI] virtio 00:03.0 device=1000 rev=0 bar0=0x6121 caps: 0x11/0
+[PCI] virtio 00:04.0 device=1001 rev=0 bar0=0x6001 caps: 0x11/0 0x09/5 0x09/2 0x09/4 0x09/3 0x09/1
+[PCI] virtio 00:01.0 device=1004 rev=0 bar0=0x60c1 caps: 0x11/0
+[INFO] virtio-blk: capacity=2048 queued=Ok(2) requests=65600 free=8/8
+[INFO] virtio-scsi: read-only capacity=131072 vendor="QEMU    " gpt_entries_crc=0xce4fe037 match=true requests=65600
 [CAP] C48 PASS virtio_block_io
-[INFO] virtio-net: mac=[52, 54, 00, 12, 34, 56] 12 ARP replies from 10.0.2.2
+[INFO] virtio-net: modern mac=[52, 54, 00, 12, 34, 56] offered [10, 0, 2, 15], 12 ARP replies from [10, 0, 2, 2]
+[INFO] virtio-net: legacy mac=[52, 54, 00, 12, 34, 57] offered [10, 0, 2, 15], 12 ARP replies from [10, 0, 2, 2]
 [CAP] C49 PASS virtio_net_io
 [INFO] acpi: cpus=[0, 1] lapic=0xfee00000 qemu_cpus=Some(2)
 [CAP] C50 PASS acpi_table_parsing
 [SUMMARY] total=50 passed=50 failed=0
 [INFO] bench cpu: QEMU Virtual CPU version 2.5+
-[BENCH] frame_alloc_free c=37955524 c_lo=37886652 c_hi=38755964 rust=26674770 rust_lo=26487920 rust_hi=26982900
-[BENCH] heap_8alloc_8free c=10265132 c_lo=10215270 c_hi=10284646 rust=6437312 rust_lo=6416746 rust_hi=6493984
-[BENCH] queue_2push_2pop c=772242 c_lo=738012 c_hi=775754 rust=1114482 rust_lo=1113000 rust_hi=1154074
-[BENCH] page_map_unmap c=9408274 c_lo=9357392 c_hi=9573026 rust=9107886 rust_lo=9062042 rust_hi=9157694
-[BENCH] mem_read_64k c=170551750 c_lo=169880812 c_hi=172168750 rust=114680312 rust_lo=112702375 rust_hi=115188687
-[BENCH] spinlock_lock_unlock c=252440 c_lo=252074 c_hi=252544 rust=256434 rust_lo=256146 rust_hi=256514
+[BENCH] frame_alloc_free c=38645476 c_lo=38241448 c_hi=38977992 rust=26721826 rust_lo=26412220 rust_hi=27182760
+[BENCH] heap_8alloc_8free c=4911070 c_lo=4861488 c_hi=4995532 rust=6028662 rust_lo=6018560 rust_hi=6108072
+[BENCH] queue_2push_2pop c=772728 c_lo=771452 c_hi=782438 rust=793234 rust_lo=783390 rust_hi=830612
+[BENCH] page_map_unmap c=8322162 c_lo=8268154 c_hi=8518226 rust=8967440 rust_lo=8960948 rust_hi=9025450
+[BENCH] mem_read_64k c=172478062 c_lo=171869562 c_hi=174049062 rust=114700250 rust_lo=114397125 rust_hi=116347687
+[BENCH] spinlock_lock_unlock c=252380 c_lo=251958 c_hi=252784 rust=510592 rust_lo=471946 rust_hi=520042
+[LINUX] PASS msrs
+[LINUX] PASS address_space
+lx: pipe round trip ns 278430
+[INFO] linux pid 2 signal 11: vector=14 rip=0x401bc0
+[INFO] linux pid 2 signal 11: vector=14 rip=0x401bc8
+lx: null syscall ns 29662
+lx: checks 83, failed 0
+[LINUX] PASS program_checks
+[INFO] linux pid 1 signal 11: vector=14 rip=0x40645e
+[INFO] linux pid 1 signal 11: vector=14 rip=0x40688a
+[INFO] linux pid 1 killed: bad return rip=0x8000000000000000 rsp=0x7ffffe78
+[INFO] linux pid 1 killed: bad return rip=0x100000 rsp=0x7ffffe68
+[INFO] linux pid 1 signal 11: vector=13 rip=0x406913
+[LINUX] PASS hostile_programs
+[INFO] linux pid 1 signal 8: vector=0 rip=0x40689b
+[INFO] linux pid 1 signal 4: vector=6 rip=0x406377
+[INFO] linux pid 1 signal 5: vector=13 rip=0x406472
+[INFO] linux pid 1 signal 11: vector=13 rip=0x406492
+[INFO] linux pid 1 signal 11: vector=13 rip=0x4064b2
+[INFO] linux pid 1 signal 11: vector=14 rip=0x4064d2
+[LINUX] PASS faults
+[LINUX] PASS refusals
+[INFO] linux pid 2 signal 11: vector=14 rip=0x4078c9
+[INFO] linux pid 2 signal 11: vector=14 rip=0x4077f1
+lx: limit checks 104, failed 0
+[LINUX] PASS limits
+[INFO] linux pid 1 signal 11: vector=14 rip=0x4012b1
+[LINUX] PASS out_of_memory
+[LINUX] PASS filesystem_full
+[LINUX] passed=9 of 9
+[ERRORS] PASS loaders
+[ERRORS] PASS forks
+[ERRORS] PASS virtio_refusals
+[ERRORS] PASS virtio_without_memory
+[ERRORS] passed=4 of 4 skipped=0
 [SUCCESS] RunuX x86_64 kernel finished its test run

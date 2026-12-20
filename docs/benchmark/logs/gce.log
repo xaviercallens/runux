@@ -51,57 +51,95 @@ WARNING: no console will be available to OS
 [CAP] C38 PASS ramfs_directories
 [CAP] C39 PASS file_descriptor_table
 [CAP] C40 PASS user_mode_ring3
-[INFO] pid 1 killed: bad return rip=0x40000667 rsp=0x800000000000
+[INFO] pid 1 killed: bad return rip=0x40000677 rsp=0x800000000000
 [CAP] C41 PASS user_syscall_path
-[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000054f addr=0x155300
-[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000055f addr=0x18afb0
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000557 addr=0x18afb0
 [CAP] C42 PASS user_memory_protection
-[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000724 addr=0x40000000
+[INFO] pid 1 killed: vector=14 error=0x7 rip=0x40000741 addr=0x40000000
 [INFO] pid 1 killed: vector=14 error=0x15 rip=0x40002010 addr=0x40002010
 [CAP] C43 PASS elf_loader
-[INFO] pid 3 killed: vector=14 error=0x7 rip=0x40000547 addr=0x155300
-[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000053b addr=0x0
-[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000714 addr=0x0
-[INFO] pid 1 killed: vector=13 error=0x0 rip=0x4000070e addr=0x0
-[INFO] pid 1 killed: vector=0 error=0x0 rip=0x40000740 addr=0x0
-[INFO] pid 1 killed: vector=6 error=0x0 rip=0x40000730 addr=0x0
-[INFO] pid 1 killed: vector=13 error=0x1a rip=0x40000747 addr=0x0
-[INFO] pid 1 killed: vector=13 error=0x102 rip=0x40000534 addr=0x0
-[INFO] pid 1 killed: vector=14 error=0x6 rip=0x4000047a addr=0x7fffbf90
+[INFO] pid 3 killed: vector=14 error=0x7 rip=0x40000557 addr=0x18afb0
+[INFO] pid 1 killed: vector=14 error=0x5 rip=0x4000054b addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000731 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x4000072b addr=0x0
+[INFO] pid 1 killed: vector=0 error=0x0 rip=0x4000075d addr=0x0
+[INFO] pid 1 killed: vector=6 error=0x0 rip=0x4000074d addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x1a rip=0x40000764 addr=0x0
+[INFO] pid 1 killed: vector=13 error=0x102 rip=0x40000544 addr=0x0
+[INFO] pid 1 killed: vector=14 error=0x6 rip=0x4000048a addr=0x7fffbf90
 [CAP] C44 PASS user_fault_isolation
 [CAP] C45 PASS fork_copy_on_write
-[INFO] pid 1 killed: bad return rip=0x117780 rsp=0x40002220
-[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000a60 addr=0x0
+[INFO] pid 1 killed: bad return rip=0x11a840 rsp=0x40002220
+[INFO] pid 1 killed: vector=13 error=0x0 rip=0x40000a80 addr=0x0
 [INFO] pid 1 killed: bad return rip=0x800000000000 rsp=0x40002220
 [CAP] C46 PASS signals
-[INFO] smp console cpu=0 line=0 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=0 abcdefghijklmnopqrstuvwxyz
-[INFO] smp console cpu=0 line=1 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=0 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=1 abcdefghijklmnopqrstuvwxyz
-[INFO] smp console cpu=0 line=2 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=1 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=2 abcdefghijklmnopqrstuvwxyz
-[INFO] smp console cpu=0 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=2 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=3 abcdefghijklmnopqrstuvwxyz
-[INFO] smp console cpu=0 line=4 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=4 abcdefghijklmnopqrstuvwxyz
-[INFO] smp console cpu=0 line=5 abcdefghijklmnopqrstuvwxyz
 [INFO] smp console cpu=1 line=5 abcdefghijklmnopqrstuvwxyz
-[INFO] smp: cpus=2 count=200000 handovers=64196
+[INFO] smp console cpu=0 line=3 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=4 abcdefghijklmnopqrstuvwxyz
+[INFO] smp console cpu=0 line=5 abcdefghijklmnopqrstuvwxyz
+[INFO] smp: cpus=2 count=200000 handovers=70041
 [CAP] C47 PASS smp_secondary_cpu
-[INFO] virtio-blk: no test disk found
-[CAP] C48 FAIL virtio_block_io
-[INFO] virtio-net: NoModernInterface
-[INFO] virtio-net: no usable device
-[CAP] C49 FAIL virtio_net_io
+[PCI] virtio 00:04.0 device=1000 rev=0 bar0=0xc001 caps: 0x11/0
+[PCI] virtio 00:05.0 device=1002 rev=0 bar0=0xc0a1 caps:
+[PCI] virtio 00:03.0 device=1004 rev=0 bar0=0xc041 caps: 0x11/0
+[PCI] virtio 00:06.0 device=1005 rev=0 bar0=0xc081 caps: 0x11/0
+[INFO] virtio-scsi: read-only capacity=2097152 vendor="Google  " gpt_entries_crc=0x97d533dc match=true requests=65600
+[CAP] C48 PASS virtio_block_io
+[INFO] virtio-net: legacy mac=[42, 01, 0a, 80, 0f, d6] offered [10, 128, 15, 214], 12 ARP replies from [10, 128, 0, 1]
+[CAP] C49 PASS virtio_net_io
 [INFO] acpi: cpus=[0, 1] lapic=0xfee00000 qemu_cpus=Some(2)
 [CAP] C50 PASS acpi_table_parsing
-[SUMMARY] total=50 passed=48 failed=2
+[SUMMARY] total=50 passed=50 failed=0
 [INFO] bench cpu: Intel(R) Xeon(R) CPU @ 2.20GHz
-[BENCH] frame_alloc_free c=1185214 c_lo=1181076 c_hi=1189955 rust=893699 rust_lo=893398 rust_hi=897037
-[BENCH] heap_8alloc_8free c=157507 c_lo=156845 c_hi=159292 rust=173639 rust_lo=171824 rust_hi=174386
-[BENCH] queue_2push_2pop c=25704 c_lo=24829 c_hi=26782 rust=29198 rust_lo=29117 rust_hi=29293
-[BENCH] page_map_unmap c=672007 c_lo=668007 c_hi=673062 rust=662431 rust_lo=656806 rust_hi=663629
-[BENCH] mem_read_64k c=13110500 c_lo=12956078 c_hi=13129750 rust=8996000 rust_lo=8995484 rust_hi=9103437
-[BENCH] spinlock_lock_unlock c=46805 c_lo=46795 c_hi=46825 rust=46232 rust_lo=46227 rust_hi=46233
+[BENCH] frame_alloc_free c=1191951 c_lo=1188532 c_hi=1203314 rust=901495 rust_lo=899209 rust_hi=913091
+[BENCH] heap_8alloc_8free c=157785 c_lo=157003 c_hi=158424 rust=198907 rust_lo=196780 rust_hi=202337
+[BENCH] queue_2push_2pop c=26507 c_lo=25123 c_hi=27698 rust=29045 rust_lo=28993 rust_hi=29163
+[BENCH] page_map_unmap c=672485 c_lo=669791 c_hi=673812 rust=667862 rust_lo=666795 rust_hi=669928
+[BENCH] mem_read_64k c=13132265 c_lo=13022046 c_hi=13176265 rust=9032828 rust_lo=9001109 rust_hi=9192625
+[BENCH] spinlock_lock_unlock c=46825 c_lo=46808 c_hi=48096 rust=46303 rust_lo=46291 rust_hi=46326
+[LINUX] PASS msrs
+[LINUX] PASS address_space
+lx: pipe round trip ns 3348
+[INFO] linux pid 2 signal 11: vector=14 rip=0x401bc0
+[INFO] linux pid 2 signal 11: vector=14 rip=0x401bc8
+lx: null syscall ns 571
+lx: checks 83, failed 0
+[LINUX] PASS program_checks
+[INFO] linux pid 1 signal 11: vector=14 rip=0x40645e
+[INFO] linux pid 1 signal 11: vector=14 rip=0x40688a
+[INFO] linux pid 1 killed: bad return rip=0x8000000000000000 rsp=0x7ffffe78
+[INFO] linux pid 1 killed: bad return rip=0x100000 rsp=0x7ffffe68
+[INFO] linux pid 1 signal 11: vector=13 rip=0x406913
+[LINUX] PASS hostile_programs
+[INFO] linux pid 1 signal 8: vector=0 rip=0x40689b
+[INFO] linux pid 1 signal 4: vector=6 rip=0x406377
+[INFO] linux pid 1 signal 5: vector=13 rip=0x406472
+[INFO] linux pid 1 signal 11: vector=13 rip=0x406492
+[INFO] linux pid 1 signal 11: vector=13 rip=0x4064b2
+[INFO] linux pid 1 signal 11: vector=14 rip=0x4064d2
+[LINUX] PASS faults
+[LINUX] PASS refusals
+[INFO] linux pid 2 signal 11: vector=14 rip=0x4078c9
+[INFO] linux pid 2 signal 11: vector=14 rip=0x4077f1
+lx: limit checks 104, failed 0
+[LINUX] PASS limits
+[INFO] linux pid 1 signal 11: vector=14 rip=0x4012b1
+[LINUX] PASS out_of_memory
+[LINUX] PASS filesystem_full
+[LINUX] passed=9 of 9
+[ERRORS] PASS loaders
+[ERRORS] PASS forks
+[ERRORS] PASS virtio_refusals
+[ERRORS] PASS virtio_without_memory
+[ERRORS] passed=4 of 4 skipped=0
 [SUCCESS] RunuX x86_64 kernel finished its test run
 

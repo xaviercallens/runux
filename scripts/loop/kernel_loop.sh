@@ -7,7 +7,7 @@
 #   4. kernel on GCE (optional)  small VM, serial console       -> target/bench/gce.log
 #   5. score every log against the capability benchmark (docs/BENCHMARK.md)
 #   6. Rust vs C timing gate on the hardware runs (docs/PERFORMANCE.md)
-#   7. line coverage gate, 90%, of host and booted tests (docs/COVERAGE.md);
+#   7. line coverage gate, 95%, of host and booted tests (docs/COVERAGE.md);
 #      it boots under instruction tracing and takes about ten minutes
 #
 # The loop passes when the primary environment (GCE if run, else UEFI QEMU)
@@ -133,16 +133,40 @@ step "6. Rust vs C performance (hardware runs only; emulated timings are meaning
 for env in kvm gce; do
     fresh "$BENCH_DIR/$env.log" || continue
     if python3 scripts/bench/perf.py --log "$BENCH_DIR/$env.log" --env "$env" \
-        --md "$SCORE_DIR/perf-$env.md" > /dev/null; then
-        echo "$env: PASS (every operation within 20% of C)"
+        --md "$SCORE_DIR/perf-$env.md" --max-degradation "${MAX_DEG:-5}" > /dev/null; then
+        echo "$env: PASS (every operation within ${MAX_DEG:-5}% of C)"
     else
         echo "$env: FAIL (see docs/benchmark/perf-$env.md)"
         STATUS=1
     fi
 done
 
-step "7. line coverage gate (90%)"
-if OVMF_CODE="$OVMF_CODE" scripts/bench/coverage.sh --min 90 > "$BENCH_DIR/coverage.log" 2>&1; then
+if [ -w /dev/kvm ]; then
+    step "6a. lmbench-style rows under KVM (correctness of each operation)"
+    if RUNUX_CMDLINE=lmbench QEMU_EXTRA_ARGS="-enable-kvm -cpu host" SERIAL_OUT="$BENCH_DIR/lmbench.log" \
+        bash scripts/x86_64_boot_test.sh --timeout 600 > "$BENCH_DIR/lmbench-build.log" 2>&1 &&
+        python3 scripts/bench/lmbench_check.py "$BENCH_DIR/lmbench.log"; then
+        echo "lmbench-style rows: PASS"
+    else
+        echo "lmbench-style rows: FAIL (see $BENCH_DIR/lmbench.log)"
+        STATUS=1
+    fi
+fi
+
+step "6b. boot conformance (docs/LOOP.md)"
+CONF_LOGS=()
+for env in bios kvm uefi gce; do
+    fresh "$BENCH_DIR/$env.log" && CONF_LOGS+=("$BENCH_DIR/$env.log")
+done
+if [ "${#CONF_LOGS[@]}" -gt 0 ] && python3 scripts/bench/boot_conformance.py "${CONF_LOGS[@]}"; then
+    echo "boot conformance: PASS"
+else
+    echo "boot conformance: FAIL"
+    STATUS=1
+fi
+
+step "7. line coverage gate (95%)"
+if OVMF_CODE="$OVMF_CODE" scripts/bench/coverage.sh --min 95 > "$BENCH_DIR/coverage.log" 2>&1; then
     echo "coverage: PASS ($(grep '^line coverage:' "$BENCH_DIR/coverage.log"))"
 else
     echo "coverage: FAIL (see $BENCH_DIR/coverage.log)"

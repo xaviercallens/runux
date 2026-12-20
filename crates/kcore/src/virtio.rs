@@ -4,8 +4,34 @@
 
 /// Status byte, request types and sizes of virtio-blk.
 pub const SECTOR: usize = 512;
-/// virtio-net header length once `VIRTIO_F_VERSION_1` is negotiated.
-pub const NET_HDR: usize = 12;
+/// `netHdr`: virtio-net header length. Modern (`VIRTIO_F_VERSION_1`) has a
+/// `num_buffers` field that a legacy header without mergeable buffers lacks.
+pub const fn net_hdr(modern: bool) -> usize {
+    if modern { 12 } else { 10 }
+}
+
+/// Where the rings lie in a queue of `q` entries, as byte offsets from a
+/// page-aligned base (`VirtioLegacy.lean`). A legacy device computes these
+/// itself from the frame number; a modern one is told the three addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueLayout {
+    pub avail: usize,
+    pub used: usize,
+    pub pages: usize,
+}
+
+pub fn queue_layout(q: u16) -> QueueLayout {
+    let q = usize::from(q);
+    let avail = 16 * q;
+    let used = (avail + 6 + 2 * q).next_multiple_of(4096);
+    QueueLayout { avail, used, pages: (used + 6 + 8 * q).div_ceil(4096) }
+}
+
+/// `sizeOk`: the device's queue size is usable by a driver needing `mine`
+/// descriptors.
+pub fn queue_size_ok(mine: u16, q: u16) -> bool {
+    mine <= q && q.is_power_of_two()
+}
 
 /// `pending`: new ring entries, by 16-bit wrapping subtraction.
 pub fn pending(idx: u16, last: u16) -> u16 {
@@ -19,9 +45,10 @@ pub fn blk_in_range(capacity: u64, sector: u64, count: u64) -> bool {
 
 /// `rxPayload`: frame length of a received buffer. `used_len` comes from the
 /// device and is refused when shorter than the header or longer than the buffer.
-pub fn rx_payload(buf_size: usize, used_len: u32) -> Option<usize> {
+pub fn rx_payload(modern: bool, buf_size: usize, used_len: u32) -> Option<usize> {
     let used = used_len as usize;
-    (NET_HDR <= used && used <= buf_size).then(|| used - NET_HDR)
+    let header = net_hdr(modern);
+    (header <= used && used <= buf_size).then(|| used - header)
 }
 
 const FREE: u16 = u16::MAX;
@@ -189,10 +216,27 @@ mod tests {
 
     #[test]
     fn received_length_is_not_trusted() {
-        assert_eq!(rx_payload(2048, 54), Some(42));
-        assert_eq!(rx_payload(2048, 12), Some(0));
-        assert_eq!(rx_payload(2048, 11), None);
-        assert_eq!(rx_payload(2048, 2049), None);
+        assert_eq!(rx_payload(true, 2048, 54), Some(42));
+        assert_eq!(rx_payload(true, 2048, 12), Some(0));
+        assert_eq!(rx_payload(true, 2048, 11), None);
+        assert_eq!(rx_payload(true, 2048, 2049), None);
+        assert_eq!(rx_payload(false, 2048, 52), Some(42));
+        assert_eq!(rx_payload(false, 2048, 9), None);
+    }
+
+    #[test]
+    fn queue_rings_do_not_overlap_and_used_starts_a_page() {
+        assert_eq!(queue_layout(8), QueueLayout { avail: 128, used: 4096, pages: 2 });
+        assert_eq!(queue_layout(256), QueueLayout { avail: 4096, used: 8192, pages: 3 });
+        for shift in 0..=15 {
+            let q = 1u16 << shift;
+            let l = queue_layout(q);
+            let q = usize::from(q);
+            assert!(16 * q <= l.avail && l.avail + 6 + 2 * q <= l.used);
+            assert!(l.used % 4096 == 0 && l.used + 6 + 8 * q <= l.pages * 4096);
+        }
+        assert!(queue_size_ok(8, 8) && queue_size_ok(8, 4096));
+        assert!(!queue_size_ok(8, 4) && !queue_size_ok(8, 0) && !queue_size_ok(8, 24));
     }
 
     #[test]

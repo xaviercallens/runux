@@ -4,6 +4,7 @@
 // the boot.
 use crate::uspace::{self, LoadError};
 use crate::tests_linux::program;
+use crate::virtio_scsi::Scsi;
 use crate::{frames, process, virtio};
 use driver_pci_core::PciAddress;
 
@@ -116,26 +117,29 @@ fn block_address() -> Option<PciAddress> {
     virtio::find_map(virtio::BLOCK_IDS, Some)
 }
 
-/// The network function, if it has the modern interface the driver needs.
-fn modern_net() -> Option<PciAddress> {
-    virtio::find_map(virtio::NET_IDS, |a| match virtio::Net::open(a) {
-        Err(virtio::Error::NoModernInterface) => None,
-        Err(_) => Some(a),
-        Ok(mut net) => {
-            net.close();
-            Some(a)
-        }
-    })
+fn scsi_address() -> Option<PciAddress> {
+    virtio::find_map(virtio::SCSI_IDS, Some)
 }
 
-/// A function that is not virtio, a device of the wrong type and a frame or
-/// sector out of range are refused. `None`: what ran passed, but a device is
-/// absent so the rest was skipped.
+/// Run `check` on every network card; `None` if there is none.
+fn each_net(mut check: impl FnMut(PciAddress) -> bool) -> Option<bool> {
+    let mut all = None;
+    virtio::find_map(virtio::NET_IDS, |a| {
+        all = Some(check(a) & all.unwrap_or(true));
+        None::<()>
+    });
+    all
+}
+
+/// A function that is not virtio, a device of the wrong type, a frame or sector
+/// out of range and a write to a disk without the test magic are refused.
+/// `None`: what ran passed, but a device is absent so the rest was skipped.
 fn virtio_refusals() -> Option<bool> {
     let free = frames::free_count();
     let host_bridge = PciAddress { bus: 0, device: 0, function: 0 };
-    let mut ok = matches!(virtio::Block::open(host_bridge), Err(virtio::Error::NoModernInterface))
-        && matches!(virtio::Net::open(host_bridge), Err(virtio::Error::NoModernInterface));
+    let mut ok = matches!(virtio::Block::open(host_bridge), Err(virtio::Error::NoInterface))
+        && matches!(virtio::Net::open(host_bridge), Err(virtio::Error::NoInterface))
+        && matches!(Scsi::open(host_bridge), Err(virtio::Error::NoInterface));
     let block = block_address();
     if let Some(block) = block {
         // A disk does not offer the network card's MAC feature.
@@ -148,46 +152,78 @@ fn virtio_refusals() -> Option<bool> {
             ok
         });
     }
-    let net = modern_net();
-    if let Some(net) = net {
-        ok &= virtio::Net::open(net).is_ok_and(|mut net| {
-            let ok = matches!(net.send(&[0; 1515]), Err(virtio::Error::OutOfRange));
-            net.close();
+    let scsi = scsi_address();
+    if let Some(scsi) = scsi {
+        ok &= Scsi::open(scsi).is_ok_and(|mut disk| {
+            // Past the end, so even a broken guard would write nothing.
+            let past = disk.capacity;
+            let ok = matches!(disk.unlock_writes(b"not the magic"), Ok(false))
+                && matches!(disk.write(past, &[0; 512]), Err(virtio::Error::WriteProtected))
+                && matches!(disk.read(past, &mut [0; 512]), Err(virtio::Error::OutOfRange));
+            disk.close();
             ok
         });
     }
-    ok &= frames::free_count() == free;
-    (!ok || block.is_some() && net.is_some()).then_some(ok)
+    let net = each_net(|a| {
+        virtio::Net::open(a).is_ok_and(|mut net| {
+            let ok = matches!(net.send(&[0; 1515]), Err(virtio::Error::OutOfRange));
+            net.close();
+            ok
+        })
+    });
+    ok &= net != Some(false) && frames::free_count() == free;
+    (!ok || (block.is_some() || scsi.is_some()) && net.is_some()).then_some(ok)
 }
 
-/// Opening a device without memory fails and keeps no frame. `None`: both
-/// devices are absent, or one is and the other passed.
+/// Open and close once to learn how many frames that takes, then repeat with
+/// 0, 1, 2, ... free frames: exactly that many attempts must fail.
+fn starved(open: impl Fn() -> Result<usize, virtio::Error>) -> bool {
+    let free = frames::free_count();
+    let Ok(held) = open() else {
+        return false;
+    };
+    let need = free - held;
+    starve(|| match open() {
+        Ok(_) => Ok(true),
+        Err(virtio::Error::NoMemory) => Err(()),
+        Err(_) => Ok(false),
+    }) == Some(need)
+}
+
+/// Opening a device without memory fails and keeps no frame. `None`: what ran
+/// passed, but there is no disk or no network card.
 fn virtio_without_memory() -> Option<bool> {
     let free = frames::free_count();
-    let (block, net) = (block_address(), modern_net());
-    // Queue and buffer frames: 3 + 2 for the disk, 3 + 3 + 5 for the card.
-    let disk = block.map(|block| {
-        starve(|| match virtio::Block::open(block) {
-            Ok(d) => {
+    // Each closure returns the free count while the device is open.
+    let block = block_address().map(|a| {
+        starved(|| {
+            virtio::Block::open(a).map(|d| {
+                let held = frames::free_count();
                 d.close();
-                Ok(true)
-            }
-            Err(virtio::Error::NoMemory) => Err(()),
-            Err(_) => Ok(false),
-        }) == Some(5)
+                held
+            })
+        })
     });
-    let card = net.map(|net| {
-        starve(|| match virtio::Net::open(net) {
-            Ok(n) => {
+    let scsi = scsi_address().map(|a| {
+        starved(|| {
+            Scsi::open(a).map(|d| {
+                let held = frames::free_count();
+                d.close();
+                held
+            })
+        })
+    });
+    let card = each_net(|a| {
+        starved(|| {
+            virtio::Net::open(a).map(|n| {
+                let held = frames::free_count();
                 n.close();
-                Ok(true)
-            }
-            Err(virtio::Error::NoMemory) => Err(()),
-            Err(_) => Ok(false),
-        }) == Some(11)
+                held
+            })
+        })
     });
-    let ok = disk != Some(false) && card != Some(false) && frames::free_count() == free;
-    (!ok || disk.is_some() && card.is_some()).then_some(ok)
+    let ok = ![block, scsi, card].contains(&Some(false)) && frames::free_count() == free;
+    (!ok || (block.is_some() || scsi.is_some()) && card.is_some()).then_some(ok)
 }
 
 pub fn run_all() -> bool {

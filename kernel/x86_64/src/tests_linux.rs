@@ -11,6 +11,7 @@ use kcore::linux::{exit_status, signal_status, SIGFPE, SIGILL, SIGSEGV, SIGTRAP}
 
 static LINUX_ELF: &[u8] = include_bytes!(env!("RUNUX_LINUX_ELF"));
 static LMBENCH_ELF: &[u8] = include_bytes!(env!("RUNUX_LMBENCH_ELF"));
+static KSELFTEST_ELF: &[u8] = include_bytes!(env!("RUNUX_KSELFTEST_ELF"));
 /// Timer ticks (100 Hz) before a program is given up on.
 const TIMEOUT: u64 = 3000;
 
@@ -238,20 +239,27 @@ pub fn run_all() -> bool {
     passed == cases.len()
 }
 
-/// Run bench/user/lmbench_lite.c, which prints its own results. Its status is
-/// zero only if every operation's result check passed. The waiting thread
-/// sleeps, so it is not in the run queue while the processes are being timed.
-pub fn lmbench() -> bool {
-    // Ten minutes: it is slow without hardware virtualisation.
-    const DEADLINE: u64 = 60_000;
-    if !linux::install("lmb", LMBENCH_ELF) {
-        kprintln!("[LMBENCH] FAIL install");
-        return false;
+/// Run bench/user/kselftest_lite.c, which prints TAP results. Its status is
+/// zero only if every check passed.
+pub fn kselftest() -> bool {
+    const DEADLINE: u64 = 3_000;
+    let status = run_program("kst", KSELFTEST_ELF, b"/bin/kst", DEADLINE);
+    let ok = status == Some(exit_status(0));
+    kprintln!("[KSELFTEST] {} status {:?}", if ok { "PASS" } else { "FAIL" }, status);
+    ok
+}
+
+/// Install `elf` as `name`, run it, and return its wait status if it ended in
+/// time. Remaining processes are killed.
+fn run_program(name: &str, elf: &'static [u8], path: &[u8], deadline: u64) -> Option<u32> {
+    if !linux::install(name, elf) {
+        kprintln!("[{}] install failed", name);
+        return None;
     }
     let flags = cpu::irq_save();
-    let status = linux::spawn(LMBENCH_ELF, &[b"/bin/lmb"]).ok().flatten().and_then(|pid| {
-        let deadline = irq::ticks() + DEADLINE;
-        while linux::is_running(pid) && irq::ticks() < deadline {
+    let status = linux::spawn(elf, &[path]).ok().flatten().and_then(|pid| {
+        let end = irq::ticks() + deadline;
+        while linux::is_running(pid) && irq::ticks() < end {
             sched::sleep(1);
         }
         let ended = !linux::is_running(pid);
@@ -259,6 +267,16 @@ pub fn lmbench() -> bool {
         ended.then(|| linux::last_status(pid))
     });
     cpu::irq_restore(flags);
+    status
+}
+
+/// Run bench/user/lmbench_lite.c, which prints its own results. Its status is
+/// zero only if every operation's result check passed. The waiting thread
+/// sleeps, so it is not in the run queue while the processes are being timed.
+pub fn lmbench() -> bool {
+    // Ten minutes: it is slow without hardware virtualisation.
+    const DEADLINE: u64 = 60_000;
+    let status = run_program("lmb", LMBENCH_ELF, b"/bin/lmb", DEADLINE);
     let ok = status == Some(exit_status(0));
     kprintln!("[LMBENCH] {} status {:?}", if ok { "PASS" } else { "FAIL" }, status);
     ok

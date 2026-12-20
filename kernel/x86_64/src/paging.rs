@@ -18,6 +18,7 @@ pub fn map_4k(virt: u64, phys: u64) -> bool {
 }
 
 /// Like `map_4k`, with explicit leaf flags (`WRITABLE`, `NO_EXECUTE`).
+#[link_section = ".text.hot.r_paging"]
 pub fn map_page(virt: u64, phys: u64, flags: u64) -> bool {
     let idx = [
         ((virt >> 39) & 0x1FF) as usize,
@@ -81,6 +82,7 @@ fn is_mapped(virt: u64) -> bool {
 }
 
 /// Remove a 4 KiB mapping made by `map_page` and flush its TLB entry.
+#[link_section = ".text.hot.r_paging"]
 pub fn unmap_4k(virt: u64) -> bool {
     let mut table = (cpu::read_cr3() & ADDR_MASK) as *mut u64;
     for shift in [39, 30, 21] {
@@ -103,7 +105,8 @@ pub fn unmap_4k(virt: u64) -> bool {
     true
 }
 
-/// Descend one level. Allocates and zeroes a new table when the entry is absent.
+/// Descend one level. Allocates a new table when the entry is absent.
+#[inline]
 fn next_table(table: *mut u64, i: usize) -> Option<*mut u64> {
     // SAFETY: `table` points at a page table in identity-mapped memory.
     let entry = unsafe { read_volatile(table.add(i)) };
@@ -113,8 +116,17 @@ fn next_table(table: *mut u64, i: usize) -> Option<*mut u64> {
         }
         return Some((entry & ADDR_MASK) as *mut u64);
     }
+    new_table(table, i)
+}
+
+/// Allocate and zero a table and link it at `table[i]`. Kept out of line so
+/// that the walk of existing tables stays small (docs/PERFORMANCE.md).
+#[cold]
+#[inline(never)]
+fn new_table(table: *mut u64, i: usize) -> Option<*mut u64> {
     let frame = frames::alloc()?;
-    // SAFETY: `frame` is a freshly allocated, identity-mapped 4 KiB frame.
+    // SAFETY: `frame` is a freshly allocated, identity-mapped 4 KiB frame,
+    // and `table[i]` is an entry of a page table in identity-mapped memory.
     unsafe {
         for k in 0..512 {
             write_volatile((frame as *mut u64).add(k), 0);

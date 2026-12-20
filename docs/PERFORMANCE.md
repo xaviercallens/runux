@@ -24,16 +24,36 @@ answers one question: what does writing the same kernel code in Rust cost?
 
 ## Method
 
-31 samples per side, order alternating; the median and an approximately 95%
+201 short samples per side (a few thousand cycles each; one pass over the buffer
+for `mem_read_64k`), order alternating; the median and an approximately 95%
 interval of the median are reported. Compilers: `rustc` (release, LLVM) and
 `gcc -O2`, both without red zone or SSE, both with branches aligned within
-32-byte boundaries. The gate is at most +20% per operation
+32-byte boundaries. The gate is at most +5% per operation
 (`scripts/bench/perf.py`). Timings from QEMU without KVM are ignored.
 
 ## Results
 
 - [Google Compute Engine](benchmark/perf-gce.md)
 - [Local KVM](benchmark/perf-kvm.md)
+
+Earlier results of this page (31 samples of ~2000 operations) were misleading in
+two ways, both found on 2026-12-19 and both fixed in the harness or kernel:
+
+- **Page tables.** After `invlpg` a guest can lose its whole TLB, so every code
+  page touched between two `invlpg` instructions costs a walk. The Rust paging
+  path spanned three code pages and the C twin one, which showed as
+  `page_map_unmap` +16% to +18% on local KVM. Now `map_page`, `unmap_4k` and the
+  harness loop are in one page-aligned block (`.text.hot.r_paging`) and the C
+  twin's paging functions in another (`.text.hot.c_paging`), see `linker.ld`;
+  the allocation of a missing table is out of line (`paging::new_table`).
+- **Host interruptions.** On the local machine the guest is interrupted for about
+  25 microseconds every ~20 microseconds of running (probe: a register-only loop
+  showed it too, with the PIC masked and the PIT stopped, so it is not the
+  kernel). A long sample always contained interruptions, which inflated every
+  operation by up to 2.4x (`queue_2push_2pop` read 65 cycles; its real cost is
+  27) and made medians flip between two modes (`heap_8alloc_8free` +12% on one
+  boot and +2% on the next). Samples are now short, so only some are hit and the
+  median ignores them. The gate itself did not change.
 
 ## How to read them
 
