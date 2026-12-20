@@ -28,6 +28,7 @@ mod paging;
 mod port;
 mod process;
 mod sched;
+mod seccomp;
 mod smp;
 mod sync;
 mod syscall;
@@ -38,6 +39,7 @@ mod tests_deferred;
 mod tests_errors;
 mod tests_fork;
 mod tests_linux;
+mod tests_seccomp;
 mod tests_smp;
 mod tests_user;
 mod tests_v2;
@@ -213,6 +215,9 @@ pub extern "C" fn kmain() -> ! {
         port::qemu_exit(0x11);
     }
     if !tests_linux::kselftest() {
+        port::qemu_exit(0x11);
+    }
+    if !tests_seccomp::run() {
         port::qemu_exit(0x11);
     }
     // Only on request: `multiboot2 <kernel> lmbench`.
