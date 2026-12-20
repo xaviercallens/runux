@@ -79,7 +79,7 @@ chacun.
 |---|---|---|---|
 | Lignes changées pour cet essai | M 0 | M 0 | M 9 ajoutées, 1 retirée (3 dans l'exemple, le reste dans `Cargo.toml`) |
 | Lignes avec le mot `unsafe` / lignes Rust | M 246 / 15 229 (`kernel/`, `crates/`) | M 1438 / 55 778 (`ostd/`) ; 0 / 213 848 (`kernel/`) | M 848 / 43 768 (`src/`) |
-| Licence | MIT avec citation | D [MPL-2.0](https://github.com/asterinas/asterinas) | D [MIT ou Apache-2.0](https://github.com/hermit-os/kernel) |
+| Licence | GPL-2.0 | D [MPL-2.0](https://github.com/asterinas/asterinas) | D [MIT ou Apache-2.0](https://github.com/hermit-os/kernel) |
 | Plusieurs CPU | autotest C47 sur 2 CPU ; programme utilisateur : NT | D [meilleure montée en charge mémoire annoncée](https://github.com/asterinas/asterinas) ; NT | D [fonction `smp`](https://github.com/hermit-os/kernel/blob/main/Cargo.toml) ; NT |
 | Réseau | UDP (dépôt) | NT | D [exemples virtio-net](https://github.com/hermit-os/kernel) ; NT |
 | Architectures | x86_64 | D [x86-64 ; ARM64, RISC-V et autres à des niveaux inférieurs](https://github.com/asterinas/asterinas) | D [x86_64, aarch64, riscv64](https://github.com/hermit-os/kernel) |
