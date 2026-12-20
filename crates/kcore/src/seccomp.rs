@@ -626,6 +626,38 @@ mod tests {
     }
 
     #[test]
+    fn interpreter_arithmetic_store_and_jumps() {
+        let k = |op: u16, v: u32| stmt(BPF_ALU | op | BPF_K, v);
+        let p = [
+            stmt(BPF_LD | BPF_IMM, 100),
+            k(BPF_SUB, 30),   // 70
+            k(BPF_MUL, 3),    // 210 = 0xd2
+            k(BPF_DIV, 7),    // 30 = 0x1e
+            k(BPF_OR, 0x100), // 0x11e
+            k(BPF_AND, 0xf0f), // 0x10e
+            k(BPF_XOR, 0xff), // 0x1f1
+            k(BPF_RSH, 4),    // 0x1f = 31
+            stmt(BPF_MISC | BPF_TAX, 0),
+            stmt(BPF_STX, 2),
+            stmt(BPF_LD | BPF_IMM, 0),
+            stmt(BPF_LD | BPF_MEM, 2), // 31 again, from X through memory
+            jump(BPF_JMP | BPF_JGT | BPF_K, 30, 1, 0),
+            stmt(BPF_RET | BPF_K, 1),
+            jump(BPF_JMP | BPF_JGE | BPF_K, 31, 1, 0),
+            stmt(BPF_RET | BPF_K, 2),
+            jump(BPF_JMP | BPF_JGT | BPF_K, 31, 0, 1),
+            stmt(BPF_RET | BPF_K, 3),
+            jump(BPF_JMP | BPF_JGE | BPF_K, 32, 0, 1),
+            stmt(BPF_RET | BPF_K, 4),
+            stmt(BPF_JMP | BPF_JA, 1),
+            stmt(BPF_RET | BPF_K, 5),
+            stmt(BPF_RET | BPF_A, 0),
+        ];
+        assert_eq!(verify(&p), Ok(()));
+        assert_eq!(run(&p, &data(0)), 31);
+    }
+
+    #[test]
     fn scratch_memory_must_be_written_first() {
         let ret_a = stmt(BPF_RET | BPF_A, 0);
         assert_eq!(verify(&[stmt(BPF_LD | BPF_MEM, 3), ret_a]), Err(VerifyError::Uninitialised(0)));
