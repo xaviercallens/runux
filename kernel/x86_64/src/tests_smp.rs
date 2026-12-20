@@ -9,6 +9,10 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 const INCREMENTS: u64 = 100_000;
+/// The lock must change owner at least this often: there, back and again.
+const HANDOVERS: u64 = 2;
+/// TSC cycles (a few seconds) after which a CPU stops waiting for the others.
+const OVERLAP_LIMIT: u64 = 10_000_000_000;
 const ALLOC_ROUNDS: u64 = 2_000;
 const LINES: usize = 6;
 
@@ -16,6 +20,7 @@ static SEEN_ID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX
 static SEEN_RSP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static READY: AtomicUsize = AtomicUsize::new(0);
 static BAD: AtomicBool = AtomicBool::new(false);
+static COUNTED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static LOCK: SpinLock = SpinLock::new();
 /// (counter, last CPU to increment it, number of hand-overs), under `LOCK`.
 static SHARED: Global<(u64, usize, u64)> = Global::new((0, 0, 0));
@@ -40,19 +45,33 @@ fn barrier() {
     }
 }
 
+/// Increment the shared counter at least `INCREMENTS` times, and go on until
+/// the CPUs have really contended: virtual CPUs can share one host CPU, and
+/// then one can finish a fixed amount of work before the other runs at all.
 fn count(cpu: usize) {
     barrier();
-    for _ in 0..INCREMENTS {
-        LOCK.with(|| {
+    let start = cpu::rdtsc();
+    let mut mine = 0;
+    loop {
+        let handovers = LOCK.with(|| {
             let p = SHARED.as_ptr();
             // SAFETY: `LOCK` is held. A plain load and store: without mutual
             // exclusion, increments would be lost.
             unsafe {
                 let (value, last, handovers) = read_volatile(p);
-                write_volatile(p, (value + 1, cpu, handovers + u64::from(last != cpu)));
+                let handovers = handovers + u64::from(last != cpu);
+                write_volatile(p, (value + 1, cpu, handovers));
+                handovers
             }
         });
+        mine += 1;
+        if mine >= INCREMENTS
+            && (handovers >= HANDOVERS || cpu::rdtsc().wrapping_sub(start) > OVERLAP_LIMIT)
+        {
+            break;
+        }
     }
+    COUNTED[cpu].store(mine, SeqCst);
 }
 
 /// Allocate frames and heap blocks, fill them with a value unique to this CPU
@@ -210,24 +229,35 @@ pub fn smp_secondary_cpu() -> bool {
     let stacks = stacks_ok(cpus);
     let queued = queued_job_is_awaited(1);
 
+    // SAFETY: no job is running, so no one else accesses `SHARED`.
+    unsafe { write_volatile(SHARED.as_ptr(), (0, 0, 0)) };
     let counted = on_all(count);
     // SAFETY: every job has finished, so no one else accesses `SHARED`.
     let (value, _, handovers) = unsafe { read_volatile(SHARED.as_ptr()) };
+    let expected: u64 = COUNTED.iter().take(cpus).map(|c| c.load(SeqCst)).sum();
     let frames_before = frames::free_count();
     let allocated = on_all(allocate);
     let frames_after = frames::free_count();
     let printed = on_all(chatter);
     kprintln!("[INFO] smp: cpus={} count={} handovers={}", cpus, value, handovers);
 
-    ids_ok
+    let ok = ids_ok
         && stacks
         && queued
         && counted
-        && value == INCREMENTS * cpus as u64
-        && handovers > 1
+        && value == expected
+        && handovers >= HANDOVERS
         && allocated
         && !BAD.load(SeqCst)
         && frames_before == frames_after
         && printed
-        && console_intact(cpus)
+        && console_intact(cpus);
+    if !ok {
+        kprintln!(
+            "[INFO] smp failed: ids={} stacks={} queued={} counted={} expected={} allocated={} bad={} frames={}/{} printed={}",
+            ids_ok, stacks, queued, counted, expected, allocated, BAD.load(SeqCst),
+            frames_before, frames_after, printed
+        );
+    }
+    ok
 }

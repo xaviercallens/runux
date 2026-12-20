@@ -120,6 +120,12 @@ if [ "$(grep -cF "virtio-scsi: write test" "$LOG")" -ne 2 ]; then
     FAIL=1
 fi
 
+# A failed capability does not stop the kernel, so look for it here.
+if grep -E "\[CAP\] C[0-9]+ (FAIL|TODO)" "$LOG" >&2; then
+    echo "FAIL: a kernel capability did not pass" >&2
+    FAIL=1
+fi
+
 # QEMU provides every device, so nothing may be skipped here.
 if grep -qF "[ERRORS] SKIP" "$LOG"; then
     echo "FAIL: a test was skipped under QEMU" >&2

@@ -43,7 +43,12 @@ fn busy_b() {
     busy(&B);
 }
 
+/// Timer ticks (5 s) within which each thread must have run.
+const PREEMPT_LIMIT: u64 = 500;
+
 // C19: neither thread yields; only the timer can switch between them.
+// On a loaded host a whole time slice can pass while the virtual CPU is not
+// running, so a fixed number of ticks does not guarantee that a thread ran.
 pub fn preemptive_scheduling() -> bool {
     reset();
     if sched::spawn(busy_a).is_none() || sched::spawn(busy_b).is_none() {
@@ -51,10 +56,18 @@ pub fn preemptive_scheduling() -> bool {
     }
     sched::set_preempt(true);
     spin_ticks(10);
+    let end = irq::ticks() + PREEMPT_LIMIT;
+    while (A.load(SeqCst) == 0 || B.load(SeqCst) == 0) && irq::ticks() < end {
+        core::hint::spin_loop();
+    }
     STOP.store(true, SeqCst);
     join(2);
     sched::set_preempt(false);
-    A.load(SeqCst) > 0 && B.load(SeqCst) > 0
+    let (a, b) = (A.load(SeqCst), B.load(SeqCst));
+    if a == 0 || b == 0 {
+        kprintln!("[INFO] preemption failed: a={} b={}", a, b);
+    }
+    a > 0 && b > 0
 }
 
 // C20

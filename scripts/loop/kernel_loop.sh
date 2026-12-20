@@ -114,6 +114,11 @@ for env in bios kvm uefi gce; do
         --md "$SCORE_DIR/scorecard-$env.md" --json "$BENCH_DIR/$env.json" > /dev/null || true
     python3 -c "import json,sys; r=json.load(open('$BENCH_DIR/$env.json')); print(f\"{'$env':5s} {r['passed']}/{r['total']} = {r['percent']}%  completed={r['completed_run']}\")"
     PRIMARY="$env"
+    # The score has a target below 100%; a failed capability fails the loop anyway.
+    if grep -E "\[CAP\] C[0-9]+ FAIL" "$log"; then
+        echo "LOOP: a capability failed on $env"
+        STATUS=1
+    fi
     echo "$STAMP $env $(python3 -c "import json; print(json.load(open('$BENCH_DIR/$env.json'))['percent'])")" >> "$BENCH_DIR/history.txt"
 done
 
