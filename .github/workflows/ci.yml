@@ -61,6 +61,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Choose the Aeneas directory
+        run: echo "AENEAS_DIR=$RUNNER_TEMP/aeneas" >> "$GITHUB_ENV"
       - name: Install elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
@@ -74,9 +76,10 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       AENEAS_RELEASE: https://github.com/AeneasVerif/aeneas/releases/download/nightly-2026.12.20-ab0f217
-      AENEAS_DIR: ${{ runner.temp }}/aeneas
     steps:
       - uses: actions/checkout@v4
+      - name: Choose the Aeneas directory
+        run: echo "AENEAS_DIR=$RUNNER_TEMP/aeneas" >> "$GITHUB_ENV"
       - name: Install elan
         run: |
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
