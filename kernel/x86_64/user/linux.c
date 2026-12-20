@@ -337,6 +337,43 @@ static void memory(void) {
     sys2(MUNMAP, ro, 4096);
 }
 
+// Mappings of one file share its pages until a write: a write through one
+// private mapping reaches neither the file, another mapping nor the next one,
+// and a write to the file reaches the mappings made after it.
+static void file_pages(void) {
+    static char data[2 * 4096 + 100];
+    for (u64 i = 0; i < sizeof data; i++) data[i] = (char)(i * 7 + 1);
+    i64 fd = sys2(OPEN, "lx_map", O_RDWR);
+    check(fd >= 0 && sys3(WRITE, fd, data, sizeof data) == sizeof data, "file of three pages");
+    u64 size = 3 * 4096;
+    char *a = (char *)sys6(MMAP, 0, size, 3, 2, fd, 0), *b = (char *)sys6(MMAP, 0, size, 3, 2, fd, 0);
+    check((i64)a > 0 && (i64)b > 0 && a != b, "two mappings of one file");
+    int agree = (i64)a > 0 && (i64)b > 0;
+    for (u64 i = 0; agree && i < size; i++) {
+        char want = i < sizeof data ? data[i] : 0;
+        agree &= a[i] == want && b[i] == want;
+    }
+    check(agree, "both show the file, zero after its end");
+    if (!agree) return;
+    a[0] = 'X', a[4096] = 'Y', a[size - 1] = 'Z';
+    check(a[0] == 'X' && a[4096] == 'Y' && a[size - 1] == 'Z', "private mapping is writable");
+    check(b[0] == data[0] && b[4096] == data[4096] && b[size - 1] == 0, "a private write stays private");
+    char c = 0;
+    check(sys3(LSEEK, fd, 4096, 0) == 4096 && sys3(READ, fd, &c, 1) == 1 && c == data[4096], "the file is unchanged");
+    char *d = (char *)sys6(MMAP, 0, 4096, 1, 2, fd, 4096);
+    check((i64)d > 0 && d[0] == data[4096] && d[100] == data[4196], "a new mapping shows the file");
+    check(child_touches(b + 4097, 1) == 0 && b[4097] == data[4097], "a child's write stays in the child");
+    check(sys3(LSEEK, fd, 4096, 0) == 4096 && sys3(WRITE, fd, "new", 3) == 3, "rewrite the file");
+    char *e = (char *)sys6(MMAP, 0, 4096, 1, 2, fd, 4096);
+    check((i64)e > 0 && e[0] == 'n' && e[1] == 'e' && e[2] == 'w' && e[3] == data[4099],
+          "a mapping after a write shows it");
+    sys1(CLOSE, fd);
+    check(b[1] == data[1] && e[0] == 'n', "mappings outlive the descriptor");
+    check(sys2(MUNMAP, a, size) == 0 && sys2(MUNMAP, b, size) == 0, "unmap the file mappings");
+    sys2(MUNMAP, d, 4096);
+    sys2(MUNMAP, e, 4096);
+}
+
 // ---- signals -----------------------------------------------------------
 
 static volatile int handled, depth, max_depth, seen_sig;
@@ -1306,6 +1343,7 @@ int run(int argc, char **argv) {
     files();
     pipes();
     memory();
+    file_pages();
     signals();
     exec(argv[0]);
     i64 start = now();

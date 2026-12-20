@@ -16,6 +16,7 @@ pub mod queue;
 pub mod ramfs;
 pub mod usermem;
 pub mod cow;
+pub mod pagecache;
 pub mod signal;
 pub mod timer;
 pub mod workq;
