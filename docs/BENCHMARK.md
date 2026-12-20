@@ -76,8 +76,8 @@ small, bounded part of the kernel. A score here does not mean "X% of Linux."
 | C45 | fork_copy_on_write | Child and parent diverge after write | fork (Linux: kernel/fork.c) |
 | C46 | signals | Handler runs in the target | Signals (Linux: kernel/signal.c) |
 | C47 | smp_secondary_cpu | A second CPU executes kernel code | SMP bring-up (Linux: arch/x86/kernel/smpboot.c) |
-| C48 | virtio_block_io | The known pattern is read from a test disk, a sector is written and read back, and over 2^16 requests complete (virtio-blk; absent on GCE e2) | Block I/O (Linux: drivers/block/virtio_blk.c) |
-| C49 | virtio_net_io | ARP requests to the QEMU user-network gateway get replies (virtio-net 1.x) | Networking (Linux: drivers/net/virtio_net.c) |
+| C48 | virtio_block_io | Every virtio disk checked passes, and there is at least one. A test disk (virtio-blk or virtio-scsi, marked in sector 0): the known pattern is read, a sector written and read back, over 2^16 requests complete. Any other virtio-scsi disk, such as the GCE boot disk, is only read: GPT header and entry CRC32s match, over 2^16 INQUIRY requests return the same data, a write is refused | Block I/O (Linux: drivers/block/virtio_blk.c) |
+| C49 | virtio_net_io | On every virtio card (modern or legacy): a DHCP offer arrives, then 12 ARP requests to the offered router get replies | Networking (Linux: drivers/net/virtio_net.c) |
 | C50 | acpi_table_parsing | RSDP and MADT checksums verify | ACPI (Linux: drivers/acpi) |
 
 ## Catalogue versions
@@ -89,3 +89,17 @@ small, bounded part of the kernel. A score here does not mean "X% of Linux."
 
 Still outside the catalogue: page reclaim, permissions and credentials, USB,
 power management, and most of what makes Linux large.
+
+## Changes to C48 and C49
+
+Compute Engine `e2` VMs have a virtio-scsi boot disk and a virtio-net card that
+offer only the legacy interface (revision 0, I/O BAR0, no virtio vendor
+capability; the `[PCI]` lines at boot show this).
+
+- C48 was: a virtio-blk test disk. It now also covers virtio-scsi. The GCE boot
+  disk is the only disk there, so nothing is written to it: the driver refuses
+  writes unless it has read the test magic in sector 0. The read-only case
+  therefore proves device-to-memory transfers, not writes.
+- C49 was: ARP to the fixed addresses of QEMU user networking. The address and
+  router now come from a DHCP offer, so the same test works on both networks.
+  No lease is requested.

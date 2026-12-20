@@ -10,6 +10,14 @@ SECTIONS {
 
     .text :
     {
+        /* The paging hot path of each side of the Rust/C comparison starts on
+         * its own page: after `invlpg` a guest may lose its whole TLB, so the
+         * number of code pages touched is part of the cost. */
+        . = ALIGN(4096);
+        *(.text.hot.r_paging)
+        . = ALIGN(4096);
+        *(.text.hot.c_paging)
+        . = ALIGN(4096);
         *(.text .text.*)
     }
 

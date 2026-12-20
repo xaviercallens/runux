@@ -32,7 +32,8 @@ runs a 50-item capability benchmark:
   static, freestanding Linux executable linked at the usual address
   (`src/linux.rs`, `src/entry.rs`, `user/linux.c`; see below)
 - PCI configuration-space enumeration
-- Virtio block and network devices over split virtqueues (`src/virtio.rs`)
+- Virtio block, SCSI and network devices over split virtqueues, modern and
+  legacy transports (`src/virtio.rs`, `src/virtio_scsi.rs`)
 - Ring 3: per-process address spaces, a TSS kernel stack per task, an ELF64
   loader with W^X, checked user pointers, and faults that kill only the
   faulting program (`src/uspace.rs`, `src/process.rs`, `user/init.c`)
@@ -49,14 +50,14 @@ It runs under QEMU and on Google Compute Engine (UEFI VMs).
 | Area | Status | Checked by |
 |---|---|---|
 | Capability benchmark | 50/50 in QEMU (BIOS, KVM, UEFI); [scorecard](docs/benchmark/SCORECARD.md) | `scripts/bench/score.py` |
-| Rust vs C timing, six hot paths | within +20% per operation; [method and results](docs/PERFORMANCE.md) | `scripts/bench/perf.py` |
+| Rust vs C timing, six hot paths | within +10% per operation; [method and results](docs/PERFORMANCE.md) | `scripts/bench/perf.py` |
 | User mode, system calls, ELF loading, user fault isolation | Implemented for up to 7 concurrent programs | C40–C44 |
 | `fork` with copy-on-write, signals | Implemented, on CPU 0 | C45–C46 |
 | Linux x86_64 ABI subset | `user/linux.c` passes its 83 checks on Linux and on RunuX under QEMU; limits below | `[LINUX]` lines at boot (not part of the score) |
 | Software timers, work queue | Implemented | C25–C26 |
 | ACPI table parsing | RSDP, RSDT/XSDT, MADT only (no AML) | C50 |
 | Secondary CPUs | Up to 3 started and run posted jobs; no SMP scheduling, no TLB shootdown | C47 |
-| Virtio block and network | Polled virtio 1.x PCI drivers: sector read/write, one ARP exchange; no interrupts, no IP stack; no virtio-scsi or legacy-only devices (both fail on GCE e2-micro, measured: 48/50 there) | C48–C49 |
+| Virtio block and network | Polled drivers over modern and legacy virtio PCI: virtio-blk and virtio-scsi sectors, DHCP offer and ARP on virtio-net; no interrupts, no IP stack. The GCE boot disk is only read | C48–C49 |
 
 ## Linux programs
 
@@ -147,12 +148,14 @@ python3 scripts/bench/score.py --log serial.log --env my-run --target 60
 See [docs/benchmark/SCORECARD.md](docs/benchmark/SCORECARD.md),
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md), and the serial logs they were
 scored from in [docs/benchmark/logs](docs/benchmark/logs). On the GCE `e2-micro` VM the
-score is 48/50: C48 and C49 fail. The score is against
+score is 50/50; there C48 only reads the disk (see
+[docs/BENCHMARK.md](docs/BENCHMARK.md)). The score is against
 RunuX's own capability list. It is not a percentage of Linux.
 
-The timing gate depends on the host: with QEMU pinned to the hyperthread
-sibling of a busy core, `queue_2push_2pop` has measured more than 20% slower
-than C.
+The timing gate depends on the host: on a busy local machine the hypervisor
+interrupts the guest every ~20 microseconds, which inflates both sides and can
+move the median of an operation by several percent
+([docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
 
 Line coverage of the kernel by host and boot tests is 97.9% (3117/3185 lines);
 what that does and does not include is in [docs/COVERAGE.md](docs/COVERAGE.md).

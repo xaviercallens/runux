@@ -40,12 +40,12 @@ echo "[1/3] Building kernel/x86_64 (release, x86_64-unknown-none)..."
 echo "[2/3] Building Multiboot2 GRUB ISO..."
 mkdir -p "$ISO_ROOT/boot/grub"
 cp "$KERNEL" "$ISO_ROOT/boot/x86_64_qemu_harness"
-cat > "$ISO_ROOT/boot/grub/grub.cfg" <<'EOF'
+cat > "$ISO_ROOT/boot/grub/grub.cfg" <<EOF
 set timeout=0
 set default=0
 
 menuentry "RunuX x86_64" {
-    multiboot2 /boot/x86_64_qemu_harness
+    multiboot2 /boot/x86_64_qemu_harness ${RUNUX_CMDLINE:-}
     boot
 }
 EOF
@@ -57,21 +57,28 @@ fi
 echo "[3/3] Booting under QEMU (GRUB -> Multiboot2 -> long mode -> RunuX), timeout ${TIMEOUT}s..."
 QEMU_L_ARGS=()
 if [ -n "${QEMU_DATA_DIR:-}" ]; then QEMU_L_ARGS=(-L "$QEMU_DATA_DIR"); fi
-# Test disk for C48, rewritten on every run (the kernel writes to it).
+# Test disks for C48, rewritten on every run (the kernel writes to them): one
+# each for virtio-blk, modern virtio-scsi and legacy-only virtio-scsi.
 DATA_DISK="$TARGET_DIR/virtio-test-bios.img"
-python3 - "$DATA_DISK" <<'PY'
+python3 - "$DATA_DISK" "$DATA_DISK.scsi" "$DATA_DISK.legacy" <<'PY'
 import sys
 disk = bytearray(2048 * 512)
 disk[:8] = b"RUNUXDSK"
 disk[7 * 512:8 * 512] = bytes((7 * i + 13) % 256 for i in range(512))
-open(sys.argv[1], "wb").write(disk)
+for path in sys.argv[1:]:
+    open(path, "wb").write(disk)
 PY
 set +e
 read -r -a QEMU_EXTRA <<< "${QEMU_EXTRA_ARGS:-}"
 timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_L_ARGS[@]}" "${QEMU_EXTRA[@]}" \
     -smp 2 -cdrom "$ISO_PATH" -nographic -vga none -nic none \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
+    -netdev user,id=net1 -device virtio-net-pci,netdev=net1,romfile=,disable-modern=on \
     -drive file="$DATA_DISK",format=raw,if=none,id=data -device virtio-blk-pci,drive=data \
+    -device virtio-scsi-pci,id=scsi0 \
+    -drive file="$DATA_DISK.scsi",format=raw,if=none,id=data1 -device scsi-hd,bus=scsi0.0,drive=data1 \
+    -device virtio-scsi-pci,id=scsi1,disable-modern=on \
+    -drive file="$DATA_DISK.legacy",format=raw,if=none,id=data2 -device scsi-hd,bus=scsi1.0,scsi-id=1,drive=data2 \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot \
     > "$LOG" 2>&1
 EXIT_CODE=$?
@@ -90,6 +97,18 @@ do
         FAIL=1
     fi
 done
+
+# Each transport must have been exercised, not just whichever device worked.
+for needle in "virtio-blk: capacity=2048" "virtio-net: modern" "virtio-net: legacy"; do
+    if ! grep -qF "$needle" "$LOG"; then
+        echo "MISSING output line: $needle" >&2
+        FAIL=1
+    fi
+done
+if [ "$(grep -cF "virtio-scsi: write test" "$LOG")" -ne 2 ]; then
+    echo "FAIL: expected the write test on both virtio-scsi disks" >&2
+    FAIL=1
+fi
 
 # QEMU provides every device, so nothing may be skipped here.
 if grep -qF "[ERRORS] SKIP" "$LOG"; then

@@ -7,7 +7,10 @@ use crate::{cpu, frames, paging};
 use core::hint::black_box;
 use kcore::{bitmap::Bitmap, heap::Heap, queue::Queue};
 
-const SAMPLES: usize = 31;
+/// Many short samples: each times a few thousand cycles of work. A hypervisor
+/// or host interruption then spoils only the samples it lands in, which the
+/// median ignores, instead of adding to every sample (docs/PERFORMANCE.md).
+const SAMPLES: usize = 201;
 const ARENA: usize = 64 * 1024;
 
 extern "C" {
@@ -92,27 +95,37 @@ fn r_push(q: &mut Queue<4>, v: u64) -> bool {
     q.push(v)
 }
 
+// Same shape as the C twin's `queue_pop(&v)`: the value goes through a pointer.
 #[inline(never)]
-fn r_pop(q: &mut Queue<4>) -> Option<u64> {
-    q.pop()
+fn r_pop(q: &mut Queue<4>, v: &mut u64) -> bool {
+    match q.pop() {
+        Some(x) => {
+            *v = x;
+            true
+        }
+        None => false,
+    }
 }
 
 #[inline(never)]
 fn r_queue(n: u64) -> u64 {
     // SAFETY: see the note above.
     let q = unsafe { &mut *QUEUE.as_ptr() };
-    let mut acc = 0;
+    let (mut acc, mut v) = (0, 0);
     for k in 0..n {
         r_push(q, k);
         r_push(q, k + 1);
-        acc += r_pop(q).unwrap_or(0);
-        acc += r_pop(q).unwrap_or(0);
+        r_pop(q, &mut v);
+        acc += v;
+        r_pop(q, &mut v);
+        acc += v;
         black_box(&mut *q);
     }
     acc
 }
 
 #[inline(never)]
+#[link_section = ".text.hot.r_paging"]
 fn r_paging(n: u64, virt: u64, phys: u64) -> u64 {
     let mut ok = 0;
     for _ in 0..n {
@@ -139,10 +152,10 @@ fn r_spinlock(n: u64) -> u64 {
 }
 
 /// Median and an approximately 95% confidence interval of the median
-/// (order statistics 10 and 22 of 31).
-fn summary(mut s: [u64; SAMPLES]) -> (u64, u64, u64) {
+/// (order statistics 87 and 115 of 201).
+fn summary(s: &mut [u64; SAMPLES]) -> (u64, u64, u64) {
     s.sort_unstable();
-    (s[SAMPLES / 2], s[9], s[21])
+    (s[SAMPLES / 2], s[86], s[114])
 }
 
 fn time(iters: u64, f: &mut dyn FnMut() -> u64) -> u64 {
@@ -154,7 +167,7 @@ fn time(iters: u64, f: &mut dyn FnMut() -> u64) -> u64 {
 /// `iters` is the number of operations one call of `c` or `r` performs.
 fn compare(name: &str, iters: u64, c: &mut dyn FnMut() -> u64, r: &mut dyn FnMut() -> u64) {
     let (mut cs, mut rs) = ([0; SAMPLES], [0; SAMPLES]);
-    for _ in 0..3 {
+    for _ in 0..20 {
         black_box(c());
         black_box(r());
     }
@@ -168,7 +181,7 @@ fn compare(name: &str, iters: u64, c: &mut dyn FnMut() -> u64, r: &mut dyn FnMut
             cs[i] = time(iters, c);
         }
     }
-    let ((cm, cl, ch), (rm, rl, rh)) = (summary(cs), summary(rs));
+    let ((cm, cl, ch), (rm, rl, rh)) = (summary(&mut cs), summary(&mut rs));
     kprintln!(
         "[BENCH] {} c={} c_lo={} c_hi={} rust={} rust_lo={} rust_hi={}",
         name, cm, cl, ch, rm, rl, rh
@@ -176,7 +189,13 @@ fn compare(name: &str, iters: u64, c: &mut dyn FnMut() -> u64, r: &mut dyn FnMut
 }
 
 pub fn run() {
-    const N: u64 = 2000;
+    // Operations per sample, chosen so that a sample is a few thousand cycles
+    // (mem_read_64k, one pass over the buffer, is the exception at ~10k).
+    const BITMAP_N: u64 = 4;
+    const HEAP_N: u64 = 25;
+    const QUEUE_N: u64 = 250;
+    const PAGE_N: u64 = 4;
+    const LOCK_N: u64 = 64;
     const FIRST_FREE: usize = 64 * 1024; // the allocator scans 1024 full words
 
     // CPU brand string, so every result is tied to the hardware it ran on.
@@ -203,14 +222,14 @@ pub fn run() {
 
     // SAFETY (all C calls below): the functions were initialised above and
     // only touch their own static state or the pointers passed in.
-    compare("frame_alloc_free", N, &mut || unsafe { c_bitmap_round(black_box(N)) }, &mut || {
-        r_bitmap(black_box(N))
+    compare("frame_alloc_free", BITMAP_N, &mut || unsafe { c_bitmap_round(black_box(BITMAP_N)) }, &mut || {
+        r_bitmap(black_box(BITMAP_N))
     });
-    compare("heap_8alloc_8free", N, &mut || unsafe { c_heap_round(black_box(N)) }, &mut || {
-        r_heap(black_box(N))
+    compare("heap_8alloc_8free", HEAP_N, &mut || unsafe { c_heap_round(black_box(HEAP_N)) }, &mut || {
+        r_heap(black_box(HEAP_N))
     });
-    compare("queue_2push_2pop", N, &mut || unsafe { c_queue_round(black_box(N)) }, &mut || {
-        r_queue(black_box(N))
+    compare("queue_2push_2pop", QUEUE_N, &mut || unsafe { c_queue_round(black_box(QUEUE_N)) }, &mut || {
+        r_queue(black_box(QUEUE_N))
     });
 
     let virt = 0x0000_0080_0020_0000u64;
@@ -219,9 +238,9 @@ pub fn run() {
         if paging::map_4k(virt, frame) && paging::unmap_4k(virt) {
             compare(
                 "page_map_unmap",
-                N,
-                &mut || unsafe { c_paging_round(black_box(N), virt, frame) },
-                &mut || r_paging(black_box(N), virt, frame),
+                PAGE_N,
+                &mut || unsafe { c_paging_round(black_box(PAGE_N), virt, frame) },
+                &mut || r_paging(black_box(PAGE_N), virt, frame),
             );
         }
         frames::free(frame);
@@ -231,16 +250,16 @@ pub fn run() {
     let data: &[u64] = unsafe { &(*DATA.as_ptr()).0 };
     compare(
         "mem_read_64k",
-        64,
-        &mut || (0..64).map(|_| unsafe { c_sum(black_box(data.as_ptr()), data.len()) }).sum(),
-        &mut || (0..64).map(|_| r_sum(black_box(data))).sum(),
+        1,
+        &mut || unsafe { c_sum(black_box(data.as_ptr()), data.len()) },
+        &mut || r_sum(black_box(data)),
     );
 
     let mut c_counter = 0u64;
     compare(
         "spinlock_lock_unlock",
-        N,
-        &mut || unsafe { c_spinlock_round(black_box(N), &mut c_counter) },
-        &mut || r_spinlock(black_box(N)),
+        LOCK_N,
+        &mut || unsafe { c_spinlock_round(black_box(LOCK_N), &mut c_counter) },
+        &mut || r_spinlock(black_box(LOCK_N)),
     );
 }

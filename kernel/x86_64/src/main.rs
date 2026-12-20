@@ -44,6 +44,7 @@ mod tests_virtio;
 mod time;
 mod uspace;
 mod virtio;
+mod virtio_scsi;
 
 use core::arch::global_asm;
 use core::panic::PanicInfo;
@@ -207,6 +208,9 @@ pub extern "C" fn kmain() -> ! {
         port::qemu_exit(0x11);
     }
     if !tests_errors::run_all() {
+        port::qemu_exit(0x11);
+    }
+    if !tests_linux::kselftest() {
         port::qemu_exit(0x11);
     }
     // Only on request: `multiboot2 <kernel> lmbench`.

@@ -6,3 +6,5 @@ import RunuxSpec.Smp
 import RunuxSpec.Virtio
 import RunuxSpec.Deferred
 import RunuxSpec.LinuxAbi
+import RunuxSpec.VirtioLegacy
+import RunuxSpec.VirtioScsi

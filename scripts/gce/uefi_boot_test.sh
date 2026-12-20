@@ -17,6 +17,13 @@ if [ "${2:-}" = "--timeout" ]; then TIMEOUT="$3"; fi
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
 
+# The boot disk must come out as it went in. Without a variable store OVMF saves
+# its variables as a file on the ESP, so it gets a scratch copy of one.
+VARS_TEMPLATE="${OVMF_CODE/CODE/VARS}"
+[ -f "$VARS_TEMPLATE" ] || { echo "ERROR: OVMF variable store not found: $VARS_TEMPLATE" >&2; exit 1; }
+VARS="$(dirname "$DISK")/ovmf-vars.fd"
+cp "$VARS_TEMPLATE" "$VARS"
+BOOT_SHA="$(sha256sum "$DISK" | cut -d' ' -f1)"
 # Test disk for C48, next to the boot disk and rewritten on every run.
 DATA_DISK="$(dirname "$DISK")/virtio-test-uefi.img"
 python3 - "$DATA_DISK" <<'PY'
@@ -32,9 +39,12 @@ read -r -a QEMU_EXTRA <<< "${QEMU_EXTRA_ARGS:-}"
 timeout "$TIMEOUT" qemu-system-x86_64 "${QEMU_EXTRA[@]}" \
     -machine q35 -m 512 -smp 2 \
     -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
-    -drive file="$DISK",format=raw,if=virtio \
+    -drive if=pflash,format=raw,file="$VARS" \
+    -device virtio-scsi-pci,id=scsi0,disable-modern=on \
+    -drive file="$DISK",format=raw,if=none,id=boot -device scsi-hd,bus=scsi0.0,scsi-id=1,drive=boot,bootindex=0 \
     -nographic -vga none -nic none \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
+    -netdev user,id=net1 -device virtio-net-pci,netdev=net1,romfile=,disable-modern=on \
     -drive file="$DATA_DISK",format=raw,if=none,id=data -device virtio-blk-pci,drive=data \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot \
     > "$LOG" 2>&1
@@ -55,10 +65,23 @@ do
     fi
 done
 
+# As on Compute Engine, the boot disk is legacy virtio-scsi and only read.
+for needle in "virtio-scsi: read-only" "virtio-blk: capacity=2048" "virtio-net: modern" "virtio-net: legacy"; do
+    if ! grep -qF "$needle" "$LOG"; then
+        echo "MISSING output line: $needle" >&2
+        FAIL=1
+    fi
+done
+
 if [ -n "${SERIAL_OUT:-}" ]; then cp "$LOG" "$SERIAL_OUT"; fi
 
 if [ "$EXIT_CODE" -ne 1 ]; then
     echo "FAIL: QEMU exited $EXIT_CODE (expected 1 -- the isa-debug-exit success sentinel)" >&2
+    FAIL=1
+fi
+
+if [ "$(sha256sum "$DISK" | cut -d' ' -f1)" != "$BOOT_SHA" ]; then
+    echo "FAIL: the boot disk was modified" >&2
     FAIL=1
 fi
 

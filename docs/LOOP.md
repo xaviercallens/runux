@@ -45,7 +45,7 @@ catalogue or the pass criteria need a note in `BENCHMARK.md` and a matching
 update to `CATALOGUE` in `scripts/bench/score.py`, so scores stay comparable.
 
 On hardware runs (local KVM and GCE) the loop also runs
-`scripts/bench/perf.py` and fails if any operation is more than 20% slower in
+`scripts/bench/perf.py` and fails if any operation is more than 5% slower in
 Rust than in its C twin. See [`PERFORMANCE.md`](PERFORMANCE.md).
 
 ## Rules for each iteration
@@ -56,3 +56,20 @@ Rust than in its C twin. See [`PERFORMANCE.md`](PERFORMANCE.md).
 - If GCE disagrees with QEMU, treat GCE as the truth and fix the difference
   before adding anything new.
 - Keep the scorecard, `BENCHMARK.md`, and the test list in sync.
+
+## Five suites and their goals
+
+The suites are RunuX's own. None is an industry-standard benchmark: the
+lmbench-style program is not lmbench, and the selftests are not upstream
+kselftests.
+
+| Suite | Checked by | Gate |
+|---|---|---|
+| Capabilities | `scripts/bench/score.py` | 50 of 50 is the current level |
+| Selftests (kselftest style) | `bench/user/kselftest_lite.c`, run on every boot | every check; it also passes on Linux |
+| lmbench-style rows | `scripts/bench/lmbench_check.py` (KVM) | every row verifies its result |
+| Boot conformance | `scripts/bench/boot_conformance.py` | every check on every boot |
+| Rust vs C performance | `scripts/bench/perf.py` (KVM, GCE) | at most 5% slower per operation |
+
+Line coverage is a further gate (95%). Goals for it: 95%, then 99%.
+A change is kept only if the first four suites stay complete.

@@ -19,3 +19,6 @@ pub mod acpi;
 pub mod smp;
 pub mod virtio;
 pub mod linux;
+pub mod dhcp;
+pub mod gpt;
+pub mod scsi;
