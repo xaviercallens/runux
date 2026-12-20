@@ -71,12 +71,12 @@ Geometric mean: +14.2%. Worst: +273.0%. Limit: +5% per operation. **FAIL**
 - The C twin is the same first-fit algorithm as `kcore::heap`. With talc on the
   Rust side the row compares two different allocators, not two languages. Had
   talc passed, the row would no longer have measured the cost of Rust.
-- The unchanged C twins do not time the same in the two images
+- The unchanged C twins did not time the same across these runs
   (`heap_8alloc_8free` 243 against 150 cycles, `frame_alloc_free` about 1826
-  against 1083), in every run of each. The cause was not investigated; code or
-  data placement is a guess. Absolute cycles are therefore only roughly
-  comparable between images. Even so, talc's Rust time (561) is over twice the
-  current heap's (256).
+  against 1083). A later independent run of the current heap measured the C
+  twin at 149 cycles (Rust 157, still +6.2%, FAIL), so the gap is variance
+  between runs or host, not a property of either image. The cause was not
+  investigated. Compare ratios within a run, not absolute cycles.
 - The benchmark is a favourable case for first fit: a nearly empty 64 KiB arena
   where all blocks merge back after every round. It says nothing about a
   fragmented heap, where first fit walks a long list and talc's bins should
