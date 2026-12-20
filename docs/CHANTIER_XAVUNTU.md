@@ -27,8 +27,9 @@ traite pas `unsafe` ni la concurrence.
 
 - RunuX : spécifications Lean dans `specs/lean4`, construites en CI avec
   `--wfail`. Elles décrivent des modèles (N1), sans lien mécanique avec le Rust.
-- rusty-SUNDIALS : 36 `sorry` et 40 occurrences d'`axiom` dans `proofs/` et
-  `formal_proofs/`. Son README dit « formally verified » : à corriger d'abord.
+- rusty-SUNDIALS (`70c1d1c`, mesuré le 2026-12-20 avec `scripts/proof_debt.py`,
+  hors commentaires) : 74 fichiers Lean, 17 `sorry`, 0 `admit`, 33 `axiom`.
+  Son README doit dire qu'il n'est pas vérifié formellement.
 
 ## Phases et étapes
 
