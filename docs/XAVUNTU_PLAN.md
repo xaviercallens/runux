@@ -15,6 +15,7 @@ Une phase est terminée quand ses vérifications passent, pas avant.
 | `mmap` de fichier 64 Ko | 3,7 fois Linux |
 | Aller-retour UDP depuis l'hôte | 991 µs contre 315 µs, non analysé |
 | Contrôle de performance du tas (+5 %) | instable, avec ou sans le travail Ubuntu |
+| Couverture de code avec le travail Ubuntu | 94,1 %, sous le seuil de 95 % |
 
 Limites actuelles du code, toutes bloquantes avant un vrai Ubuntu : 8 tâches,
 16 descripteurs par processus, 32 fichiers ouverts, fichiers de 64 Ko, tas noyau
