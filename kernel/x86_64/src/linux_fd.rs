@@ -116,7 +116,7 @@ const POLLNVAL: u16 = 0x20;
 /// console reads end of file at once, so it is ready too.
 fn events(kind: Kind) -> Option<u16> {
     Some(match kind {
-        Kind::File { .. } | Kind::Null | Kind::Zero | Kind::Console => POLLIN | POLLOUT,
+        Kind::File { .. } | Kind::Null | Kind::Zero | Kind::Random | Kind::Console => POLLIN | POLLOUT,
         Kind::PipeRead(p) => io(|io| {
             let data = if io.pipes[p].is_empty() { 0 } else { POLLIN };
             let hup = if io.files.any(|k| k == Kind::PipeWrite(p)) { 0 } else { POLLHUP };

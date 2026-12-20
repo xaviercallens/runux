@@ -100,6 +100,7 @@ for needle in \
     "RunuX x86_64 kernel: long mode" \
     "[SUMMARY] total=" \
     "[NET] PASS net_arp_icmp" \
+    "[RANDOM] passed=3 of 3" \
     "[SUCCESS] RunuX x86_64 kernel finished its test run"
 do
     if ! grep -qF "$needle" "$LOG"; then

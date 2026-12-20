@@ -12,7 +12,7 @@ use crate::idt::TrapFrame;
 use crate::process::{self, Fpu, FPU_INIT};
 use crate::sync::Global;
 use crate::uspace::{self, AddressSpace, LoadError, LINUX_BASE, USER_TOP};
-use crate::{entry, frames, gdt, heap, irq, port, sched, seccomp, serial, time};
+use crate::{entry, frames, gdt, heap, irq, port, random, sched, seccomp, serial, time};
 use kcore::seccomp::Action;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -95,6 +95,8 @@ enum Kind {
     Udp,
     /// `/dev/kmsg`: the next record to read and the `open` flags.
     Kmsg { next: u64, flags: u64 },
+    /// /dev/random and /dev/urandom (`random`).
+    Random,
 }
 
 struct Io {
@@ -551,6 +553,7 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         269 => dir::faccessat(pid, a[0], a[1], a[2]),
         280 => dir::utimensat(pid, a[0], a[1]),
         293 => pipe(pid, a[0], a[1]),
+        318 => random::getrandom(space(pid), a[0], a[1], a[2], || interrupted(pid)),
         _ => {
             if TRACE_UNKNOWN.load(Ordering::Relaxed) {
                 kprintln!("[INFO] unknown system call {}", nr);
@@ -579,6 +582,13 @@ pub static TRACE_UNKNOWN: core::sync::atomic::AtomicBool = core::sync::atomic::A
 
 /// Internal: a signal interrupted a blocked call. Not a Linux errno.
 const RESTART: u64 = 512;
+
+/// Between chunks of a long request: let others run; true if a signal waits.
+fn interrupted(pid: usize) -> bool {
+    sched::yield_now();
+    cpu::irq_window();
+    proc(pid, |p| p.signals.peek().is_some())
+}
 
 /// Give up the CPU while a call cannot progress.
 fn block(pid: usize) -> Result<(), u64> {
@@ -872,6 +882,7 @@ fn open_path(pid: usize, path: &str, flags: u64) -> Sys {
         "/dev/kmsg" => syslog::open_kmsg(flags),
         "/dev/null" => Kind::Null,
         "/dev/zero" => Kind::Zero,
+        "/dev/random" | "/dev/urandom" => Kind::Random,
         _ => io(|io| {
             let fs = io.fs.get_or_insert_with(RamFs::new);
             if flags & O_CREAT != 0 {
@@ -939,6 +950,7 @@ fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
         Kind::Console | Kind::Null => {}
         Kind::Udp => return Err(errno::EINVAL),
         Kind::Kmsg { .. } => return syslog::read_kmsg(pid, file, ptr, len),
+        Kind::Random => done = random::to_user(space, ptr, len, || interrupted(pid))?,
         Kind::Zero => {
             while done < len {
                 let n = (len - done).min(CHUNK as u64);
@@ -1009,6 +1021,9 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     if matches!(kind, Kind::Kmsg { .. }) {
         return syslog::write_kmsg(&space, ptr, len);
     }
+    if kind == Kind::Random {
+        return random::mix_user(space, ptr, len);
+    }
     if let Kind::File { handle, .. } = kind {
         if io(|io| io.status[file] & O_APPEND != 0) {
             io(|io| {
@@ -1075,7 +1090,7 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
                 }
                 n
             }
-            Kind::Null | Kind::Zero | Kind::PipeRead(_) | Kind::Kmsg { .. } => want,
+            Kind::Null | Kind::Zero | Kind::Random | Kind::PipeRead(_) | Kind::Kmsg { .. } => want,
         };
         done += n as u64;
     }
@@ -1091,7 +1106,7 @@ fn fstat(pid: usize, fd: u64, out: u64) -> Sys {
             io(|io| io.fs.as_ref().map_or(Err(FsError::BadFd), |fs| fs.handle_meta(handle))).map_err(fs_errno)?,
         ),
         Kind::PipeRead(p) | Kind::PipeWrite(p) => (p as u64 + 1, 0, FIFO | 0o600),
-        Kind::Console | Kind::Null | Kind::Zero => (file as u64 + 1, 0, CHARACTER | 0o666),
+        Kind::Console | Kind::Null | Kind::Zero | Kind::Random => (file as u64 + 1, 0, CHARACTER | 0o666),
         Kind::Kmsg { .. } => (file as u64 + 1, 0, CHARACTER | 0o644),
         Kind::Udp => (file as u64 + 1, 0, 0o140_000 | 0o666),
     };
@@ -1103,7 +1118,7 @@ fn lseek(pid: usize, fd: u64, offset: u64, whence: u64) -> Sys {
     let handle = match kind {
         Kind::Kmsg { flags, .. } => return syslog::seek_kmsg(file, flags, offset, whence),
         Kind::File { handle, .. } => handle,
-        Kind::Null | Kind::Zero => return Ok(0),
+        Kind::Null | Kind::Zero | Kind::Random => return Ok(0),
         _ => return Err(errno::ESPIPE),
     };
     io(|io| {

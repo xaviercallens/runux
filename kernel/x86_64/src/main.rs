@@ -27,6 +27,7 @@ mod mem;
 mod paging;
 mod port;
 mod process;
+mod random;
 mod sched;
 mod seccomp;
 mod smp;
@@ -41,6 +42,7 @@ mod tests_fork;
 mod tests_klog;
 mod tests_linux;
 mod tests_seccomp;
+mod tests_random;
 mod tests_smp;
 mod tests_user;
 mod tests_v2;
@@ -206,6 +208,7 @@ pub extern "C" fn kmain() -> ! {
     idt::install();
     irq::init();
     sched::init();
+    random::init();
 
     let (_passed, _failed) = testing::run_all(tests::ALL);
     // Outside the scored catalogue: needs QEMU's user network (see the test).
@@ -232,6 +235,9 @@ pub extern "C" fn kmain() -> ! {
         port::qemu_exit(0x11);
     }
     if !tests_seccomp::run() {
+        port::qemu_exit(0x11);
+    }
+    if !tests_random::run_all() {
         port::qemu_exit(0x11);
     }
     // Only on request: `multiboot2 <kernel> lmbench`.
