@@ -31,6 +31,15 @@ interval of the median are reported. Compilers: `rustc` (release, LLVM) and
 32-byte boundaries. The gate is at most +5% per operation
 (`scripts/bench/perf.py`). Timings from QEMU without KVM are ignored.
 
+### Local gate
+
+One boot is not enough: `heap_8alloc_8free` and `queue_2push_2pop` move by
+several points between boots of the same image. `scripts/bench/perf_gate.sh`
+boots 5 times under KVM with the guest pinned to one host CPU (`PERF_CPUS`,
+`PERF_BOOTS`), takes for each operation the median of the per-boot Rust/C
+differences, and applies the same 5% limit. A failed boot fails the gate. The
+GCE run is still judged from its single boot.
+
 ## Results
 
 - [Google Compute Engine](benchmark/perf-gce.md)
