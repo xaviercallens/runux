@@ -58,6 +58,7 @@ It runs under QEMU and on Google Compute Engine (UEFI VMs).
 | ACPI table parsing | RSDP, RSDT/XSDT, MADT only (no AML) | C50 |
 | Secondary CPUs | Up to 3 started and run posted jobs; no SMP scheduling, no TLB shootdown | C47 |
 | Virtio block and network | Polled drivers over modern and legacy virtio PCI: virtio-blk and virtio-scsi sectors, DHCP offer and ARP on virtio-net; no interrupts, no IP stack. The GCE boot disk is only read | C48–C49 |
+| ARP and ICMP echo | Neighbour cache filled by ARP replies and received IPv4; echo requests answered; `ping` to QEMU's user-network gateway; UDP `send` resolves an unknown address by ARP. No routing, no fragments, no IP options | `[NET] PASS net_arp_icmp` at boot (not part of the score) |
 
 ## Linux programs
 

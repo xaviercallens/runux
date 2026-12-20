@@ -8,6 +8,7 @@ pub mod bitmap;
 pub mod elf;
 pub mod funnel;
 pub mod udp;
+pub mod icmp;
 pub mod heap;
 pub mod logring;
 pub mod queue;
