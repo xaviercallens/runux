@@ -113,7 +113,7 @@ porter sur OSTD maintenant.** La décision reste à prendre par le propriétaire
 
 Tout se fait sans `sudo`, dans un dossier hors du dépôt, avec `RUSTUP_HOME` et
 `CARGO_HOME` séparés. Chaque QEMU ou uhyve est lancé sous
-`flock /mnt/data/xdev-cache/tmp/qemu.lock`, épinglé avec `taskset -c 2`
+`flock <fichier-verrou>`, épinglé avec `taskset -c 2`
 (RunuX : `-c 2,3`, 2 CPU). Les scripts de mesure sont restés hors du dépôt.
 
 - RunuX : `QEMU_EXTRA_ARGS="-enable-kvm -cpu host" scripts/h0_sundials.sh CLONE`.
