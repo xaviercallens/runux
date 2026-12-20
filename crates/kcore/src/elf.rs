@@ -206,6 +206,8 @@ pub fn parse(data: &[u8], user_base: u64, user_top: u64) -> Result<Image, ElfErr
     let mut result = Ok(());
     while i < phnum {
         result = add_header(&mut image, data, phoff, i, user_base, user_top);
+        // Not `result.is_err()`: Aeneas has no model of `Result::is_err`.
+        #[allow(clippy::redundant_pattern_matching)]
         if let Err(_) = result {
             break;
         }

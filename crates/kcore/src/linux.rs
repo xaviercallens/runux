@@ -265,9 +265,11 @@ pub const fn blockable(mask: u64) -> u64 {
 
 /// CHLD, CONT, URG, WINCH are ignored by default. There is no job control, so
 /// the stop signals are ignored too.
+#[allow(clippy::manual_range_contains)]
 fn ignored_by_default(sig: u64) -> bool {
-    // Comparisons rather than a `matches!` on ranges: the Lean translation
-    // of a match on integer literals is slow to reason about.
+    // Comparisons rather than a `matches!` on ranges or `contains`: Aeneas
+    // has no model of `RangeInclusive::contains`, and the Lean translation of
+    // a match on integer literals is slow to reason about.
     (17 <= sig && sig <= 23) || sig == 28
 }
 
@@ -289,6 +291,9 @@ impl SigState {
         Self { actions: [DFL; NSIG as usize], pending: 0, blocked: 0 }
     }
 
+    // Not `(1..=NSIG).contains(&sig)`: Aeneas has no model of
+    // `RangeInclusive::contains`.
+    #[allow(clippy::manual_range_contains)]
     pub fn valid(sig: u64) -> bool {
         1 <= sig && sig <= NSIG
     }

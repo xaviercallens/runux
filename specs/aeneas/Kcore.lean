@@ -417,7 +417,7 @@ def elf.add_header
         | core.result.Result.Err e => ok (core.result.Result.Err e, image)
 
 /-- [kcore::elf::parse]: loop body 0:
-    Source: 'crates/kcore/src/elf.rs', lines 207:4-213:5
+    Source: 'crates/kcore/src/elf.rs', lines 207:4-215:5
     Visibility: public -/
 @[rust_loop_body]
 def elf.parse_loop.body
@@ -437,7 +437,7 @@ def elf.parse_loop.body
   else ok (done (image, core.result.Result.Ok ()))
 
 /-- [kcore::elf::parse]: loop 0:
-    Source: 'crates/kcore/src/elf.rs', lines 207:4-213:5
+    Source: 'crates/kcore/src/elf.rs', lines 207:4-215:5
     Visibility: public -/
 @[rust_loop]
 def elf.parse_loop
@@ -451,7 +451,7 @@ def elf.parse_loop
     (image, i)
 
 /-- [kcore::elf::parse]:
-    Source: 'crates/kcore/src/elf.rs', lines 177:0-219:1
+    Source: 'crates/kcore/src/elf.rs', lines 177:0-221:1
     Visibility: public -/
 def elf.parse
   (data : Slice Std.U8) (user_base : Std.U64) (user_top : Std.U64) :
@@ -886,7 +886,7 @@ def linux.blockable (mask : Std.U64) : Result Std.U64 := do
   ok (mask &&& i3)
 
 /-- [kcore::linux::ignored_by_default]:
-    Source: 'crates/kcore/src/linux.rs', lines 268:0-272:1 -/
+    Source: 'crates/kcore/src/linux.rs', lines 269:0-274:1 -/
 def linux.ignored_by_default (sig : Std.U64) : Result Bool := do
   if 17#u64 <= sig
   then if sig <= 23#u64
@@ -895,7 +895,7 @@ def linux.ignored_by_default (sig : Std.U64) : Result Bool := do
   else ok (sig = 28#u64)
 
 /-- [kcore::linux::SigState]
-    Source: 'crates/kcore/src/linux.rs', lines 281:0-285:1
+    Source: 'crates/kcore/src/linux.rs', lines 283:0-287:1
     Visibility: public -/
 structure linux.SigState where
   actions : Array linux.SigAction 64#usize
@@ -903,7 +903,7 @@ structure linux.SigState where
   blocked : Std.U64
 
 /-- [kcore::linux::{kcore::linux::SigState}::valid]:
-    Source: 'crates/kcore/src/linux.rs', lines 292:4-294:5
+    Source: 'crates/kcore/src/linux.rs', lines 297:4-299:5
     Visibility: public -/
 def linux.SigState.valid (sig : Std.U64) : Result Bool := do
   if 1#u64 <= sig
@@ -911,7 +911,7 @@ def linux.SigState.valid (sig : Std.U64) : Result Bool := do
   else ok false
 
 /-- [kcore::linux::{kcore::linux::SigState}::action]:
-    Source: 'crates/kcore/src/linux.rs', lines 296:4-298:5
+    Source: 'crates/kcore/src/linux.rs', lines 301:4-303:5
     Visibility: public -/
 def linux.SigState.action
   (self : linux.SigState) (sig : Std.U64) : Result linux.SigAction := do
@@ -920,7 +920,7 @@ def linux.SigState.action
   Array.index_usize self.actions i1
 
 /-- [kcore::linux::{kcore::linux::SigState}::set_action]:
-    Source: 'crates/kcore/src/linux.rs', lines 301:4-307:5
+    Source: 'crates/kcore/src/linux.rs', lines 306:4-312:5
     Visibility: public -/
 def linux.SigState.set_action
   (self : linux.SigState) (sig : Std.U64) (action : linux.SigAction) :
@@ -942,7 +942,7 @@ def linux.SigState.set_action
   else ok (ok1, self)
 
 /-- [kcore::linux::{kcore::linux::SigState}::ignores]:
-    Source: 'crates/kcore/src/linux.rs', lines 309:4-318:5 -/
+    Source: 'crates/kcore/src/linux.rs', lines 314:4-323:5 -/
 def linux.SigState.ignores
   (self : linux.SigState) (sig : Std.U64) : Result Bool := do
   let sa ← linux.SigState.action self sig
@@ -954,7 +954,7 @@ def linux.SigState.ignores
     else ok false
 
 /-- [kcore::linux::{kcore::linux::SigState}::send]:
-    Source: 'crates/kcore/src/linux.rs', lines 320:4-324:5
+    Source: 'crates/kcore/src/linux.rs', lines 325:4-329:5
     Visibility: public -/
 def linux.SigState.send
   (self : linux.SigState) (sig : Std.U64) : Result linux.SigState := do
@@ -971,7 +971,7 @@ def linux.SigState.send
   else ok self
 
 /-- [kcore::linux::{kcore::linux::SigState}::kill_pending]:
-    Source: 'crates/kcore/src/linux.rs', lines 330:4-332:5
+    Source: 'crates/kcore/src/linux.rs', lines 335:4-337:5
     Visibility: public -/
 def linux.SigState.kill_pending (self : linux.SigState) : Result Bool := do
   let i ← linux.bit linux.SIGKILL
@@ -979,7 +979,7 @@ def linux.SigState.kill_pending (self : linux.SigState) : Result Bool := do
   ok (i1 != 0#u64)
 
 /-- [kcore::linux::unix_seconds]:
-    Source: 'crates/kcore/src/linux.rs', lines 453:0-460:1
+    Source: 'crates/kcore/src/linux.rs', lines 458:0-465:1
     Visibility: public -/
 def linux.unix_seconds
   (year : Std.U64) (month : Std.U64) (day : Std.U64) (h : Std.U64)
@@ -1161,15 +1161,18 @@ def udp.bytes_equal
     else udp.bytes_equal_loop frame «at» want 0#usize
 
 /-- [kcore::udp::be16]:
-    Source: 'crates/kcore/src/udp.rs', lines 53:0-55:1 -/
+    Source: 'crates/kcore/src/udp.rs', lines 54:0-56:1 -/
 def udp.be16 (bytes : Slice Std.U8) («at» : Std.Usize) : Result Std.U16 := do
   let i ← Slice.index_usize bytes «at»
-  let i1 ← «at» + 1#usize
-  let i2 ← Slice.index_usize bytes i1
-  ok (core.num.U16.from_be_bytes (Array.make 2#usize [ i, i2 ]))
+  let i1 ← lift (UScalar.cast .U16 i)
+  let i2 ← i1 <<< 8#i32
+  let i3 ← «at» + 1#usize
+  let i4 ← Slice.index_usize bytes i3
+  let i5 ← lift (UScalar.cast .U16 i4)
+  ok (i2 ||| i5)
 
 /-- [kcore::udp::arp_reply]:
-    Source: 'crates/kcore/src/udp.rs', lines 64:0-82:1
+    Source: 'crates/kcore/src/udp.rs', lines 65:0-83:1
     Visibility: public -/
 def udp.arp_reply
   (frame : Slice Std.U8) (mac : Array Std.U8 6#usize)
@@ -1266,7 +1269,7 @@ def udp.arp_reply
     else ok none
 
 /-- [kcore::udp::parse]:
-    Source: 'crates/kcore/src/udp.rs', lines 85:0-115:1
+    Source: 'crates/kcore/src/udp.rs', lines 86:0-116:1
     Visibility: public -/
 def udp.parse
   (frame : Slice Std.U8) (ip : Array Std.U8 4#usize) (port : Std.U16) :
@@ -1381,7 +1384,7 @@ def udp.parse
                 else ok none
 
 /-- [kcore::udp::build]:
-    Source: 'crates/kcore/src/udp.rs', lines 118:0-138:1
+    Source: 'crates/kcore/src/udp.rs', lines 119:0-139:1
     Visibility: public -/
 def udp.build
   (out : Array Std.U8 1514#usize) (mac : Array Std.U8 6#usize)

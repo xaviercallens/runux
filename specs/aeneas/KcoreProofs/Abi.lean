@@ -270,15 +270,19 @@ theorem kill_pending_spec (s : linux.SigState) :
   unfold linux.SigState.kill_pending
   simp only [linux.SIGKILL]
   step*
-  have hi : i.bv = 256#64 := by apply BitVec.eq_of_toNat_eq; simp [i_post]
-  rw [← UScalar.bv_toNat, BitVec.testBit_toNat]
-  have : (i1 != 0#u64) = (i1.bv != 0#64) := by
-    simp [bne, UScalar.eq_equiv_bv_eq]
-  rw [this]
-  simp only [U64.bv] at *
-  simp only [i1_post1, hi]
-  generalize s.pending.bv = x
-  bv_decide
+  have hv : i1.val = s.pending.val &&& 2 ^ 8 := by
+    have h1 : i1.val = s.pending.val &&& i.val := by
+      simp only [UScalar.val] at *
+      rw [i1_post1, BitVec.toNat_and]
+    rw [h1, i_post]
+  have hne : (i1 != 0#u64) = decide (i1.val ≠ 0) := by
+    simp only [ne_eq, decide_not]
+    by_cases h : i1 = 0#u64
+    · simp [h]
+    · have : i1.val ≠ 0 := fun h0 => h (UScalar.eq_of_val_eq (by simpa using h0))
+      simp [h, this]
+  rw [hne, hv, Nat.and_two_pow]
+  cases s.pending.val.testBit 8 <;> simp
 
 /-- The invariant every `Pipe` keeps. -/
 def PipeInv (p : linux.Pipe) : Prop := p.head.val < 4096 ∧ p.len.val ≤ 4096
@@ -330,6 +334,32 @@ theorem write_loop_spec (p : linux.Pipe) (data : Slice U8) (n : Usize)
     · have hkn : k.val = n.val := by scalar_tac
       exact ⟨hh, hl, hold, fun j hj => hnew j (by omega)⟩
   · exact ⟨hk, hs⟩
+
+theorem pipe_new_spec : linux.Pipe.new ⦃ p => PipeInv p ∧ contents p = [] ⦄ := by
+  unfold linux.Pipe.new
+  simp [PipeInv, contents]
+
+theorem pipe_clear_spec (p : linux.Pipe) :
+    linux.Pipe.clear p ⦃ q => PipeInv q ∧ contents q = [] ⦄ := by
+  unfold linux.Pipe.clear
+  simp [PipeInv, contents]
+
+theorem pipe_len_spec (p : linux.Pipe) :
+    linux.Pipe.impl.len p ⦃ n => n.val = (contents p).length ⦄ := by
+  unfold linux.Pipe.impl.len
+  simp [contents_length]
+
+theorem pipe_is_empty_spec (p : linux.Pipe) :
+    linux.Pipe.is_empty p ⦃ b => b = true ↔ contents p = [] ⦄ := by
+  unfold linux.Pipe.is_empty
+  simp [contents, UScalar.eq_equiv]
+
+theorem pipe_space_spec (p : linux.Pipe) (hinv : PipeInv p) :
+    linux.Pipe.space p ⦃ n => n.val = 4096 - p.len.val ⦄ := by
+  unfold linux.Pipe.space
+  simp only [linux.PIPE_SIZE]
+  obtain ⟨_, hlen⟩ := hinv
+  step*
 
 /-- `write` accepts as much as fits (`Pipe.write` of `RunuxSpec.LinuxAbi`):
 the count is `min data.len (4096 - len)` and those bytes are appended in

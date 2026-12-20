@@ -49,9 +49,10 @@ fn bytes_equal(frame: &[u8], at: usize, want: &[u8]) -> bool {
     true
 }
 
-/// The big-endian 16-bit word at `at`.
+/// The big-endian 16-bit word at `at` (shift and or, which the proofs in
+/// `specs/aeneas/` handle more easily than `from_be_bytes`).
 fn be16(bytes: &[u8], at: usize) -> u16 {
-    u16::from_be_bytes([bytes[at], bytes[at + 1]])
+    (bytes[at] as u16) << 8 | bytes[at + 1] as u16
 }
 
 // `arp_reply` and `parse` compare bytes one by one and test lengths before
@@ -293,6 +294,15 @@ mod tests {
     }
 
     #[test]
+    fn be16_matches_from_be_bytes() {
+        for a in 0..=255u8 {
+            for b in [0u8, 1, 0x7F, 0x80, 0xFE, 0xFF] {
+                assert_eq!(be16(&[9, a, b], 1), u16::from_be_bytes([a, b]));
+            }
+        }
+    }
+
+    #[test]
     fn arp_reply_matches_the_slice_version() {
         let mut rng = Rng(0x1234_5678);
         let mut answered = 0;
@@ -303,7 +313,7 @@ mod tests {
             }
             f[12..22].copy_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 1]);
             f[38..42].copy_from_slice(&[10, 0, 2, 15]);
-            if rng.next() % 2 == 0 {
+            if rng.next() & 1 == 0 {
                 let at = 12 + (rng.next() % 30) as usize;
                 f[at] ^= 1 << (rng.next() % 8);
             }

@@ -269,6 +269,14 @@ theorem segment_default_spec : elf.Segment.Insts.CoreDefaultDefault.default ⦃ 
   unfold elf.Segment.Insts.CoreDefaultDefault.default
   simp [core.default.DefaultBool.default]
 
+/-- `Image::segments` returns the first `count` segments. -/
+theorem segments_spec (img : elf.Image) (hc : img.count.val ≤ 8) :
+    elf.Image.impl.segments img ⦃ s => s.val = img.segments.val.take img.count.val ⦄ := by
+  unfold elf.Image.impl.segments
+  step*
+  rw [s_post]
+  simp
+
 /-- **Main theorem.** For every byte slice and every layout, the translated
 `kcore::elf::parse` does not panic, and an image it returns satisfies
 `Valid` of `RunuxSpec.ElfLoader`: at most 8 segments, each `SegmentOk` for
