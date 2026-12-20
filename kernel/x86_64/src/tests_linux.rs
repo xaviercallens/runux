@@ -169,6 +169,18 @@ fn limits() -> bool {
     ends(Some("limits"), exit_status(0))
 }
 
+/// Directories and the working directory, checked by the program itself;
+/// it removes what it creates.
+fn directories() -> bool {
+    let nodes = linux::fs_nodes();
+    let ok = ends(Some("dirs"), exit_status(0));
+    let kept = linux::fs_nodes() == nodes;
+    if !kept {
+        kprintln!("[INFO] linux mode dirs: {} nodes before, {} after", nodes, linux::fs_nodes());
+    }
+    ok && kept
+}
+
 /// The bounds of the in-memory filesystem. Its names are never removed, so it
 /// is discarded afterwards.
 fn filesystem_full() -> bool {
@@ -220,7 +232,7 @@ pub fn run_all() -> bool {
         kprintln!("[LINUX] FAIL install");
         return false;
     }
-    let cases: [(&str, fn() -> bool); 9] = [
+    let cases: [(&str, fn() -> bool); 10] = [
         ("msrs", msrs),
         ("address_space", address_space),
         ("program_checks", program_checks),
@@ -229,6 +241,7 @@ pub fn run_all() -> bool {
         ("refusals", refusals),
         ("limits", limits),
         ("out_of_memory", out_of_memory),
+        ("directories", directories),
         ("filesystem_full", filesystem_full),
     ];
     let mut passed = 0;
@@ -287,23 +300,67 @@ pub fn busybox() -> bool {
     linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
     let mut passed = 0;
     for args in cases {
-        let flags = cpu::irq_save();
-        let status = linux::spawn(elf, args).ok().flatten().and_then(|pid| {
-            let end = irq::ticks() + 3_000;
-            while linux::is_running(pid) && irq::ticks() < end {
-                sched::sleep(1);
-            }
-            let ended = !linux::is_running(pid);
-            linux::abort_all();
-            ended.then(|| linux::last_status(pid))
-        });
-        cpu::irq_restore(flags);
+        let status = run_busybox(elf, args);
         passed += usize::from(status == Some(exit_status(0)));
         kprintln!("[BUSYBOX] status {:?}", status);
     }
+    passed += usize::from(busybox_dirs(elf));
     linux::TRACE_UNKNOWN.store(false, core::sync::atomic::Ordering::Relaxed);
-    kprintln!("[BUSYBOX] passed={} of 3", passed);
-    passed == 3
+    kprintln!("[BUSYBOX] passed={} of {}", passed, cases.len() + 1);
+    passed == cases.len() + 1
+}
+
+fn run_busybox(elf: &[u8], args: &[&[u8]]) -> Option<u32> {
+    let flags = cpu::irq_save();
+    let status = linux::spawn(elf, args).ok().flatten().and_then(|pid| {
+        let end = irq::ticks() + 3_000;
+        while linux::is_running(pid) && irq::ticks() < end {
+            sched::sleep(1);
+        }
+        let ended = !linux::is_running(pid);
+        linux::abort_all();
+        ended.then(|| linux::last_status(pid))
+    });
+    cpu::irq_restore(flags);
+    status
+}
+
+/// Directory applets. scripts/ubuntu_busybox.sh runs the same line with
+/// `busybox sh -c` on Linux and compares the output. Here each command is its
+/// own process (busybox's shell forks with `clone`, which RunuX lacks), and
+/// as with `&&` the first failure stops the line.
+const DIRS_SCRIPT: &[u8] = b"mkdir -p /tmp/a/b && touch /tmp/a/f && ls /tmp/a && rm -r /tmp/a && ls /tmp";
+
+fn busybox_dirs(elf: &[u8]) -> bool {
+    // A fresh filesystem, as Linux's side starts from an empty directory:
+    // earlier programs (kselftest_lite) leave files in /tmp.
+    if !(linux::reset_fs() && linux::install("lx", LINUX_ELF)) {
+        return false;
+    }
+    linux::clear_console();
+    let mut ok = true;
+    for command in DIRS_SCRIPT.split(|&b| b == b'&').filter(|c| !c.is_empty()) {
+        let mut args: [&[u8]; 8] = [b"busybox"; 8];
+        let mut argc = 1;
+        for word in command.split(|&b| b == b' ').filter(|w| !w.is_empty()) {
+            if let Some(slot) = args.get_mut(argc) {
+                *slot = word;
+            }
+            argc += 1;
+        }
+        let status = (argc <= args.len()).then(|| run_busybox(elf, &args[..argc])).flatten();
+        kprintln!("[BUSYBOX] status {:?}", status);
+        if status != Some(exit_status(0)) {
+            ok = false;
+            break;
+        }
+    }
+    let mut out = [0u8; 1024];
+    let n = linux::console(&mut out);
+    for line in out[..n].split(|&b| b == b'\n') {
+        kprintln!("[BUSYBOX-DIRS] {}", core::str::from_utf8(line).unwrap_or("(not UTF-8)"));
+    }
+    ok
 }
 
 /// Run bench/user/udp_server.c until a client tells it to quit.
