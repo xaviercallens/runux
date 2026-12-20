@@ -32,7 +32,7 @@ static i64 sys6(i64 nr, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 #define sys5(n, a, b, c, d, e) sys6(n, (i64)(a), (i64)(b), (i64)(c), (i64)(d), (i64)(e), 0)
 
 enum {
-    READ = 0, WRITE = 1, CLOSE = 3, PIPE = 22, GETPID = 39, FORK = 57, EXECVE = 59, EXIT = 60,
+    READ = 0, WRITE = 1, CLOSE = 3, PIPE = 22, GETPID = 39, CLONE = 56, FORK = 57, EXECVE = 59, EXIT = 60,
     WAIT4 = 61, KILL = 62, GETPPID = 110, PRCTL = 157, CLOCK_GETTIME = 228, EXIT_GROUP = 231,
     SECCOMP = 317,
 };
@@ -45,7 +45,11 @@ enum { SET_MODE_STRICT = 0, SET_MODE_FILTER = 1, GET_ACTION_AVAIL = 2 };
 #define RET_ALLOW 0x7fff0000U
 #define ARCH_X86_64 0xc000003eU
 #define SIGKILL 9
+#define SIGCHLD 17
 #define SIGSYS 31
+#define CLONE_PARENT_SETTID 0x00100000
+#define CLONE_CHILD_CLEARTID 0x00200000
+#define CLONE_CHILD_SETTID 0x01000000
 /// An errno no system call returns by itself, so it can only be the filter's.
 #define FILTER_ERRNO 1234
 
@@ -247,6 +251,29 @@ static void killed(void) {
         leave(killed_by(wait_status(grandchild), SIGSYS) ? 0 : 1);
     }
     check("filter_kill_inherited_by_fork", exited(wait_status(child), 0));
+    // The same through clone(2) as a C library's fork() calls it: escaping
+    // the filter there would bypass it entirely.
+    child = sys0(FORK);
+    if (child == 0) {
+        sys5(PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        install(policy, sizeof policy / sizeof *policy);
+        int tid = 0;
+        i64 grandchild = sys5(CLONE, CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD, 0, 0, &tid, 0);
+        if (grandchild == 0) {
+            int ok = sys0(GETPPID) == -FILTER_ERRNO && sys2(PRCTL, PR_GET_SECCOMP, 0) == 2 &&
+                     sys5(PRCTL, PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1;
+            leave(ok ? 0 : 1);
+        }
+        int ok = grandchild > 0 && exited(wait_status(grandchild), 0);
+        grandchild = sys5(CLONE, CLONE_PARENT_SETTID | SIGCHLD, 0, &tid, 0, 0);
+        if (grandchild == 0) {
+            sys2(KILL, 0x7fffffff, 0);
+            leave(0);
+        }
+        ok &= grandchild > 0 && tid == grandchild && killed_by(wait_status(grandchild), SIGSYS);
+        leave(ok ? 0 : 1);
+    }
+    check("filter_inherited_by_clone", exited(wait_status(child), 0));
     // The 32-bit entry is seen with its own arch, which the policy kills.
     child = sys0(FORK);
     if (child == 0) {
