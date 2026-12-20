@@ -43,7 +43,7 @@ def main() -> int:
     args = ap.parse_args()
 
     linux = checks(args.out / "linux-selftest.log")
-    runux_logs = sorted(args.out.glob("runux-*.log"))
+    runux_logs = sorted(args.out.glob("runux-[0-9]*.log"))
     runux = [checks(p) for p in runux_logs]
     names = sorted(set(linux).union(*runux))
     differ = [n for n in names if any(r.get(n) != linux.get(n) for r in runux) or linux.get(n) != "ok"]

@@ -51,7 +51,7 @@ printf 'set timeout=0\nset default=0\nmenuentry "RunuX" {\n multiboot2 /boot/run
 grub-mkrescue -o "$OUT/runux.iso" "$OUT/iso" > "$OUT/grub.log" 2>&1
 
 # One Linux initramfs per program, with the program as /init.
-for prog in lmbench_lite kselftest_lite; do
+for prog in lmbench_lite kselftest_lite udp_server; do
     python3 - "$ELF_DIR/$prog.elf" "$OUT/$prog.cpio" <<'PY'
 import sys
 out = bytearray()
@@ -101,6 +101,29 @@ linux() { # cpu, log, program
         -append "console=ttyS0 loglevel=0 panic=-1 isolcpus=1 mitigations=off rdinit=/init"
 }
 
+# A client on the host drives the same server program in both VMs at once.
+printf 'set timeout=0\nset default=0\nmenuentry "RunuX" {\n multiboot2 /boot/runux.elf netsrv\n boot\n}\n' \
+    > "$OUT/iso/boot/grub/grub.cfg"
+grub-mkrescue -o "$OUT/runux-net.iso" "$OUT/iso" >> "$OUT/grub.log" 2>&1
+PORT_R="${PORT_R:-17771}"
+PORT_L="${PORT_L:-17772}"
+net() { # port: a virtio card whose UDP port 7777 is reachable on the host
+    echo "-netdev user,id=net0,hostfwd=udp:127.0.0.1:$1-:7777 -device virtio-net-pci,netdev=net0,romfile="
+}
+cp "$OUT/disk.img" "$OUT/disk.net"
+# shellcheck disable=SC2046
+vm "$CPU_A" "$OUT/runux-net.log" $(net "$PORT_R") \
+    -drive file="$OUT/disk.net",format=raw,if=none,id=data -device virtio-blk-pci,drive=data \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 -cdrom "$OUT/runux-net.iso" & pid_r=$!
+# shellcheck disable=SC2046
+vm "$CPU_B" "$OUT/linux-net.log" $(net "$PORT_L") -kernel "$VMLINUZ" -initrd "$OUT/udp_server.cpio" \
+    -append "console=ttyS0 loglevel=0 panic=-1 net.ifnames=0 mitigations=off rdinit=/init" & pid_l=$!
+net_status=0
+python3 "$REPO/scripts/bench/dual_client.py" "$PORT_R" "$PORT_L" | tee "$OUT/NET_RUN.txt" || net_status=1
+[ "$net_status" -eq 0 ] || kill "$pid_r" "$pid_l" 2>/dev/null || true
+wait "$pid_r" || true
+wait "$pid_l" || true
+
 linux "$CPU_A" "$OUT/linux-selftest.log" kselftest_lite || true
 for i in $(seq 1 "$RUNS"); do
     # Swap cores every run so that neither kernel keeps the better one.
@@ -115,3 +138,4 @@ for i in $(seq 1 "$RUNS"); do
     echo "run $i done"
 done
 python3 "$REPO/scripts/bench/dual_report.py" "$OUT" --md "$OUT/DUAL_RUN.md"
+exit "$net_status"

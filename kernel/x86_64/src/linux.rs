@@ -6,6 +6,7 @@
 // kernel page tables: `user_trap` loads them on entry and the program's own on
 // return. Interrupts stay masked in the kernel, and only CPU 0 runs processes,
 // so no closure passed to `proc` or `io` can be re-entered.
+use crate::netsock;
 use crate::cpu::{self, irq_disable, irq_restore, irq_save};
 use crate::idt::TrapFrame;
 use crate::process::{self, Fpu, FPU_INIT};
@@ -73,6 +74,8 @@ enum Kind {
     File { handle: usize, flags: u64 },
     PipeRead(usize),
     PipeWrite(usize),
+    /// The one UDP socket (`netsock`).
+    Udp,
 }
 
 struct Io {
@@ -426,6 +429,10 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
             Ok(0)
         }
         39 => Ok(pid as u64),
+        41 => socket(pid, a[0], a[1]),
+        44 => sendto(pid, a[0], a[1], a[2], a[4], a[5]),
+        45 => recvfrom(pid, a[0], a[1], a[2], a[4], a[5]),
+        49 => bind(pid, a[0], a[1], a[2]),
         57 => fork(pid, f),
         59 => match execve(pid, a[0], a[1], a[2], f) {
             Ok(()) => return,
@@ -471,6 +478,90 @@ fn block(pid: usize) -> Result<(), u64> {
     // Lets the timer tick even when every task is blocked in the kernel.
     cpu::irq_window();
     Ok(())
+}
+
+// ---- UDP sockets -------------------------------------------------------
+
+const AF_INET: u16 = 2;
+const SOCK_DGRAM: u64 = 2;
+const SOCKADDR: usize = 16;
+
+fn socket(pid: usize, family: u64, kind: u64) -> Sys {
+    if family != u64::from(AF_INET) || kind != SOCK_DGRAM {
+        return Err(errno::EINVAL);
+    }
+    add_fd(pid, Kind::Udp, false)
+}
+
+/// The `sockaddr_in` at `ptr` as (address, port).
+fn sockaddr(pid: usize, ptr: u64, len: u64) -> Result<([u8; 4], u16), u64> {
+    let mut raw = [0u8; SOCKADDR];
+    if len < SOCKADDR as u64 {
+        return Err(errno::EINVAL);
+    }
+    space(pid).copy_from_user(ptr, SOCKADDR as u64, &mut raw).ok_or(errno::EFAULT)?;
+    if u16::from_le_bytes([raw[0], raw[1]]) != AF_INET {
+        return Err(errno::EINVAL);
+    }
+    Ok(([raw[4], raw[5], raw[6], raw[7]], u16::from_be_bytes([raw[2], raw[3]])))
+}
+
+fn udp_fd(pid: usize, fd: u64) -> Result<(), u64> {
+    match lookup(pid, fd)?.1 {
+        Kind::Udp => Ok(()),
+        _ => Err(errno::EINVAL),
+    }
+}
+
+fn bind(pid: usize, fd: u64, addr: u64, len: u64) -> Sys {
+    udp_fd(pid, fd)?;
+    let (_, port) = sockaddr(pid, addr, len)?;
+    if netsock::bind(port) {
+        Ok(0)
+    } else {
+        Err(errno::ENODEV)
+    }
+}
+
+fn sendto(pid: usize, fd: u64, ptr: u64, len: u64, addr: u64, addr_len: u64) -> Sys {
+    udp_fd(pid, fd)?;
+    let (ip, port) = sockaddr(pid, addr, addr_len)?;
+    let mut data = [0u8; kcore::udp::MAX_PAYLOAD];
+    if len > data.len() as u64 {
+        return Err(errno::EINVAL);
+    }
+    let n = space(pid).copy_from_user(ptr, len, &mut data).ok_or(errno::EFAULT)?;
+    if netsock::send(ip, port, &data[..n]) {
+        Ok(n as u64)
+    } else {
+        Err(errno::EINVAL)
+    }
+}
+
+fn recvfrom(pid: usize, fd: u64, ptr: u64, len: u64, addr: u64, addr_len: u64) -> Sys {
+    udp_fd(pid, fd)?;
+    let mut data = [0u8; kcore::udp::MAX_PAYLOAD];
+    loop {
+        if let Some((peer, n)) = netsock::poll(&mut data) {
+            let n = n.min(len as usize);
+            let space = space(pid);
+            if !space.copy_to_user(ptr, &data[..n]) {
+                return Err(errno::EFAULT);
+            }
+            if addr != 0 {
+                let mut raw = [0u8; SOCKADDR];
+                raw[..2].copy_from_slice(&AF_INET.to_le_bytes());
+                raw[2..4].copy_from_slice(&peer.port.to_be_bytes());
+                raw[4..8].copy_from_slice(&peer.ip);
+                let size = (SOCKADDR as u32).to_le_bytes();
+                if !space.copy_to_user(addr, &raw) || !space.copy_to_user(addr_len, &size) {
+                    return Err(errno::EFAULT);
+                }
+            }
+            return Ok(n as u64);
+        }
+        block(pid)?;
+    }
 }
 
 // ---- files -------------------------------------------------------------
@@ -626,6 +717,7 @@ fn read(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
     let mut done = 0;
     match kind {
         Kind::Console | Kind::Null => {}
+        Kind::Udp => return Err(errno::EINVAL),
         Kind::Zero => {
             while done < len {
                 let n = (len - done).min(CHUNK as u64);
@@ -705,6 +797,7 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
         space.copy_from_user(ptr + done, want as u64, &mut buf).ok_or(errno::EFAULT)?;
         let chunk = &buf[..want];
         let n = match kind {
+            Kind::Udp => return Err(errno::EINVAL),
             Kind::Console => {
                 serial::write_bytes(chunk);
                 io(|io| {
@@ -772,6 +865,7 @@ fn fstat(pid: usize, fd: u64, out: u64) -> Sys {
         }
         Kind::PipeRead(p) | Kind::PipeWrite(p) => (p, 0, FIFO | 0o600),
         Kind::Console | Kind::Null | Kind::Zero => (file, 0, CHARACTER | 0o666),
+        Kind::Udp => (file, 0, 0o140_000 | 0o666),
     };
     // struct stat of x86_64: ino 8, nlink 16, mode 24, size 48, blksize 56,
     // blocks 64; owner, device and times are zero.

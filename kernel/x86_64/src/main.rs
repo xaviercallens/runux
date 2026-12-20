@@ -22,6 +22,7 @@ mod idt;
 mod irq;
 mod linux;
 mod mb2;
+mod netsock;
 mod mem;
 mod paging;
 mod port;
@@ -217,6 +218,11 @@ pub extern "C" fn kmain() -> ! {
     // Only on request: `multiboot2 <kernel> lmbench`.
     let requested = mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "lmbench"));
     if requested && !tests_linux::lmbench() {
+        port::qemu_exit(0x11);
+    }
+    // Only on request: `multiboot2 <kernel> netsrv`.
+    let serve = mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "netsrv"));
+    if serve && !tests_linux::udp_server() {
         port::qemu_exit(0x11);
     }
     kprintln!("[SUCCESS] RunuX x86_64 kernel finished its test run");
