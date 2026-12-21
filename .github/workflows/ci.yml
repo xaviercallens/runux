@@ -90,6 +90,8 @@ jobs:
           python3 scripts/proof_debt.py --check scripts/proof_debt_baseline.json
       - name: H3/H4 sweep coordinator (retries, duplicates, dead workers, checkpoint, bit comparison)
         run: python3 scripts/h3/test_coordinator.py
+      - name: Companion launcher image check (X7, X8)
+        run: python3 scripts/xavuntu/test_companion.py
       - name: GPU inventory report matches its pinned source (G0)
         run: |
           python3 scripts/test_gpu_inventory.py
