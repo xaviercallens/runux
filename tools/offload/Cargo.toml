@@ -1,0 +1,17 @@
+[package]
+name = "runux-offload"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "G4: INT8 matrix products sent from a RunuX guest to a CPU server on the host over UDP"
+
+[dependencies]
+kcore = { path = "../../crates/kcore" }
+
+[[bin]]
+name = "offload-server"
+path = "src/bin/offload_server.rs"
+
+[[bin]]
+name = "offload-guest"
+path = "src/bin/offload_guest.rs"

@@ -395,6 +395,19 @@ pub fn sweep_worker() -> bool {
     status == Some(exit_status(0))
 }
 
+/// Step G4 (docs/CHANTIER_GPU_TPU.md): run the boot module as
+/// `offload-guest 10.0.2.2 PORT` (tools/offload), which sends INT8 matrix
+/// products to a server on the host through QEMU's user network and checks
+/// each result against `kcore::int8`. The status is `None` without a module
+/// or past the ten-minute deadline.
+pub fn offload_client(port: &str) -> bool {
+    linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
+    let args: [&[u8]; 3] = [b"offload-guest", b"10.0.2.2", port.as_bytes()];
+    let status = mb2::module().and_then(|elf| run_module(elf, &args, 60_000));
+    kprintln!("[G4] offload client status {:?}", status);
+    status == Some(exit_status(0))
+}
+
 /// Run bench/user/lmbench_lite.c, which prints its own results. Its status is
 /// zero only if every operation's result check passed. The waiting thread
 /// sleeps, so it is not in the run queue while the processes are being timed.

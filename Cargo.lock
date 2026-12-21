@@ -33,3 +33,10 @@ version = "0.1.0"
 [[package]]
 name = "kernel_types"
 version = "0.1.0"
+
+[[package]]
+name = "runux-offload"
+version = "0.1.0"
+dependencies = [
+ "kcore",
+]

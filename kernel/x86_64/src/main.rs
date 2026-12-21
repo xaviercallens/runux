@@ -264,6 +264,14 @@ pub extern "C" fn kmain() -> ! {
     if !smp::report_ticks() {
         port::qemu_exit(0x11);
     }
+    // Only on request: `multiboot2 <kernel> offload=PORT` with the G4 offload
+    // client as module (scripts/g4_offload.sh).
+    let offload = mb2::command_line().and_then(|c| c.split_whitespace().find_map(|w| w.strip_prefix("offload=")));
+    if let Some(port) = offload {
+        if !tests_linux::offload_client(port) {
+            port::qemu_exit(0x11);
+        }
+    }
     kprintln!("[SUCCESS] RunuX x86_64 kernel finished its test run");
     port::qemu_exit(0x00)
 }
