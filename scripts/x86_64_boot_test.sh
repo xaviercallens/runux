@@ -15,11 +15,17 @@
 # grub-common, xorriso, mtools.
 #
 # Usage: scripts/x86_64_boot_test.sh [--timeout SECONDS]
+# RUNUX_SMP: number of virtual CPUs (default 2; the kernel handles 1 to 4).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TIMEOUT=90
 if [ "${1:-}" = "--timeout" ]; then TIMEOUT="$2"; fi
+SMP="${RUNUX_SMP:-2}"
+case "$SMP" in
+    1|2|3|4) ;;
+    *) echo "ERROR: RUNUX_SMP must be 1 to 4 (the kernel's MAX_CPUS), not '$SMP'" >&2; exit 1 ;;
+esac
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 KERNEL="$TARGET_DIR/x86_64-unknown-none/release/x86_64_qemu_harness"
 ISO_ROOT="$(mktemp -d)"
@@ -61,7 +67,7 @@ if ! grub-mkrescue -o "$ISO_PATH" "$ISO_ROOT"; then
     exit 1
 fi
 
-echo "[3/3] Booting under QEMU (GRUB -> Multiboot2 -> long mode -> RunuX), timeout ${TIMEOUT}s..."
+echo "[3/3] Booting under QEMU (GRUB -> Multiboot2 -> long mode -> RunuX), -smp $SMP, timeout ${TIMEOUT}s..."
 QEMU_L_ARGS=()
 if [ -n "${QEMU_DATA_DIR:-}" ]; then QEMU_L_ARGS=(-L "$QEMU_DATA_DIR"); fi
 # Test disks for C48, rewritten on every run (the kernel writes to them): one
@@ -80,7 +86,7 @@ read -r -a QEMU_EXTRA <<< "${QEMU_EXTRA_ARGS:-}"
 # QEMU_PIN: host CPU list for the guest (timing runs), e.g. "2".
 read -r -a PIN <<< "${QEMU_PIN:+taskset -c $QEMU_PIN}"
 timeout "$TIMEOUT" "${PIN[@]}" qemu-system-x86_64 "${QEMU_L_ARGS[@]}" "${QEMU_EXTRA[@]}" \
-    -smp 2 -cdrom "$ISO_PATH" -nographic -vga none -nic none \
+    -smp "$SMP" -cdrom "$ISO_PATH" -nographic -vga none -nic none \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0,romfile= \
     -netdev user,id=net1 -device virtio-net-pci,netdev=net1,romfile=,disable-modern=on \
     -drive file="$DATA_DISK",format=raw,if=none,id=data -device virtio-blk-pci,drive=data \
@@ -118,6 +124,19 @@ for needle in "virtio-blk: capacity=2048" "[KLOG] PASS" "virtio-net: modern" "vi
 done
 if [ "$(grep -cF "virtio-scsi: write test" "$LOG")" -ne 2 ]; then
     echo "FAIL: expected the write test on both virtio-scsi disks" >&2
+    FAIL=1
+fi
+
+# Every CPU QEMU was given is online, and every AP counts its own timer ticks.
+for needle in "[SMP] madt cpus=$SMP " "[SMP] cpus online=$SMP"; do
+    if ! grep -qF "$needle" "$LOG"; then
+        echo "MISSING output line: $needle" >&2
+        FAIL=1
+    fi
+done
+TICKING="$(grep -cE '^\[SMP\] cpu=[1-9][0-9]* apic=[0-9]+ timer=lapic .* ticks=[1-9][0-9]* advancing=true ok' "$LOG" || true)"
+if [ "$TICKING" -ne "$((SMP - 1))" ]; then
+    echo "FAIL: $TICKING application processors report ticking from their own timer, expected $((SMP - 1))" >&2
     FAIL=1
 fi
 

@@ -1,11 +1,14 @@
-// Application-processor bring-up (INIT-SIPI-SIPI) and a minimal job mailbox.
-// The start-up states and stack layout are `kcore::smp` (host-tested).
+// Application-processor bring-up (INIT-SIPI-SIPI), a per-CPU local APIC timer
+// tick and a minimal job mailbox. The start-up states and stack layout are
+// `kcore::smp` (host-tested).
 //
-// An AP runs with the kernel page tables and halts until CPU 0 posts a job and
-// sends it an interrupt. The scheduler, processes and paging stay CPU-0 only:
-// a job may use atomics, `SpinLock`, the console, the frame allocator and the
-// heap. It must not touch other `Global` state or pages mapped after bring-up,
-// because there is no TLB shootdown.
+// An AP runs with the kernel page tables, its own GDT and TSS, and the shared
+// IDT. It halts until its local APIC timer ticks or CPU 0 posts a job and sends
+// it an interrupt. The scheduler, processes and paging stay CPU-0 only: a job
+// may use atomics, `SpinLock`, the console, the frame allocator and the heap.
+// It must not touch other `Global` state or pages mapped after bring-up,
+// because there is no TLB shootdown. The tick handler touches atomics only
+// (see docs/SMP.md for the statics an SMP scheduler would have to protect).
 use crate::sync::{Global, SpinLock};
 use crate::{acpi, cpu, frames, gdt, idt, mb2, paging, time};
 use core::arch::{asm, global_asm};
@@ -16,9 +19,21 @@ use kcore::smp::{ApState, Bringup, StackArea};
 pub const MAX_CPUS: usize = 4;
 pub const WAKE_VECTOR: u8 = 0xF0;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
+/// Local APIC timer of an AP.
+pub const TICK_VECTOR: u8 = 0xF1;
+/// AP timer rate.
+const TICK_HZ: u64 = 100;
 pub const STACKS: StackArea = StackArea { base: 0x0000_0100_0000_0000, guard: 4096, size: 16 * 1024 };
 
+const APIC_ID: u64 = 0x20;
 const APIC_EOI: u64 = 0xB0;
+const APIC_LVT_TIMER: u64 = 0x320;
+const APIC_TIMER_INITIAL: u64 = 0x380;
+const APIC_TIMER_CURRENT: u64 = 0x390;
+const APIC_TIMER_DIVIDE: u64 = 0x3E0;
+const LVT_MASKED: u32 = 1 << 16;
+const LVT_PERIODIC: u32 = 1 << 17;
+const DIVIDE_BY_16: u32 = 0b0011;
 const APIC_SVR: u64 = 0xF0;
 const APIC_ICR_LOW: u64 = 0x300;
 const APIC_ICR_HIGH: u64 = 0x310;
@@ -41,6 +56,14 @@ static MAILBOX: Global<[Option<fn(usize)>; MAX_CPUS]> = Global::new([None; MAX_C
 /// number in this sequence; jobs finish in the same order.
 static POSTED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static FINISHED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// TSC cycles in 10 ms, measured by CPU 0 against the PIT before any AP starts.
+static TSC_PER_10MS: AtomicU64 = AtomicU64::new(0);
+/// Local APIC timer interrupts taken by each AP, counted by the AP itself.
+static TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Initial count each AP chose for its timer (0: no timer).
+static TIMER_COUNT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Task register each AP read back after `ltr`.
+static TASK_REGISTER: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 // The trampoline is copied to a page below 1 MiB. It starts in real mode with
 // CS = page >> 4 and takes everything it needs from the block at offset 0xF00:
@@ -139,6 +162,58 @@ fn send_ipi(apic_id: u8, command: u32) -> bool {
 /// End-of-interrupt for the wake-up vector.
 pub fn eoi() {
     apic_write(APIC_EOI, 0);
+}
+
+/// Index of the AP running this code, from its local APIC id register. Slots
+/// are filled in order before each SIPI, so the first match is the AP's own.
+fn ap_index() -> Option<usize> {
+    let id = u64::from(apic_read(APIC_ID) >> 24);
+    (1..MAX_CPUS).find(|&i| APIC_IDS[i].load(Ordering::SeqCst) == id)
+}
+
+/// Local APIC timer interrupt of an AP (`TICK_VECTOR`). Touches atomics and the
+/// CPU's own local APIC only.
+pub fn on_tick() {
+    if let Some(index) = ap_index() {
+        TICKS[index].fetch_add(1, Ordering::SeqCst);
+    }
+    eoi();
+}
+
+/// Timer interrupts taken so far by CPU `index`: the PIT for CPU 0, the
+/// CPU's own local APIC timer for an AP.
+pub fn ticks(index: usize) -> u64 {
+    if index == 0 {
+        crate::irq::ticks()
+    } else {
+        TICKS[index].load(Ordering::SeqCst)
+    }
+}
+
+/// Initial count of AP `index`'s timer, and the task register it loaded.
+pub fn timer_and_tr(index: usize) -> (u64, u16) {
+    (TIMER_COUNT[index].load(Ordering::SeqCst), TASK_REGISTER[index].load(Ordering::SeqCst) as u16)
+}
+
+/// Start this AP's local APIC timer, periodic at about `TICK_HZ`. The count
+/// is calibrated here against the TSC, whose rate CPU 0 measured.
+fn start_timer(index: usize) {
+    let window = TSC_PER_10MS.load(Ordering::SeqCst);
+    apic_write(APIC_TIMER_DIVIDE, DIVIDE_BY_16);
+    apic_write(APIC_LVT_TIMER, LVT_MASKED | u32::from(TICK_VECTOR));
+    apic_write(APIC_TIMER_INITIAL, u32::MAX);
+    let start = cpu::rdtsc();
+    while cpu::rdtsc().wrapping_sub(start) < window {
+        core::hint::spin_loop();
+    }
+    let per_10ms = u64::from(u32::MAX - apic_read(APIC_TIMER_CURRENT));
+    apic_write(APIC_TIMER_INITIAL, 0);
+    // 10 ms worth of counts, for 100 Hz; at least 1000 counts, so that even a
+    // zero calibration leaves a bounded interrupt rate.
+    let count = (per_10ms * 100 / TICK_HZ).clamp(1000, u64::from(u32::MAX));
+    TIMER_COUNT[index].store(count, Ordering::SeqCst);
+    apic_write(APIC_LVT_TIMER, LVT_PERIODIC | u32::from(TICK_VECTOR));
+    apic_write(APIC_TIMER_INITIAL, count as u32);
 }
 
 pub fn current_apic_id() -> u8 {
@@ -296,6 +371,9 @@ pub fn start(info: &acpi::Info) -> usize {
     let Some(page) = trampoline_page() else {
         return online();
     };
+    let tsc = cpu::rdtsc();
+    time::pit_wait_10ms();
+    TSC_PER_10MS.store(cpu::rdtsc().wrapping_sub(tsc), Ordering::SeqCst);
     load_trampoline(page);
     let me = current_apic_id();
     APIC_IDS[0].store(u64::from(me), Ordering::SeqCst);
@@ -317,10 +395,12 @@ pub fn start(info: &acpi::Info) -> usize {
 
 /// First Rust code of an AP, on its own stack with interrupts off.
 extern "C" fn ap_main(index: usize) -> ! {
-    gdt::load_on_secondary();
+    let tr = gdt::load_on_secondary(index, STACKS.hi(index));
+    TASK_REGISTER[index].store(u64::from(tr), Ordering::SeqCst);
     idt::load();
     // Software-enable this CPU's local APIC so it accepts the wake-up IPI.
     apic_write(APIC_SVR, 0x100 | u32::from(SPURIOUS_VECTOR));
+    start_timer(index);
     ARRIVED[index].store(1, Ordering::SeqCst);
     loop {
         // SAFETY: the mailbox is only accessed under its lock.
@@ -357,4 +437,45 @@ pub fn post(index: usize, job: fn(usize)) -> Option<u64> {
 /// Wait (bounded) for the job with this ticket to finish.
 pub fn wait(index: usize, ticket: u64) -> bool {
     wait_ms(500, || FINISHED[index].load(Ordering::SeqCst) >= ticket)
+}
+
+/// Boot-time bring-up: read the CPU list from the ACPI MADT (Multiboot2 gives
+/// only the RSDP, no CPU list) and start the APs. The scheduler stays on CPU 0.
+pub fn boot() -> usize {
+    match acpi::discover() {
+        Ok(info) => {
+            let cpus = start(&info);
+            kprintln!("[SMP] madt cpus={} apic_ids={:?}", info.cpu_ids().len(), info.cpu_ids());
+            kprintln!("[SMP] cpus online={}", cpus);
+            cpus
+        }
+        Err(e) => {
+            kprintln!("[SMP] no MADT ({:?}); cpus online=1", e);
+            1
+        }
+    }
+}
+
+/// Print each CPU's tick counter and check that every AP's own timer is still
+/// running: its count must grow by 2 within 2 s. CPU 0 only.
+pub fn report_ticks() -> bool {
+    kprintln!("[SMP] cpu=0 apic={} timer=pit ticks={}", apic_id_of(0), ticks(0));
+    (1..online()).fold(true, |ok, index| {
+        let before = ticks(index);
+        let advancing = wait_ms(200, || ticks(index) >= before + 2);
+        let (count, tr) = timer_and_tr(index);
+        let after = ticks(index);
+        let good = advancing && tr == gdt::AP_TASK_SELECTOR;
+        kprintln!(
+            "[SMP] cpu={} apic={} timer=lapic count={} tr={:#x} ticks={} advancing={} {}",
+            index,
+            apic_id_of(index),
+            count,
+            tr,
+            after,
+            advancing,
+            if good { "ok" } else { "FAIL" }
+        );
+        ok && good
+    })
 }

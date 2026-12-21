@@ -66,6 +66,55 @@ Ces 7 tours ont tourné avant une factorisation sans effet sur le chemin du
 programme (`run_program` appelle `run_module`) ; un tour refait après, avec
 l'essai de pertes, donne 0,70 / 0,28 / 0,14 s, résultats identiques.
 
+## Résultat de H4 : reprise après panne (2026-12-21)
+
+Le coordinateur de H3 (`scripts/h3/coordinator.py`) déclare une VM morte quand
+une requête reste sans réponse après `--retries` + 1 émissions, soit après
+(`retries` + 1) × `timeout` secondes de silence. Son point retourne dans la file
+et les VM vivantes le prennent ; le balayage n'échoue que s'il ne reste aucune
+VM. Une réponse tardive d'une VM déclarée morte reste acceptée, et comparée à
+toute autre réponse au même point. Avec `--checkpoint FICHIER`, chaque résultat
+est ajouté au fichier (lignes JSON, vidées après chaque résultat, sans `fsync` :
+le fichier résiste à l'arrêt du coordinateur, pas à celui de l'hôte). Un
+coordinateur relancé sur le même fichier vérifie qu'il décrit le même balayage
+(empreinte SHA-256 des requêtes), garde ses résultats, ignore une dernière ligne
+coupée et ne demande que les autres points.
+
+`scripts/h3_sweep.sh CLONE --rounds 0 --recovery 7` : 7 tours de trois
+balayages sur 4 VM, dans l'ordre sans panne, VM tuée, coordinateur relancé ; tous
+avec `--timeout 0.25 --retries 3` (mort déclarée après 1 s de silence). La VM 1
+est arrêtée par SIGTERM envoyé à son seul processus QEMU (identifiant lu dans
+le `-pidfile` de QEMU, vérifié comme processus QEMU) après 64 résultats. Le
+coordinateur s'arrête lui-même (SIGTERM, sans nettoyage ni `Q` aux VM) après 128
+résultats, puis un second coordinateur reprend sur le fichier. Les 21 balayages
+sont **identiques au bit près** à la référence Linux de H3 (même condition sur
+la libm). Pour chaque VM tuée, la mort est déclarée une fois et 1 point est
+réassigné ; chaque reprise trouve 128 points. `scripts/h3/test_coordinator.py`
+(CI) vérifie la mort d'un faux serveur, l'échec quand tous meurent, le refus de
+tuer un processus qui n'est pas QEMU, et la reprise après arrêt réel d'un
+coordinateur lancé en sous-processus.
+
+Temps (KVM, VM fixées sur les CPU 0 à 3, coordinateur non fixé ; hôte 4 cœurs /
+8 fils chargé par d'autres travaux) :
+
+| balayage | durée, médiane (min-max) | surcoût par tour, médiane (min-max) | détail | charge hôte (1 min) avant |
+|---|---|---|---|---|
+| sans panne | 0,163 s (0,145-0,282) | — | — | 7,1-15,6 |
+| VM tuée | 1,046 s (1,041-1,065) | 0,883 s (0,783-0,911) | mort déclarée 1,001 s (1,000-1,003) après l'arrêt | 7,5-13,2 |
+| coordinateur relancé | 0,401 s (0,373-0,721) | 0,235 s (0,201-0,528) | 128 points repris | 7,5-15,6 |
+
+La durée du coordinateur relancé va du début du premier balayage (VM prêtes) au
+dernier résultat du second, arrêt et relance compris. Le surcoût de la VM tuée
+est la borne de détection (1 s) : les trois autres VM finissent les 191 points
+restants bien avant, puis attendent le dernier point de la VM morte. Il dépend
+donc de `--timeout` et `--retries`, pas de la charge ; un délai plus court
+risque de déclarer morte une VM seulement retardée, sans fausser le résultat
+(son point est recalculé ailleurs). Pour la relance, l'écart (environ 0,2 s :
+démarrage de Python et nouvel échange `H`/`READY`) est du même ordre que la
+dispersion des balayages sans panne (0,145 à 0,282 s) ; les plages ne se
+recouvrent pas. Arrêt par SIGTERM et non SIGKILL : du point de vue de l'invité,
+la VM disparaît sans arrêt propre dans les deux cas.
+
 ## Reprendre Asterinas : ce qui est possible
 
 Le noyau d'[Asterinas](https://github.com/asterinas/asterinas) dépend de son socle

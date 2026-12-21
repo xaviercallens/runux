@@ -15,6 +15,9 @@
 #   REPRO_WORK=DIR      working directory (default: a new mktemp directory)
 #   REPRO_KEEP=1        keep the working directory afterwards
 #   REPRO_PERTURB=1     self-test: make the second build differ (must exit 1)
+#   REPRO_MANIFEST=FILE on success, write the hash list of the reproduced kernel
+#                       (`sha256sum` format, name runux.elf) for scripts/xavuntu/
+#   REPRO_KERNEL_OUT=FILE  on success, also copy the reproduced kernel there
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -133,6 +136,13 @@ echo "second SHA-256: $HASH_B"
 
 if [ "$HASH_A" = "$HASH_B" ]; then
     echo "REPRODUCIBLE: the two builds are identical."
+    if [ -n "${REPRO_MANIFEST:-}" ]; then
+        printf '%s  runux.elf\n' "$HASH_A" > "$REPRO_MANIFEST"
+        echo "hash list written to $REPRO_MANIFEST"
+    fi
+    if [ -n "${REPRO_KERNEL_OUT:-}" ]; then
+        cp "$BIN_A" "$REPRO_KERNEL_OUT"
+    fi
     exit 0
 fi
 echo "NOT REPRODUCIBLE: the two builds differ." >&2

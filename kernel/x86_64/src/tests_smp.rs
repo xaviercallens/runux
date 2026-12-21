@@ -207,11 +207,28 @@ fn console_intact(cpus: usize) -> bool {
     })
 }
 
+/// The MADT lists one CPU (QEMU `-smp 1`): there is no second CPU to run
+/// code on. Check what this machine still exercises: nothing was started, no
+/// job can be posted, and CPU 0's slot of the stack area works and is guarded.
+/// The boot test checks separately that the online count equals `-smp`.
+fn single_cpu(cpus: usize) -> bool {
+    identify_on_own_stack();
+    let ok = cpus == 1
+        && smp::post(1, identify).is_none()
+        && SEEN_ID[0].load(SeqCst) == u64::from(smp::current_apic_id())
+        && stacks_ok(1);
+    kprintln!("[INFO] smp: one CPU in the MADT, no second CPU to test; single-CPU checks ok={}", ok);
+    ok
+}
+
 pub fn smp_secondary_cpu() -> bool {
     let Ok(info) = acpi::discover() else {
         return false;
     };
     let cpus = smp::start(&info);
+    if info.cpu_ids().len() == 1 {
+        return single_cpu(cpus);
+    }
     if cpus < 2 || cpus != info.cpu_ids().len().min(MAX_CPUS) {
         kprintln!("[INFO] smp: online={} of {}", cpus, info.cpu_ids().len());
         return false;

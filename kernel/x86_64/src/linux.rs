@@ -126,6 +126,9 @@ struct Io {
     files: Files<Kind, MAX_FILES>,
     /// Access mode and status flags (`F_GETFL`) of each open-file description.
     status: [u64; MAX_FILES],
+    /// Receive timeout (`SO_RCVTIMEO`) of each UDP open-file description, in
+    /// nanoseconds; 0 waits for ever.
+    rcvtimeo: [u64; MAX_FILES],
     pipes: [Pipe; MAX_PIPES],
     fs: Option<RamFs>,
     /// File pages that private mappings share (`pagecache`).
@@ -140,6 +143,7 @@ static START: Global<[Option<(TrapFrame, Fpu)>; sched::MAX_TASKS]> = Global::new
 static IO: Global<Io> = Global::new(Io {
     files: Files::new(),
     status: [0; MAX_FILES],
+    rcvtimeo: [0; MAX_FILES],
     pipes: [const { Pipe::new() }; MAX_PIPES],
     fs: None,
     cache: pagecache::Cache::new(),
@@ -358,6 +362,7 @@ fn drop_file(file: usize) {
         let last = io.files.release(file);
         if last.is_some() {
             io.status[file] = 0;
+            io.rcvtimeo[file] = 0;
         }
         if let Some(Kind::File { handle, .. }) = last {
             pagecache::closed(&mut io.cache, handle);
@@ -586,6 +591,7 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         20 => writev(pid, a[0], a[1], a[2]),
         41 => socket(pid, a[0], a[1]),
         44 => sendto(pid, a[0], a[1], a[2], a[4], a[5]),
+        54 => setsockopt(pid, a[0], a[1], a[2], a[3], a[4]),
         45 => recvfrom(pid, a[0], a[1], a[2], a[4], a[5]),
         49 => bind(pid, a[0], a[1], a[2]),
         56 => clone(pid, a[0], a[1], a[2], a[3], f),
@@ -806,11 +812,46 @@ fn sockaddr(pid: usize, ptr: u64, len: u64) -> Result<([u8; 4], u16), u64> {
     Ok(([raw[4], raw[5], raw[6], raw[7]], u16::from_be_bytes([raw[2], raw[3]])))
 }
 
-fn udp_fd(pid: usize, fd: u64) -> Result<(), u64> {
-    match lookup(pid, fd)?.1 {
-        Kind::Udp => Ok(()),
+/// The open-file description behind `fd`, which must be the UDP socket.
+fn udp_fd(pid: usize, fd: u64) -> Result<usize, u64> {
+    match lookup(pid, fd)? {
+        (file, Kind::Udp) => Ok(file),
         _ => Err(errno::EINVAL),
     }
+}
+
+const SOL_SOCKET: u64 = 1;
+const SO_RCVTIMEO: u64 = 20;
+/// Not in `kcore::linux::errno`: only `setsockopt` returns them.
+const EDOM: u64 = 33;
+const ENOPROTOOPT: u64 = 92;
+
+/// `setsockopt`: only `SOL_SOCKET`/`SO_RCVTIMEO` (a `struct timeval`), which
+/// Rust's `UdpSocket::set_read_timeout` sets. A zero time waits for ever, as
+/// in Linux; a negative one returns at once. Other options are refused with
+/// ENOPROTOOPT.
+fn setsockopt(pid: usize, fd: u64, level: u64, name: u64, value: u64, len: u64) -> Sys {
+    let file = udp_fd(pid, fd)?;
+    if level != SOL_SOCKET || name != SO_RCVTIMEO {
+        return Err(ENOPROTOOPT);
+    }
+    let mut raw = [0u8; 16];
+    if len < raw.len() as u64 {
+        return Err(errno::EINVAL);
+    }
+    space(pid).copy_from_user(value, raw.len() as u64, &mut raw).ok_or(errno::EFAULT)?;
+    let seconds = i64::from_le_bytes(core::array::from_fn(|i| raw[i]));
+    let micros = i64::from_le_bytes(core::array::from_fn(|i| raw[8 + i]));
+    if !(0..1_000_000).contains(&micros) {
+        return Err(EDOM);
+    }
+    // A negative time, as in Linux (sock_set_timeout), does not wait at all.
+    let nanos = match u64::try_from(seconds) {
+        Ok(s) => s.saturating_mul(1_000_000_000).saturating_add(micros as u64 * 1000),
+        Err(_) => 1,
+    };
+    io(|io| io.rcvtimeo[file] = nanos);
+    Ok(0)
 }
 
 fn bind(pid: usize, fd: u64, addr: u64, len: u64) -> Sys {
@@ -838,8 +879,16 @@ fn sendto(pid: usize, fd: u64, ptr: u64, len: u64, addr: u64, addr_len: u64) -> 
     }
 }
 
+/// `recvfrom`: waits for a datagram, or until the `SO_RCVTIMEO` time has
+/// passed (EAGAIN).
 fn recvfrom(pid: usize, fd: u64, ptr: u64, len: u64, addr: u64, addr_len: u64) -> Sys {
-    udp_fd(pid, fd)?;
+    let file = udp_fd(pid, fd)?;
+    let timeout = io(|io| io.rcvtimeo[file]);
+    let nanos = || {
+        let (s, ns) = monotonic();
+        s.saturating_mul(1_000_000_000).saturating_add(ns)
+    };
+    let deadline = nanos().saturating_add(timeout);
     let mut data = [0u8; kcore::udp::MAX_PAYLOAD];
     loop {
         if let Some((peer, n)) = netsock::poll(&mut data) {
@@ -859,6 +908,9 @@ fn recvfrom(pid: usize, fd: u64, ptr: u64, len: u64, addr: u64, addr_len: u64) -
                 }
             }
             return Ok(n as u64);
+        }
+        if timeout != 0 && nanos() >= deadline {
+            return Err(errno::EAGAIN);
         }
         block(pid)?;
     }

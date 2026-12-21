@@ -26,10 +26,12 @@ enum {
     SIGACTION = 13, PIPE = 22, YIELD = 24, GETPID = 39, FORK = 57, WAIT4 = 61, KILL = 62,
     GETPPID = 110, CLOCK_GETTIME = 228, EXIT_GROUP = 231,
     MPROTECT = 10, BRK = 12, IOCTL = 16, WRITEV = 20, POLL = 7, SOCKET = 41, SENDTO = 44, RECVFROM = 45,
-    BIND = 49, UNAME = 63, GETUID = 102, SETUID = 105, ARCH_PRCTL = 158,
+    BIND = 49, SETSOCKOPT = 54, UNAME = 63, GETUID = 102, SETUID = 105, ARCH_PRCTL = 158,
 };
 enum { RDONLY = 0, WRONLY = 1, RDWR = 2, CREAT = 0100, EXCL = 0200, TRUNC = 01000, APPEND = 02000 };
-enum { ENOENT = 2, ESRCH = 3, EBADF = 9, ECHILD = 10, EEXIST = 17, EINVAL = 22, EPIPE = 32, ENOSYS = 38 };
+enum { ENOENT = 2, ESRCH = 3, EBADF = 9, ECHILD = 10, EAGAIN = 11, EEXIST = 17, EINVAL = 22, EPIPE = 32,
+       EDOM = 33, ENOSYS = 38, ENOPROTOOPT = 92 };
+enum { SOL_SOCKET = 1, SO_RCVTIMEO = 20 };
 
 static __attribute__((noreturn)) void leave(int code) {
     sys1(EXIT_GROUP, code);
@@ -242,6 +244,21 @@ static void sockets(void) {
     }
     for (int i = 0; i < 100; i++) sys0(YIELD);
     check("udp_recv_blocks", child > 0 && sys2(KILL, child, 9) == 0 && wait_status(child) == 9);
+    // SO_RCVTIMEO, as Rust's UdpSocket::set_read_timeout sets it (G4): a
+    // receive with nothing to read gives EAGAIN after the time, not before.
+    struct { i64 sec, usec; } tv = {0, 50000};
+    check("setsockopt_rcvtimeo", sys6(SETSOCKOPT, fd, SOL_SOCKET, SO_RCVTIMEO, (i64)&tv, sizeof tv, 0) == 0);
+    struct { i64 sec, nsec; } t0, t1;
+    char data[16];
+    sys2(CLOCK_GETTIME, 1, &t0);
+    i64 got = sys6(RECVFROM, fd, (i64)data, sizeof data, 0, 0, 0);
+    sys2(CLOCK_GETTIME, 1, &t1);
+    i64 waited_ms = (t1.sec - t0.sec) * 1000 + (t1.nsec - t0.nsec) / 1000000;
+    check("udp_recv_timeout", got == -EAGAIN && waited_ms >= 50 && waited_ms < 5000);
+    check("setsockopt_short", sys6(SETSOCKOPT, fd, SOL_SOCKET, SO_RCVTIMEO, (i64)&tv, 8, 0) == -EINVAL);
+    tv.usec = 1000000;
+    check("setsockopt_bad_usec", sys6(SETSOCKOPT, fd, SOL_SOCKET, SO_RCVTIMEO, (i64)&tv, sizeof tv, 0) == -EDOM);
+    check("setsockopt_unknown", sys6(SETSOCKOPT, fd, SOL_SOCKET, 9999, (i64)&tv, sizeof tv, 0) == -ENOPROTOOPT);
     sys1(CLOSE, fd);
     // SOCK_CLOEXEC, as Rust's standard library asks for it (H3).
     fd = sys3(SOCKET, 2, 2 | 02000000, 0);

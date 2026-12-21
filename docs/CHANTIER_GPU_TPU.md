@@ -91,6 +91,21 @@ Limites :
 - un démarrage RunuX exécute d'abord toute la suite de tests du noyau et dépasse
   la limite par défaut de 90 s, portée ici à 600 s.
 
+### G4 vers le CPU de l'hôte, par UDP (2026-12-21)
+
+Détails et chiffres : [G4_OFFLOAD.md](G4_OFFLOAD.md). RunuX n'a pas de vsock :
+le programme invité (`tools/offload`, module de démarrage, option `offload=PORT`)
+envoie des produits INT8 (jusqu'à 64 x 64 x 64) par UDP via le réseau
+utilisateur de QEMU à un serveur de l'hôte (`offload-server`), **qui calcule
+sur le CPU de l'hôte : ce n'est pas un accélérateur**, ni GPU ni TPU.
+Chaque résultat est comparé bit à bit à `kcore::int8::matmul_i8` calculé dans
+l'invité. `scripts/g4_offload.sh` : 10 démarrages sur 10 exacts (100 produits
+aléatoires chacun), dont 3 avec pertes injectées (relances comptées).
+Le déport est plus lent que le calcul local à toutes les tailles (9,5 fois pour
+64 x 64 x 64, aller-retour à vide de l'ordre de 1 ms). Noyau : `setsockopt`
+`SO_RCVTIMEO` et délai de `recvfrom`. Ce qui changerait pour un vrai GPU :
+voir la dernière section de G4_OFFLOAD.md.
+
 ## Matériel et coûts
 
 - G1 à G3, G5, G6 : CPU et QEMU, sans coût.
