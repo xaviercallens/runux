@@ -7,7 +7,7 @@ Each step is kept only if capabilities, selftests and conformance stay complete.
 | 1 | Insert-only hash table with bounded worst case | host tests; `hashbench` | built, not used by the kernel |
 | 2 | Dual-VM run against Linux | `scripts/bench/dual_run.sh`: selftests match | done: 39/39, 10 of 19 rows won |
 | 3 | System calls from about 3x Linux to 1.5x | dual run, `lat_syscall_*` | profile first |
-| 4 | Demand paging for file `mmap` (3.7x Linux) | `lat_mmap_file_64k` at most 1.0x | open |
+| 4 | Demand paging for file `mmap` (3.7x Linux) | `lat_mmap_file_64k` at most 1.0x | page cache instead: 0.98x, within noise (see LINUX_GAP.md) |
 | 5 | Client calls into a running guest | a request loop over serial or virtio | open: RunuX has no TCP/UDP |
 | 6 | More dual-run selftests; coverage 99% | checks pass on both | open |
 

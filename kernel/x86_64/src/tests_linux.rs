@@ -239,13 +239,18 @@ fn refusals() -> bool {
     installs && not_elf && started > 0 && frames::free_count() == free && linux::open_files() == files
 }
 
+/// Private file mappings share cached pages until written (`linux::pagecache`).
+fn page_cache() -> bool {
+    linux::pagecache::selftest(LINUX_ELF)
+}
+
 pub fn run_all() -> bool {
     linux::init();
     if !linux::install("lx", LINUX_ELF) {
         kprintln!("[LINUX] FAIL install");
         return false;
     }
-    let cases: [(&str, fn() -> bool); 11] = [
+    let cases: [(&str, fn() -> bool); 12] = [
         ("msrs", msrs),
         ("address_space", address_space),
         ("program_checks", program_checks),
@@ -257,6 +262,7 @@ pub fn run_all() -> bool {
         ("out_of_memory", out_of_memory),
         ("directories", directories),
         ("filesystem_full", filesystem_full),
+        ("page_cache", page_cache),
     ];
     let mut passed = 0;
     for (name, case) in cases {

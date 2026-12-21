@@ -11,7 +11,7 @@ Goal: RunuX time over Linux time (`mitigations=off`), in steps 1.10, 1.05,
 | Row | Now | First step (1.10) | State |
 |---|---|---|---|
 | getppid / `lat_syscall_null` | 0.71x (148 ns against 209 ns) | 230 ns | all five steps reached (5 boots, `scripts/bench/linux_compare.sh`) |
-| `lat_mmap_file_64k` | 3.8x | 4.8 us | not reached |
+| `lat_mmap_file_64k` | 0.98x (was 3.7x) | 5.1 us | 1.10 and 1.05 reached; 1.00 within noise |
 
 Done for `null`, each measured separately (A/B, alternating boots pinned to
 one host CPU, 7 or 8 per side; medians with the range of the boot medians):
@@ -43,8 +43,19 @@ CR3 loads, since they touch memory the process's tables shadow (above
 range. Locked atomics and the repeated interrupt save/restore around the
 process table remain on the full path.
 
-Next: **`mmap`, a small page cache** so that a file page is shared, mapped
-copy-on-write, instead of zeroed and copied on every call.
+Then:
+
+3. **`mmap`: a small page cache** so that a file page is shared, mapped
+   copy-on-write, instead of zeroed and copied on every call. Done
+   (`kcore::pagecache`, `kernel/x86_64/src/linux/pagecache.rs`). Measured
+   on one pinned host CPU under KVM, `lat_mmap_file_64k` medians: before
+   17,497 ns [17,156..21,039] and after 4,235 ns [4,201..4,421], 8 boots
+   each alternated. Then 5 alternated pairs against Linux 7.0
+   `mitigations=off`: RunuX 4,385 ns [4,232..5,143], Linux 4,480 ns
+   [4,386..4,883], ratio 0.98x; the per-pair ratios run from 0.95 to 1.05,
+   so parity is not resolved either way. Against Linux with mitigations:
+   6,457 ns, 0.66x. `lat_mmap_file_64k_touch` went from 25,881 to
+   12,771 ns. The mapping is still eager: every page is mapped in `mmap`.
 
 Reaching parity is not established to be possible with these.
 

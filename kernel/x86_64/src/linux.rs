@@ -45,6 +45,7 @@ const MMAP_MAX: u64 = 64 << 20;
 const PAGE: u64 = frames::PAGE;
 
 pub mod syslog;
+pub mod pagecache;
 
 type Sys = Result<u64, u64>;
 
@@ -105,6 +106,8 @@ struct Io {
     status: [u64; MAX_FILES],
     pipes: [Pipe; MAX_PIPES],
     fs: Option<RamFs>,
+    /// File pages that private mappings share (`pagecache`).
+    cache: pagecache::Cache,
     console: [u8; CONSOLE],
     console_len: usize,
 }
@@ -117,6 +120,7 @@ static IO: Global<Io> = Global::new(Io {
     status: [0; MAX_FILES],
     pipes: [const { Pipe::new() }; MAX_PIPES],
     fs: None,
+    cache: pagecache::Cache::new(),
     console: [0; CONSOLE],
     console_len: 0,
 });
@@ -205,6 +209,8 @@ pub fn install(name: &str, program: &[u8]) -> bool {
             return false;
         };
         let written = fs.truncate(h).is_ok() && fs.write(h, program) == Ok(program.len());
+        pagecache::changed(io, h);
+        let fs = io.fs.get_or_insert_with(RamFs::new);
         fs.close(h).is_ok() && written
     })
 }
@@ -332,6 +338,7 @@ fn drop_file(file: usize) {
             io.status[file] = 0;
         }
         if let Some(Kind::File { handle, .. }) = last {
+            pagecache::closed(&mut io.cache, handle);
             if let Some(fs) = io.fs.as_mut() {
                 let _ = fs.close(handle);
             }
@@ -947,6 +954,7 @@ fn open_path(pid: usize, path: &str, flags: u64) -> Sys {
             let handle = dir::open_node(fs, path, flags)?;
             if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
                 fs.truncate(handle).map_err(fs_errno)?;
+                pagecache::changed(io, handle);
             }
             Ok(Kind::File { handle, flags })
         })?,
@@ -1098,7 +1106,12 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
                     }
                     return Err(errno::ENOSPC);
                 }
-                match io(|io| io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.write(handle, chunk))) {
+                let written = io(|io| {
+                    let n = io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.write(handle, chunk));
+                    pagecache::changed(io, handle);
+                    n
+                });
+                match written {
                     Ok(n) => n,
                     Err(e) if done == 0 => return Err(fs_errno(e)),
                     Err(_) => break,
@@ -1244,48 +1257,13 @@ fn mmap(pid: usize, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Sy
     }
     let pages = len.div_ceil(PAGE);
     let space = space(pid);
-    // A file is copied in before the protection is applied.
-    let fill = handle.is_some();
-    let start = space
-        .map_region(MMAP_LO, MMAP_HI, pages, fill || prot != 0, fill || write, !fill && exec)
-        .ok_or(errno::ENOMEM)?;
-    if let Some(handle) = handle {
-        if let Err(e) = map_file(&space, handle, start, len, offset) {
-            space.unmap(start, pages);
-            return Err(e);
-        }
-        for k in 0..pages {
-            space.protect(start + k * PAGE, prot != 0, write, exec);
-        }
-    }
+    let Some(handle) = handle else {
+        return space.map_region(MMAP_LO, MMAP_HI, pages, prot != 0, write, exec).ok_or(errno::ENOMEM);
+    };
+    // File pages come from the page cache, shared until written.
+    let start = space.find_free(MMAP_LO, MMAP_HI, pages).ok_or(errno::ENOMEM)?;
+    pagecache::map(&space, handle, start, pages, offset, (prot != 0, write, exec))?;
     Ok(start)
-}
-
-/// Copy a file's bytes into a fresh private mapping.
-fn map_file(space: &AddressSpace, handle: usize, start: u64, len: u64, offset: u64) -> Result<(), u64> {
-    io(|io| {
-        let fs = io.fs.as_mut().ok_or(errno::EBADF)?;
-        let (_, size, at) = fs.stat(handle).map_err(fs_errno)?;
-        let n = size.saturating_sub(offset as usize).min(len as usize);
-        if n == 0 {
-            return Ok(());
-        }
-        fs.seek(handle, offset as usize).map_err(fs_errno)?;
-        let mut failed = None;
-        let filled = space.fill_pages(start, n as u64, |page| match fs.read(handle, page) {
-            Ok(_) => true,
-            Err(e) => {
-                failed = Some(fs_errno(e));
-                false
-            }
-        });
-        fs.seek(handle, at).map_err(fs_errno)?;
-        if filled {
-            Ok(())
-        } else {
-            Err(failed.unwrap_or(errno::EFAULT))
-        }
-    })
 }
 
 fn munmap(pid: usize, addr: u64, len: u64) -> Sys {
