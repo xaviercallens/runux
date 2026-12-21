@@ -1,6 +1,9 @@
 // C47: a second CPU runs Rust code, on its own stack, and the state it shares
-// with CPU 0 stays consistent under concurrent use.
+// with CPU 0 stays consistent under concurrent use. Each AP also runs a pure
+// compute job posted through its slot (`smp_job`, H5b) and returns the same
+// result as CPU 0, bit for bit.
 use crate::smp::{self, MAX_CPUS, STACKS};
+use crate::smp_job;
 use crate::sync::{Global, SpinLock};
 use crate::{acpi, cpu, frames, idt, serial};
 use alloc::vec::Vec;
@@ -15,6 +18,10 @@ const HANDOVERS: u64 = 2;
 const OVERLAP_LIMIT: u64 = 10_000_000_000;
 const ALLOC_ROUNDS: u64 = 2_000;
 const LINES: usize = 6;
+/// Rounds of the compute jobs (H5b) checked here: enough to overlap on CPUs,
+/// short enough for the coverage boot. `smpjob=ROUNDS` times longer ones.
+const JOB_ROUNDS: u32 = 32;
+const JOB_TRIALS: usize = 3;
 
 static SEEN_ID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 static SEEN_RSP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -215,6 +222,7 @@ fn single_cpu(cpus: usize) -> bool {
     identify_on_own_stack();
     let ok = cpus == 1
         && smp::post(1, identify).is_none()
+        && smp_job::check(cpus, JOB_ROUNDS)
         && SEEN_ID[0].load(SeqCst) == u64::from(smp::current_apic_id())
         && stacks_ok(1);
     kprintln!("[INFO] smp: one CPU in the MADT, no second CPU to test; single-CPU checks ok={}", ok);
@@ -256,6 +264,7 @@ pub fn smp_secondary_cpu() -> bool {
     let allocated = on_all(allocate);
     let frames_after = frames::free_count();
     let printed = on_all(chatter);
+    let jobs = smp_job::check(cpus, JOB_ROUNDS) && smp_job::bench(JOB_TRIALS, JOB_ROUNDS);
     kprintln!("[INFO] smp: cpus={} count={} handovers={}", cpus, value, handovers);
 
     let ok = ids_ok
@@ -268,12 +277,13 @@ pub fn smp_secondary_cpu() -> bool {
         && !BAD.load(SeqCst)
         && frames_before == frames_after
         && printed
-        && console_intact(cpus);
+        && console_intact(cpus)
+        && jobs;
     if !ok {
         kprintln!(
-            "[INFO] smp failed: ids={} stacks={} queued={} counted={} expected={} allocated={} bad={} frames={}/{} printed={}",
+            "[INFO] smp failed: ids={} stacks={} queued={} counted={} expected={} allocated={} bad={} frames={}/{} printed={} jobs={}",
             ids_ok, stacks, queued, counted, expected, allocated, BAD.load(SeqCst),
-            frames_before, frames_after, printed
+            frames_before, frames_after, printed, jobs
         );
     }
     ok
