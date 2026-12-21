@@ -6,6 +6,7 @@ members = [
     "crates/driver_pci_core",
     "crates/driver_pci_access",
     "crates/driver_pci_probe",
+    "tools/offload",
 ]
 
 [workspace.package]

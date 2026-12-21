@@ -92,3 +92,6 @@ socket at 10.0.2.15, polled. `scripts/bench/dual_run.sh` runs the same server
 replies identical; round trip about 991 us (RunuX) against 315 us (Linux).
 `socket` accepts `SOCK_CLOEXEC` (Rust's `std::net::UdpSocket` sets it) and
 refuses `SOCK_NONBLOCK`; `scripts/h3_sweep.sh` runs a Rust worker on it (H3).
+`setsockopt` accepts `SO_RCVTIMEO` only (Rust's `set_read_timeout`): `recvfrom`
+then returns `EAGAIN` after that time, which lets a client retry lost
+datagrams (G4, `scripts/g4_offload.sh`, [G4_OFFLOAD.md](G4_OFFLOAD.md)).
