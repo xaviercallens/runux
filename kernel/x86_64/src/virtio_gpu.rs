@@ -30,7 +30,8 @@ impl Gpu {
     /// EDID): virtio-gpu has no legacy interface.
     pub fn open(a: PciAddress) -> Result<Self, Error> {
         let device = Device::open(a, 0)?;
-        let control = device.queue(CONTROL_QUEUE)?;
+        // Reset the device if the queue cannot be set up: nothing to free yet.
+        let control = device.queue(CONTROL_QUEUE).inspect_err(|_| device.close(&[], &[]))?;
         let [frame] = Dma::many().inspect_err(|_| device.close(&[&control], &[]))?;
         let Some(scanouts) = logic::scanouts_ok(device.config32(logic::CONFIG_NUM_SCANOUTS)) else {
             device.close(&[&control], &[frame]);

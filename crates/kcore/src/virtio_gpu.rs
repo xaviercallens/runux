@@ -40,7 +40,7 @@ pub struct Scanout {
 }
 
 /// Why an answer is refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Reject {
     /// The device wrote fewer bytes than the answer needs.
     Short(u32),
@@ -51,6 +51,21 @@ pub enum Reject {
     Fence(u64),
     /// `enabled` is neither 0 nor 1.
     Enabled(u32),
+}
+
+/// Written out rather than derived: the kernel prints refusals, and
+/// source-based coverage does not see derived code, so host tests could not
+/// check what is printed.
+impl core::fmt::Debug for Reject {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (what, value) = match *self {
+            Reject::Short(n) => ("Short", u64::from(n)),
+            Reject::Type(kind) => ("Type", u64::from(kind)),
+            Reject::Fence(id) => ("Fence", id),
+            Reject::Enabled(v) => ("Enabled", u64::from(v)),
+        };
+        write!(f, "{what}({value})")
+    }
 }
 
 /// `num_scanouts` from the device configuration, if the specification allows
@@ -149,6 +164,25 @@ mod tests {
         let mut odd = good;
         odd[CTRL_HDR + 5 * DISPLAY_ONE + 16] = 2;
         assert_eq!(parse_display_info(&odd, 408, 7), Err(Reject::Enabled(2)));
+    }
+
+    /// The kernel prints refusals and scanouts with `{:?}` when the test fails;
+    /// each variant must name itself and carry its value.
+    #[test]
+    fn refusals_and_scanouts_are_printable() {
+        for (r, want) in [
+            (Reject::Short(1), "Short(1)"),
+            (Reject::Type(2), "Type(2)"),
+            (Reject::Fence(3), "Fence(3)"),
+            (Reject::Enabled(4), "Enabled(4)"),
+        ] {
+            assert_eq!(format!("{r:?}"), want);
+        }
+        let s = Scanout { x: 1, y: 2, width: 3, height: 4, enabled: true, flags: 5 };
+        assert_eq!(
+            format!("{s:?}"),
+            "Scanout { x: 1, y: 2, width: 3, height: 4, enabled: true, flags: 5 }"
+        );
     }
 
     #[test]

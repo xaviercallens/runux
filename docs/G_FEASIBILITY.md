@@ -51,30 +51,30 @@ interface. The QEMU build used here has no `virtio-gpu-gl` module.
 
 ## What this host has
 
-Measured 2026-12-21 with `lspci -nn`, `/sys/kernel/iommu_groups`,
-`/sys/class/iommu`, `lsmod`, `/proc/cpuinfo` and `dpkg -l`, without root:
+Measured 2026-12-21 without root, from the PCI, IOMMU and loaded-module
+listings the kernel exposes to users:
 
 | item | value |
 |---|---|
-| CPU | Intel Core i7-4930MX (Haswell, 4 cores / 8 threads), `vmx`, `/dev/kvm` present |
-| GPUs | Intel HD 4600 (`8086:0416`, `i915`) and NVIDIA Quadro K3100M (`10de:11b6`, GK104 Kepler, MXM laptop module), driven by `nouveau` |
-| NVIDIA proprietary driver | not installed (no `/dev/nvidia*`) |
-| IOMMU | VT-d active (`dmar0`, `dmar1`, 19 IOMMU groups) |
-| K3100M IOMMU group 2 | root port `00:01.0`, GPU `01:00.0`, its audio function `01:00.1` |
-| VFIO | not loaded (no `/dev/vfio`) |
-| Mesa | 26.2.4, with the NVK Vulkan driver (`nouveau_icd.json`) |
-| Other accelerators | none (no `/dev/accel`, no `/dev/kfd`) |
+| CPU | a Haswell-class laptop CPU with VT-x and KVM |
+| GPUs | an integrated Intel GPU, and a Kepler-class (GK104) NVIDIA laptop GPU on an MXM module, driven by `nouveau` |
+| NVIDIA proprietary driver | not installed |
+| IOMMU | VT-d active |
+| NVIDIA GPU's IOMMU group | the GPU, its audio function and the PCIe root port above them, nothing else |
+| VFIO | not loaded |
+| Mesa | 26.2, with the NVK Vulkan driver |
+| Other accelerators | none |
 
-The other machines of the project are documented elsewhere and were not used
-here: the shared Tesla T4 on a Compute Engine VM, and RTX 5090/5080 cards used
-by xLayerStoRm. No cloud resource was started for this document.
+The other accelerators of the project (a shared Tesla T4 on a cloud VM, and
+recent RTX cards) were not used here. No cloud resource was started for this
+document.
 
 ## What passthrough (VFIO) would need, and what it would give
 
 VFIO hands a whole PCI device, with its IOMMU group, to a user-space program
-such as QEMU [3]. On this host that means: unbind `01:00.0` and `01:00.1`
+such as QEMU [3]. On this host that means: unbind the GPU and its audio function
 from `nouveau` and `snd_hda_intel`, bind them to `vfio-pci` (root needed:
-not done here), and start QEMU with `-device vfio-pci,host=01:00.0`. The
+not done here), and start QEMU with `-device vfio-pci,host=<GPU address>`. The
 group is usable in principle (the only other member is the PCIe root port,
 which may stay with its own driver). Known risk, not tested: on laptop MXM
 GPUs the video BIOS often comes from ACPI rather than from the card's option
