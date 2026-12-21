@@ -45,6 +45,79 @@ It then checks the single-CPU paths instead (nothing started, no job can be
 posted, CPU 0's stack slot and guard page work) and passes; the boot test
 still requires `cpus online=1`.
 
+## Real work on an application processor (H5b)
+
+`kernel/x86_64/src/smp_job.rs` adds one job slot per CPU on top of the C47
+mailbox. CPU 0 writes a request (`seed`, `rounds`) into AP `i`'s slot and
+posts the mailbox function `smp_job::run`, which wakes the AP with IPI 0xF0;
+the AP runs `kcore::job::matmul_job`, a chain of `rounds` 16x16 INT8 matrix
+products (`kcore::int8::matmul_i8`) whose inputs it draws from the seed on its
+own stack, writes the 256 `i32` of the last product back into the slot, and
+CPU 0 collects them.
+
+- Shared state: the slot is atomics only (state, request, result, cycles).
+  The job allocates nothing and reads no other static; it runs, like every
+  mailbox job, with interrupts masked on the AP (the AP timer interrupt waits
+  until the job returns).
+- Protocol (`kcore::job::step`, host-tested): `EMPTY -> POSTED` (CPU 0),
+  `POSTED -> RUNNING -> DONE` (AP), `DONE -> EMPTY` (CPU 0), and
+  `POSTED -> EMPTY` for CPU 0 to withdraw a job the AP has not started (a post
+  that cannot be delivered, or a time-out). Both sides leave `POSTED` by
+  compare-and-swap, so exactly one wins; `DONE` is published with release
+  ordering and read with acquire, so the result is complete when CPU 0 sees it.
+- C47 now has every AP run a job at the same time and compares each result
+  with the same job run on CPU 0: equal bit for bit, printed as
+  `[SMP] job cpu=N matmul_i8 dim=16 rounds=32 digest=... equal=true`, which
+  `scripts/x86_64_boot_test.sh` requires `RUNUX_SMP - 1` times. A post to a CPU
+  that is not online must fail and leave every slot empty. The digest is the
+  same under TCG and KVM (`0xae92541ca6b5fcb2`).
+- `multiboot2 <kernel> smpjob=ROUNDS` times two independent jobs of `ROUNDS`
+  rounds: both on CPU 0 one after the other ("serial"), or one on CPU 0 while
+  AP 1 runs the other ("parallel"). Nine trials of each, alternated within the
+  boot (which goes first alternates too), timed by CPU 0's TSC; every
+  parallel result is checked against the serial one.
+
+### Measurement (2026-12-21, shared and loaded 8-CPU host)
+
+KVM (`-enable-kvm -cpu host`), `-smp 2`, QEMU pinned to host CPUs 4 and 5,
+`smpjob=20000`, 7 boots of 9 alternated trials each. Per-boot medians:
+
+| | median of 7 boots | range of boot medians |
+|---|---|---|
+| serial (both on CPU 0) | 137.3 ms | 136.2 to 183.9 ms |
+| parallel (CPU 0 + AP 1) | 69.4 ms | 68.7 to 96.9 ms |
+| speedup | 1.983 | 1.898 to 1.998 |
+
+The one slow boot (serial 183.9 ms, parallel 96.9 ms) slowed both variants
+alike; its speedup was still 1.90. Control: the same boot with QEMU pinned to
+one host CPU (both vCPUs share it) gave serial 139.1 ms, parallel 139.4 ms,
+speedup 0.997, so the gain comes from the second host CPU and not from the
+measurement.
+
+TCG (no KVM), `-smp 2`, QEMU pinned to host CPUs 4 and 5, `smpjob=2000`
+(TCG runs this code about ten times slower than KVM), 10 boots of 9
+alternated trials: serial median of boot medians 136.2 ms (131.2 to
+337.2 ms), parallel 116.9 ms (68.5 to 145.3 ms), speedup median 1.89, boot
+speedups 0.98 to 2.43. Under TCG the noise is as large as the effect: in one
+boot the two variants came out equal, in another serial trials ranged from 236
+to 573 ms. The KVM figures are the measurement; the TCG ones only show the
+same direction.
+
+Every result returned by an AP in these runs (C47 and all `smpjob` trials)
+was equal to CPU 0's. Boot tests with this change, 2026-12-21: KVM
+(`QEMU_EXTRA_ARGS="-enable-kvm -cpu host"`) 10 of 10 at `-smp 2`, 10 of 10 at
+`-smp 4`, 1 of 1 at `-smp 1`, each boot about 33 s. Under TCG with the
+script's 90 s time-out the host was too loaded that afternoon: the boot
+reaches the virtio disk tests (65600 requests each) only near 90 s, and the
+unchanged `main` failed the same way (alternated with this change: 3 of 3
+time-outs each at `-smp 2` and at `-smp 4`, for both; `-smp 1` with this
+change also timed out twice). With `--timeout 300`, used only to see whether
+anything else fails, this change passed 10 of 10 at `-smp 2` (pinned, with
+`smpjob=2000`) and 10 of 10 at `-smp 4`, and `main` and this change passed
+7 of 7 each at `-smp 4`, alternated, in 98 to 152 s (median 118 s) and 75 to
+133 s (median 116 s): no difference beyond the noise. The TCG 10-of-10 at
+the 90 s time-out is still to be repeated on a quieter host or in CI.
+
 ## Measurements (2026-12-21, QEMU TCG, shared and loaded 8-CPU host)
 
 - `RUNUX_SMP=2 scripts/x86_64_boot_test.sh`: 10 of 10 passed; `RUNUX_SMP=4`:
@@ -78,6 +151,7 @@ correct across CPUs.
 | 32 | CPU 0 | `cpu::USER_ROOT`, `USER_CHANGES`, `TABLE_CHANGES`, `PCID` (CR3 switch) | no: PCID 1 ownership is per CPU; needs TLB shootdown |
 | 32 from ring 3 | CPU 0 | `process::TABLE` (`preemptions`), `linux::PREEMPTIONS` | `TABLE` no, counter yes |
 | 0xF0 (wake IPI) | APs | `smp::LAPIC` (read) | yes |
+| mailbox job `smp_job::run` (IF clear, after 0xF0) | APs | `smp_job::SLOTS[cpu]` | yes: atomics, own slot, protocol `kcore::job::step` |
 | 0xF1 (AP timer) | APs | `smp::LAPIC`, `smp::APIC_IDS` (read), `smp::TICKS[cpu]` | yes: atomics, own slot |
 | 0xFF (spurious) | any | none | yes |
 | 0..31 in ring 0 | any | `idt::PROBE_ARMED`, `LAST_FAULT_VECTOR/ADDR/ERROR`, `BREAKPOINT_HITS` | no: one global probe; a fault on one CPU can consume another CPU's armed probe. Needs per-CPU state |
@@ -103,6 +177,22 @@ These run with interrupts masked and rely on that for exclusion:
 afterwards; they are not changed later.
 
 ## What a real SMP scheduler would still need
+
+H5b shows that an AP can do useful work, but only work shaped like the
+`smp_job` slot: a pure function of a few numbers, results through atomics,
+no allocation, no page-table change, interrupts masked, one job per CPU at a
+time and CPU 0 always the one that posts and collects. A general scheduler
+that moves tasks between CPUs is still blocked by everything below; in
+particular a task cannot run on an AP until items 1, 2, 3 and 5 are done,
+because every task switch touches `sched::SCHED`, the TSS, the `syscall`
+globals and CR3. Two smaller gaps from H5b itself:
+
+- jobs cannot take input data from memory: passing a buffer needs a rule
+  for who owns it while the job runs (a `SpinLock`, or handing over pages
+  that no one else maps) and, for user memory, TLB shootdown;
+- a job runs with interrupts masked, so a long job delays the AP's timer
+  and cannot be preempted; running jobs with interrupts on needs the
+  per-CPU state of item 1 for anything the interrupt handler touches.
 
 1. Per-CPU data reached through GS (or `rdtscp`/`rdpid`): current task, TSS,
    kernel and user `syscall` stacks, `FPU_PENDING`, PCID bookkeeping, probe

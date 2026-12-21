@@ -53,3 +53,17 @@ Ordre : X0, X1, X2, puis X4 en parallèle de X3.
 ## Hors périmètre
 
 Bureau, `systemd` sur RunuX, pilotes GPU, certification réglementaire.
+
+## X5 : paquet DKMS (`packaging/xavuntu/`)
+
+`packaging/xavuntu/build.sh OUTDIR` construit `runux-xavuntu_0.1.0_all.deb` avec
+`dpkg-deb --root-owner-group` (sans root, sans fakeroot). Contenu : `/usr/bin/runux-companion`
+(`scripts/xavuntu/companion.py`), les sources du module `modules/ubuntu_hello` et un
+`dkms.conf` sous `/usr/src/runux-hello-0.1.0/`. `postinst` lance `dkms add` puis
+`dkms autoinstall` ; `prerm` lance `dkms remove`. La liste des fichiers installés est
+vérifiée par `packaging/xavuntu/test_package.py` (CI).
+
+**Non testé :** installation dans un vrai noyau, compilation DKMS réelle (ni `dkms`,
+ni fakeroot, ni lintian sur cet hôte, noyau sans en-têtes Rust vérifiés), chargement
+du module, signature Secure Boot, `dpkg-buildpackage` (arbre `debian/` source non fourni :
+paquet binaire construit directement). Seule la structure du paquet est testée.

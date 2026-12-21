@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && command -v dkms >/dev/null 2>&1; then
+    dkms add -m runux-hello -v "@VERSION@" || true
+    dkms autoinstall -m runux-hello -v "@VERSION@" || \
+        echo "runux-xavuntu: DKMS build failed (kernel needs CONFIG_RUST=y and Rust headers); companion tool is still installed" >&2
+fi
+exit 0

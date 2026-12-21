@@ -1,0 +1,13 @@
+Package: runux-xavuntu
+Version: @VERSION@
+Section: kernel
+Priority: optional
+Architecture: all
+Depends: python3, dkms
+Recommends: qemu-system-x86, xorriso, grub-pc-bin
+Maintainer: RunuX maintainers <runux@invalid.example>
+Description: RunuX companion tool and Rust-for-Linux hello module (DKMS)
+ Installs runux-companion (hash-checked launch of RunuX as a companion
+ kernel under QEMU) and the ubuntu_hello out-of-tree Rust module source,
+ which DKMS builds for each installed kernel that has CONFIG_RUST=y.
+ Research software, GPL-2.0-only.

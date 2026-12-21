@@ -94,6 +94,7 @@ timeout "$TIMEOUT" "${PIN[@]}" qemu-system-x86_64 "${QEMU_L_ARGS[@]}" "${QEMU_EX
     -drive file="$DATA_DISK.scsi",format=raw,if=none,id=data1 -device scsi-hd,bus=scsi0.0,drive=data1 \
     -device virtio-scsi-pci,id=scsi1,disable-modern=on \
     -drive file="$DATA_DISK.legacy",format=raw,if=none,id=data2 -device scsi-hd,bus=scsi1.0,scsi-id=1,drive=data2 \
+    -device virtio-gpu-pci,xres=1024,yres=768 \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 -no-reboot \
     > "$LOG" 2>&1
 EXIT_CODE=$?
@@ -106,6 +107,7 @@ for needle in \
     "RunuX x86_64 kernel: long mode" \
     "[SUMMARY] total=" \
     "[NET] PASS net_arp_icmp" \
+    "[GPU] PASS virtio_gpu_display_info" \
     "[RANDOM] passed=3 of 3" \
     "[SUCCESS] RunuX x86_64 kernel finished its test run"
 do
@@ -114,6 +116,12 @@ do
         FAIL=1
     fi
 done
+
+# The display size is the one given to QEMU above, so it came from the device.
+if ! grep -qF "[GPU] virtio-gpu: scanouts=1 enabled=1 scanout0=1024x768+0+0 enabled=true fences=2 idle=true frames_returned=true" "$LOG"; then
+    echo "MISSING output line: virtio-gpu display info for 1024x768" >&2
+    FAIL=1
+fi
 
 # Each transport must have been exercised, not just whichever device worked.
 for needle in "virtio-blk: capacity=2048" "[KLOG] PASS" "virtio-net: modern" "virtio-net: legacy"; do
@@ -137,6 +145,12 @@ done
 TICKING="$(grep -cE '^\[SMP\] cpu=[1-9][0-9]* apic=[0-9]+ timer=lapic .* ticks=[1-9][0-9]* advancing=true ok' "$LOG" || true)"
 if [ "$TICKING" -ne "$((SMP - 1))" ]; then
     echo "FAIL: $TICKING application processors report ticking from their own timer, expected $((SMP - 1))" >&2
+    FAIL=1
+fi
+# Every AP ran a compute job and returned CPU 0's result bit for bit (H5b).
+JOBS="$(grep -cE '^\[SMP\] job cpu=[1-9][0-9]* matmul_i8 .* equal=true$' "$LOG" || true)"
+if [ "$JOBS" -ne "$((SMP - 1))" ]; then
+    echo "FAIL: $JOBS application processors returned a job result equal to CPU 0's, expected $((SMP - 1))" >&2
     FAIL=1
 fi
 

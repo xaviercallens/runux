@@ -31,6 +31,7 @@ mod random;
 mod sched;
 mod seccomp;
 mod smp;
+mod smp_job;
 mod sync;
 mod syscall;
 mod testing;
@@ -39,6 +40,7 @@ mod tests_acpi;
 mod tests_deferred;
 mod tests_errors;
 mod tests_fork;
+mod tests_gpu;
 mod tests_klog;
 mod tests_linux;
 mod tests_seccomp;
@@ -50,6 +52,7 @@ mod tests_virtio;
 mod time;
 mod uspace;
 mod virtio;
+mod virtio_gpu;
 mod virtio_scsi;
 
 use core::arch::global_asm;
@@ -222,6 +225,15 @@ pub extern "C" fn kmain() -> ! {
         }
         None => kprintln!("[NET] NOT RUN net_arp_icmp"),
     }
+    // Outside the scored catalogue: needs `-device virtio-gpu-pci`.
+    match tests_gpu::virtio_gpu_display_info() {
+        Some(true) => kprintln!("[GPU] PASS virtio_gpu_display_info"),
+        Some(false) => {
+            kprintln!("[GPU] FAIL virtio_gpu_display_info");
+            port::qemu_exit(0x11);
+        }
+        None => kprintln!("[GPU] NOT RUN virtio_gpu_display_info"),
+    }
     bench::run();
     // A failure here fails the whole boot: the success line is never printed.
     if !tests_linux::run_all() {
@@ -260,6 +272,14 @@ pub extern "C" fn kmain() -> ! {
     // as module (scripts/h3_sweep.sh).
     if mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "worker")) && !tests_linux::sweep_worker() {
         port::qemu_exit(0x11);
+    }
+    // Only on request: `multiboot2 <kernel> smpjob=ROUNDS` times two compute
+    // jobs on CPU 0 alone against CPU 0 and AP 1 (docs/SMP.md).
+    let smpjob = mb2::command_line().and_then(|c| c.split_whitespace().find_map(|w| w.strip_prefix("smpjob=")));
+    if let Some(rounds) = smpjob {
+        if !smp_job::bench(9, rounds.parse().unwrap_or(0)) {
+            port::qemu_exit(0x11);
+        }
     }
     if !smp::report_ticks() {
         port::qemu_exit(0x11);
