@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -86,6 +87,41 @@ class HashCheck(unittest.TestCase):
         p, ran = self.run_tool()
         self.assertEqual(p.returncode, 3)
         self.assertFalse(ran)
+
+    def test_same_base_name_refused(self):
+        d2 = os.path.join(self.dir, "sub")
+        os.mkdir(d2)
+        other = os.path.join(d2, "worker")
+        with open(other, "wb") as f:
+            f.write(b"x")
+        p = subprocess.run([sys.executable, TOOL, "--kernel", other, "--module", self.module,
+                            "--manifest", self.manifest], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("same base name", p.stderr)
+
+    def test_wrapper_prefix_leaves_no_qemu(self):
+        """With a wrapper prefix the real QEMU (here a fake that sleeps) must die too."""
+        pidfile = os.path.join(self.dir, "qemu.pid")
+        fake = self.put("fakeqemu", ("#!/bin/sh\necho $$ > %s\nexec sleep 60\n" % pidfile).encode())
+        wrapper = self.put("wrap", b"#!/bin/sh\nexec_cmd=\"$@\"\n\"$@\"\n")  # forks, does not exec
+        grub = self.put("grub-mkrescue", b"#!/bin/sh\n: > \"$2\"\n")
+        for f in (fake, wrapper, grub):
+            os.chmod(f, 0o755)
+        env = dict(os.environ, PATH=self.dir + os.pathsep + os.environ["PATH"])
+        p = subprocess.run([sys.executable, TOOL, "--kernel", self.kernel, "--module", self.module,
+                            "--manifest", self.manifest, "--qemu", fake, "--qemu-prefix", wrapper,
+                            "--ready-timeout", "2"], capture_output=True, text=True, env=env)
+        self.assertIn("VM stopped", p.stdout, p.stderr)
+        pid = int(open(pidfile).read())
+        time.sleep(0.2)
+        try:
+            os.kill(pid, 0)
+            alive = os.path.exists("/proc/%d" % pid) and "Z" not in open("/proc/%d/stat" % pid).read().split(")")[-1][:3]
+        except ProcessLookupError:
+            alive = False
+        if alive:
+            os.kill(pid, 9)
+        self.assertFalse(alive, "fake QEMU survived the tool")
 
     def test_request_encoding(self):
         self.assertEqual(companion.request(1, (0.04, 3e7, 1e4)),

@@ -129,15 +129,33 @@ def exchange(port: int, req: bytes, ready_timeout: float, reply_timeout: float) 
         sock.close()
 
 
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 def stop(proc: subprocess.Popen) -> None:
-    """Stop the VM by the process id this tool started, nothing else."""
-    if proc.poll() is None:
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+    """Stop the VM: the process group this tool started (wrapper, taskset and
+    QEMU), never anything else. SIGTERM first, SIGKILL after a timeout."""
+    pgid = proc.pid  # start_new_session=True makes the child its own group leader
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        proc.poll()  # reap the leader so the group can empty
+        if not _group_alive(pgid):
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
 
 
 def build_iso(work: str, kernel: str, module: str) -> str:
@@ -178,6 +196,9 @@ def main() -> int:
     ap.add_argument("--verify-only", action="store_true", help="print and check the hashes, launch nothing")
     args = ap.parse_args()
 
+    if os.path.basename(args.kernel) == os.path.basename(args.module):
+        print("REFUSED: kernel and module have the same base name; rename one", file=sys.stderr)
+        return 3
     files = {os.path.basename(args.kernel): args.kernel, os.path.basename(args.module): args.module}
     for name, path in files.items():
         print(f"{sha256_file(path)}  {name}")
@@ -217,7 +238,8 @@ def main() -> int:
         if qdata:
             cmd += ["-L", qdata]
         log = open(os.path.join(work, "vm.log"), "wb")
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True)
         print(f"VM started, pid {proc.pid}, UDP 127.0.0.1:{port}")
         status = 0
         try:

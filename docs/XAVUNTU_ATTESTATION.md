@@ -39,3 +39,32 @@ is never executed after a refusal.
   script, so its line comes from whoever built it.
 - Protection of the UDP channel is none: any local process can send to the
   forwarded port.
+
+## Where the worker binary comes from
+
+The boot module is the `h3_worker` example, built by `scripts/h3_sweep.sh`
+(step 1: it copies `scripts/h3/sweep_worker.rs` into a rusty-SUNDIALS clone as
+`examples/h3_worker.rs` and runs `cargo build --release --locked --offline
+--example h3_worker` with the linker setup of that script). The worker source
+last changed in RunuX commit 83d6c50. The binary used for the checks of this
+tool has SHA-256 5874b148683e899ed143d16150f286a6f7850a08ffcb7a1412e993ba4497810f.
+The commit of the rusty-SUNDIALS clone that produced that exact binary was not
+recorded when it was built (the clone used in this work was at 18c54ace, but
+that is not proof of what built the file). Rebuilding with the script and
+listing the new hash in the hash list is the way to get a binary with known
+provenance; the tool does not build it.
+
+## Evidence of a real run
+
+On a KVM host, `companion.py --kernel runux.elf --module worker --manifest
+HASHES --reference` under the QEMU lock matched both hashes, returned
+`R 1 3e6e6013bf2f9721 3d4fd9ceebdc83d6 3fefffffe19fe465 903 2536`, identical
+to the host reference bit for bit, stopped the VM and exited 0 (independent
+verification run).
+
+## Stopping the VM
+
+The tool starts QEMU, and any `--qemu-prefix` wrapper such as `flock`, in its
+own process group and stops the whole group (SIGTERM, then SIGKILL after 10 s),
+so a wrapper cannot leave QEMU running. CI tests this with a forking wrapper
+and a fake QEMU. The kernel and module must have different base names.
