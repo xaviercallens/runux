@@ -106,6 +106,15 @@ Le déport est plus lent que le calcul local à toutes les tailles (9,5 fois pou
 `SO_RCVTIMEO` et délai de `recvfrom`. Ce qui changerait pour un vrai GPU :
 voir la dernière section de G4_OFFLOAD.md.
 
+### G5, premier pas, et faisabilité (2026-12-21)
+
+RunuX trouve le périphérique virtio-gpu de QEMU par l'énumération PCI, négocie
+`VIRTIO_F_VERSION_1`, monte la file de contrôle et envoie deux
+`GET_DISPLAY_INFO` avec barrière (fence) ; le script de démarrage exige la
+taille d'écran donnée à QEMU (1024 x 768). Transport virtio du noyau, sans
+code externe. Bilan de faisabilité GPU/TPU, avec l'état de cette machine et
+un verdict par jalon : [G_FEASIBILITY.md](G_FEASIBILITY.md).
+
 ## Matériel et coûts
 
 - G1 à G3, G5, G6 : CPU et QEMU, sans coût.

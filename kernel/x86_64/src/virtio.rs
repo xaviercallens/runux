@@ -292,6 +292,11 @@ impl Queue {
         Ok(Some((head, self.ring.get::<u32>(at + 4))))
     }
 
+    /// No chain is outstanding: every descriptor is back with the driver.
+    pub fn idle(&self) -> bool {
+        self.ids.free_count() == QUEUE
+    }
+
     pub fn wait(&mut self) -> Result<(u16, u32), Error> {
         let start = cpu::rdtsc();
         loop {
