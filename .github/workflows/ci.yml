@@ -88,6 +88,8 @@ jobs:
         run: |
           python3 scripts/test_proof_debt.py
           python3 scripts/proof_debt.py --check scripts/proof_debt_baseline.json
+      - name: H3 sweep coordinator (retries, duplicates, bit comparison)
+        run: python3 scripts/h3/test_coordinator.py
       - name: GPU inventory report matches its pinned source (G0)
         run: |
           python3 scripts/test_gpu_inventory.py

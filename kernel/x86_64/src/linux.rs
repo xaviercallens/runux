@@ -784,11 +784,13 @@ const AF_INET: u16 = 2;
 const SOCK_DGRAM: u64 = 2;
 const SOCKADDR: usize = 16;
 
+/// `SOCK_CLOEXEC` has the value of `O_CLOEXEC`; Rust's standard library
+/// always sets it. `SOCK_NONBLOCK` is refused: `recvfrom` always waits.
 fn socket(pid: usize, family: u64, kind: u64) -> Sys {
-    if family != u64::from(AF_INET) || kind != SOCK_DGRAM {
+    if family != u64::from(AF_INET) || kind & !O_CLOEXEC != SOCK_DGRAM {
         return Err(errno::EINVAL);
     }
-    add_fd(pid, Kind::Udp, O_RDWR)
+    add_fd(pid, Kind::Udp, O_RDWR | (kind & O_CLOEXEC))
 }
 
 /// The `sockaddr_in` at `ptr` as (address, port).

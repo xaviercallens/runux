@@ -291,18 +291,7 @@ pub fn run_program(name: &str, elf: &'static [u8], path: &[u8], deadline: u64) -
         kprintln!("[{}] install failed", name);
         return None;
     }
-    let flags = cpu::irq_save();
-    let status = linux::spawn(elf, &[path]).ok().flatten().and_then(|pid| {
-        let end = irq::ticks() + deadline;
-        while linux::is_running(pid) && irq::ticks() < end {
-            sched::sleep(1);
-        }
-        let ended = !linux::is_running(pid);
-        linux::abort_all();
-        ended.then(|| linux::last_status(pid))
-    });
-    cpu::irq_restore(flags);
-    status
+    run_module(elf, &[path], deadline)
 }
 
 /// Run an unmodified Ubuntu `busybox-static`, given to the bootloader as a
@@ -324,7 +313,7 @@ pub fn busybox() -> bool {
     linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
     let mut passed = 0;
     for args in cases {
-        let status = run_busybox(elf, args);
+        let status = run_module(elf, args, 3_000);
         passed += usize::from(status == Some(exit_status(0)));
         kprintln!("[BUSYBOX] status {:?}", status);
     }
@@ -335,10 +324,12 @@ pub fn busybox() -> bool {
     passed == cases.len() + 2
 }
 
-fn run_busybox(elf: &'static [u8], args: &[&[u8]]) -> Option<u32> {
+/// Run `elf` with `args` and return its wait status if it ended within
+/// `deadline` ticks. Remaining processes are killed.
+fn run_module(elf: &'static [u8], args: &[&[u8]], deadline: u64) -> Option<u32> {
     let flags = cpu::irq_save();
     let status = linux::spawn(elf, args).ok().flatten().and_then(|pid| {
-        let end = irq::ticks() + 3_000;
+        let end = irq::ticks() + deadline;
         while linux::is_running(pid) && irq::ticks() < end {
             sched::sleep(1);
         }
@@ -374,7 +365,7 @@ fn busybox_script(elf: &'static [u8], script: &[u8], tag: &str) -> bool {
         return false;
     }
     linux::clear_console();
-    let status = run_busybox(elf, &[b"busybox", b"sh", b"-c", script]);
+    let status = run_module(elf, &[b"busybox", b"sh", b"-c", script], 3_000);
     kprintln!("[BUSYBOX] status {:?}", status);
     let ok = status == Some(exit_status(0));
     let mut out = [0u8; 1024];
@@ -389,6 +380,18 @@ fn busybox_script(elf: &'static [u8], script: &[u8], tag: &str) -> bool {
 pub fn udp_server() -> bool {
     const DEADLINE: u64 = 30_000;
     let status = run_program("srv", UDPSERVER_ELF, b"/bin/srv", DEADLINE);
+    status == Some(exit_status(0))
+}
+
+/// Step H3 (docs/CHANTIER_RUNUX_HPC.md): run the boot module as
+/// `worker serve 7777` (scripts/h3/sweep_worker.rs) until a coordinator tells
+/// it to quit, or ten minutes have passed. The status is `None` without a
+/// module or past the deadline. Unknown system calls are logged; nothing runs
+/// after it.
+pub fn sweep_worker() -> bool {
+    linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
+    let status = mb2::module().and_then(|elf| run_module(elf, &[b"worker", b"serve", b"7777"], 60_000));
+    kprintln!("[H3] worker status {:?}", status);
     status == Some(exit_status(0))
 }
 
