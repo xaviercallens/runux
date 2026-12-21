@@ -1,6 +1,7 @@
 // The runtime GDT and task-state segment. It replaces the boot GDT, keeping
 // kernel code at 0x08 and kernel data at 0x10 and adding ring-3 segments and
 // the TSS, whose rsp0 is the stack the CPU loads on a trap from ring 3.
+use crate::smp::MAX_CPUS;
 use crate::sync::Global;
 use core::arch::{asm, global_asm};
 use core::ptr::addr_of_mut;
@@ -8,6 +9,8 @@ use core::ptr::addr_of_mut;
 const USER_DATA: u64 = 0x18 | 3;
 const USER_CODE: u64 = 0x20 | 3;
 const TSS_SELECTOR: u16 = 0x28;
+/// Task register of every AP after `load_on_secondary`.
+pub const AP_TASK_SELECTOR: u16 = TSS_SELECTOR;
 
 #[repr(C, packed)]
 struct Tss {
@@ -23,15 +26,19 @@ struct Tss {
 
 const TSS_SIZE: usize = core::mem::size_of::<Tss>();
 
-static TSS: Global<Tss> = Global::new(Tss {
-    reserved0: 0,
-    rsp: [0; 3],
-    reserved1: 0,
-    ist: [0; 7],
-    reserved2: 0,
-    reserved3: 0,
-    iomap_base: TSS_SIZE as u16,
-});
+impl Tss {
+    const EMPTY: Tss = Tss {
+        reserved0: 0,
+        rsp: [0; 3],
+        reserved1: 0,
+        ist: [0; 7],
+        reserved2: 0,
+        reserved3: 0,
+        iomap_base: TSS_SIZE as u16,
+    };
+}
+
+static TSS: Global<Tss> = Global::new(Tss::EMPTY);
 
 static GDT: Global<[u64; 7]> = Global::new([
     0,
@@ -51,34 +58,57 @@ struct Gdtr {
 
 /// Load the GDT and the task register. Call once, with interrupts off.
 pub fn install() {
-    let base = TSS.as_ptr() as u64;
-    let limit = TSS_SIZE as u64 - 1;
-    // Present, type 9 (available 64-bit TSS).
-    let low = limit
-        | (base & 0x00FF_FFFF) << 16
-        | 0x89 << 40
-        | ((base >> 24) & 0xFF) << 56;
+    let (low, high) = tss_descriptor(TSS.as_ptr() as u64);
     let gdtr = Gdtr { limit: 7 * 8 - 1, base: GDT.as_ptr() as u64 };
     // SAFETY: single-core boot code is the only user of the GDT; it is a
     // static, so it outlives the load. Selectors 0x08 and 0x10 describe the
     // same segments as in the boot GDT, so the loaded CS and SS stay valid.
     unsafe {
         (*GDT.as_ptr())[5] = low;
-        (*GDT.as_ptr())[6] = base >> 32;
+        (*GDT.as_ptr())[6] = high;
         asm!("lgdt [{}]", in(reg) &gdtr as *const Gdtr, options(readonly, nostack, preserves_flags));
         asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags));
     }
 }
 
-/// Load the kernel GDT on an application processor. It runs ring-0 code only,
-/// so it takes no task register; CS (0x08) and SS (0x10) describe the same
-/// segments as in its start-up GDT.
-pub fn load_on_secondary() {
-    let gdtr = Gdtr { limit: 7 * 8 - 1, base: GDT.as_ptr() as u64 };
-    // SAFETY: the GDT is a static that CPU 0 finished writing in `install`.
+/// Per-AP copies of the GDT and TSS; slot 0 is unused (CPU 0 has `GDT`).
+/// Each AP writes only its own slot, before loading it.
+static AP_TSS: [Global<Tss>; MAX_CPUS] = [const { Global::new(Tss::EMPTY) }; MAX_CPUS];
+static AP_GDT: [Global<[u64; 7]>; MAX_CPUS] = [const { Global::new([0; 7]) }; MAX_CPUS];
+
+fn tss_descriptor(base: u64) -> (u64, u64) {
+    let limit = TSS_SIZE as u64 - 1;
+    // Present, type 9 (available 64-bit TSS).
+    let low = limit | (base & 0x00FF_FFFF) << 16 | 0x89 << 40 | ((base >> 24) & 0xFF) << 56;
+    (low, base >> 32)
+}
+
+/// Load a GDT and a TSS of its own on application processor `index`, with
+/// `stack_top` as rsp0. It runs ring-0 code only, so rsp0 is never used yet;
+/// CS (0x08) and SS (0x10) describe the same segments as in its start-up GDT.
+/// Returns the task register read back.
+pub fn load_on_secondary(index: usize, stack_top: u64) -> u16 {
+    assert!(index != 0 && index < MAX_CPUS);
+    let tss = AP_TSS[index].as_ptr();
+    let gdt = AP_GDT[index].as_ptr();
+    let tr: u16;
+    // SAFETY: slot `index` belongs to this AP alone (CPU 0 gives each index to
+    // one AP), and nothing reads it before the loads below. `GDT` rows 0..5
+    // were finished by CPU 0 in `install` before any AP started. The tables
+    // are statics, so they outlive the loads.
     unsafe {
+        addr_of_mut!((*tss).rsp).cast::<u64>().write_unaligned(stack_top);
+        let (low, high) = tss_descriptor(tss as u64);
+        let mut table = GDT.as_ptr().read();
+        table[5] = low;
+        table[6] = high;
+        gdt.write(table);
+        let gdtr = Gdtr { limit: 7 * 8 - 1, base: gdt as u64 };
         asm!("lgdt [{}]", in(reg) &gdtr as *const Gdtr, options(readonly, nostack, preserves_flags));
+        asm!("ltr {0:x}", in(reg) TSS_SELECTOR, options(nostack, preserves_flags));
+        asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
     }
+    tr
 }
 
 /// Set the stack used by the next trap from ring 3.

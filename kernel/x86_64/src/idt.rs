@@ -1,6 +1,6 @@
 // Interrupt Descriptor Table, trap entry stubs, and the trap dispatcher.
 //
-// Every vector 0..=47 and 0x80 gets an assembly stub that pushes a dummy or
+// Every vector 0..=47, 0x80 and the SMP vectors 0xF0, 0xF1, 0xFF get an assembly stub that pushes a dummy or
 // CPU-supplied error code and the vector number, then jumps to `isr_common`,
 // which saves all general-purpose registers into a `TrapFrame` and calls
 // `trap_dispatch`. Returning from `trap_dispatch` restores registers and
@@ -218,6 +218,7 @@ ISR_NOERR 46
 ISR_NOERR 47
 STUB_NOERR 128
 STUB_NOERR 240
+STUB_NOERR 241
 STUB_NOERR 255
 
 .pushsection .text
@@ -256,6 +257,7 @@ extern "C" {
     static isr_table: [u64; 48];
     fn isr_stub_128();
     fn isr_stub_240();
+    fn isr_stub_241();
     fn isr_stub_255();
     fn probe_read_u8(addr: u64) -> u64;
     fn probe_landing();
@@ -289,6 +291,7 @@ pub fn install() {
     set_gate(VECTOR_SYSCALL as usize, isr_stub_128 as usize as u64, GATE_USER_INT);
 
     set_gate(usize::from(smp::WAKE_VECTOR), isr_stub_240 as *const () as u64, GATE_KERNEL_INT);
+    set_gate(usize::from(smp::TICK_VECTOR), isr_stub_241 as *const () as u64, GATE_KERNEL_INT);
     set_gate(usize::from(smp::SPURIOUS_VECTOR), isr_stub_255 as *const () as u64, GATE_KERNEL_INT);
     load();
 }
@@ -386,6 +389,7 @@ pub extern "C" fn trap_dispatch(frame: *mut TrapFrame) {
             f.rax = syscall::dispatch(f.rax, f.rdi);
         }
         v if v == u64::from(smp::WAKE_VECTOR) => smp::eoi(),
+        v if v == u64::from(smp::TICK_VECTOR) => smp::on_tick(),
         v if v == u64::from(smp::SPURIOUS_VECTOR) => {}
         _ => fatal(f),
     }
