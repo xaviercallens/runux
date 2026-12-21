@@ -39,6 +39,7 @@ mod tests_acpi;
 mod tests_deferred;
 mod tests_errors;
 mod tests_fork;
+mod tests_gpu;
 mod tests_klog;
 mod tests_linux;
 mod tests_seccomp;
@@ -50,6 +51,7 @@ mod tests_virtio;
 mod time;
 mod uspace;
 mod virtio;
+mod virtio_gpu;
 mod virtio_scsi;
 
 use core::arch::global_asm;
@@ -221,6 +223,15 @@ pub extern "C" fn kmain() -> ! {
             port::qemu_exit(0x11);
         }
         None => kprintln!("[NET] NOT RUN net_arp_icmp"),
+    }
+    // Outside the scored catalogue: needs `-device virtio-gpu-pci`.
+    match tests_gpu::virtio_gpu_display_info() {
+        Some(true) => kprintln!("[GPU] PASS virtio_gpu_display_info"),
+        Some(false) => {
+            kprintln!("[GPU] FAIL virtio_gpu_display_info");
+            port::qemu_exit(0x11);
+        }
+        None => kprintln!("[GPU] NOT RUN virtio_gpu_display_info"),
     }
     bench::run();
     // A failure here fails the whole boot: the success line is never printed.

@@ -23,6 +23,7 @@ pub mod workq;
 pub mod acpi;
 pub mod smp;
 pub mod virtio;
+pub mod virtio_gpu;
 pub mod linux;
 pub mod dhcp;
 pub mod gpt;
