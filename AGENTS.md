@@ -12,7 +12,7 @@ Humans are welcome to read it too. Start with this file, then
 | `src/entry.rs`, `linux.rs` | `syscall` entry, Linux system calls, traps from ring 3 |
 | `src/uspace.rs` | address spaces, copy-on-write, user copies |
 | `src/cpu.rs` | CR3 and PCID, MSRs |
-| `src/sched.rs`, `smp.rs` | scheduler, second CPU |
+| `src/sched.rs`, `smp.rs` | scheduler, other CPUs (bring-up, timer ticks; see `docs/SMP.md`) |
 | `src/tests*.rs` | in-kernel capability and compatibility tests |
 | `crates/kcore/` | host-testable logic (heap, filesystem, parsers) |
 | `bench/user/` | static programs that run on both Linux and RunuX |

@@ -209,6 +209,8 @@ pub extern "C" fn kmain() -> ! {
     irq::init();
     sched::init();
     random::init();
+    // Application processors: own stack, GDT/TSS, IDT and timer; no tasks.
+    smp::boot();
 
     let (_passed, _failed) = testing::run_all(tests::ALL);
     // Outside the scored catalogue: needs QEMU's user network (see the test).
@@ -257,6 +259,9 @@ pub extern "C" fn kmain() -> ! {
     // Only on request: `multiboot2 <kernel> worker` with the H3 sweep worker
     // as module (scripts/h3_sweep.sh).
     if mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "worker")) && !tests_linux::sweep_worker() {
+        port::qemu_exit(0x11);
+    }
+    if !smp::report_ticks() {
         port::qemu_exit(0x11);
     }
     kprintln!("[SUCCESS] RunuX x86_64 kernel finished its test run");
