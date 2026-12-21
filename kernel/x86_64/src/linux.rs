@@ -45,6 +45,7 @@ const MMAP_MAX: u64 = 64 << 20;
 const PAGE: u64 = frames::PAGE;
 
 pub mod syslog;
+pub mod pagecache;
 
 type Sys = Result<u64, u64>;
 
@@ -69,7 +70,26 @@ struct Proc {
     brk: u64,
     /// Working directory and umask.
     fsctx: dir::FsContext,
+    /// `RLIMIT_*` as (current, maximum); inherited by fork and kept by execve.
+    rlimits: [[u64; 2]; NRLIMIT],
+    /// Address of the registered `rseq` area, 0 if none.
+    rseq: u64,
+    /// The program image of the process, the target of /proc/self/exe; only
+    /// for a program given to `spawn` (and kept across re-exec of itself).
+    exe: Option<&'static [u8]>,
 }
+
+const NRLIMIT: usize = 16;
+const RLIM_INFINITY: u64 = u64::MAX;
+const RLIMITS: [[u64; 2]; NRLIMIT] = {
+    let mut l = [[RLIM_INFINITY; 2]; NRLIMIT];
+    l[3] = [8 << 20, RLIM_INFINITY]; // RLIMIT_STACK
+    l[4] = [0, RLIM_INFINITY]; // RLIMIT_CORE
+    l[6] = [4096, 4096]; // RLIMIT_NPROC: the task table
+    l[7] = [abi::MAX_FDS as u64; 2]; // RLIMIT_NOFILE: the descriptor table
+    l[8] = [64 << 10, 64 << 10]; // RLIMIT_MEMLOCK
+    l
+};
 
 const EMPTY: Proc = Proc {
     state: State::Free,
@@ -80,6 +100,9 @@ const EMPTY: Proc = Proc {
     last_status: 0,
     brk: 0,
     fsctx: dir::FsContext::ROOT,
+    rlimits: RLIMITS,
+    rseq: 0,
+    exe: None,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -105,6 +128,8 @@ struct Io {
     status: [u64; MAX_FILES],
     pipes: [Pipe; MAX_PIPES],
     fs: Option<RamFs>,
+    /// File pages that private mappings share (`pagecache`).
+    cache: pagecache::Cache,
     console: [u8; CONSOLE],
     console_len: usize,
 }
@@ -117,6 +142,7 @@ static IO: Global<Io> = Global::new(Io {
     status: [0; MAX_FILES],
     pipes: [const { Pipe::new() }; MAX_PIPES],
     fs: None,
+    cache: pagecache::Cache::new(),
     console: [0; CONSOLE],
     console_len: 0,
 });
@@ -205,6 +231,8 @@ pub fn install(name: &str, program: &[u8]) -> bool {
             return false;
         };
         let written = fs.truncate(h).is_ok() && fs.write(h, program) == Ok(program.len());
+        pagecache::changed(io, h);
+        let fs = io.fs.get_or_insert_with(RamFs::new);
         fs.close(h).is_ok() && written
     })
 }
@@ -238,7 +266,7 @@ pub fn reset_fs() -> bool {
 
 /// Start a static Linux executable with `args`; descriptors 0..=2 are the
 /// console. Returns Ok(None) when no task slot or file is free.
-pub fn spawn(elf: &[u8], args: &[&[u8]]) -> Result<Option<usize>, LoadError> {
+pub fn spawn(elf: &'static [u8], args: &[&[u8]]) -> Result<Option<usize>, LoadError> {
     let (space, entry, sp) = uspace::load_linux(elf, args, &[])?;
     let flags = irq_save();
     let pid = io(|io| {
@@ -264,7 +292,7 @@ pub fn spawn(elf: &[u8], args: &[&[u8]]) -> Result<Option<usize>, LoadError> {
                 fds.insert(Fd { file: console, cloexec: false });
             }
             set_start(pid, Some((initial_frame(entry, sp), FPU_INIT)));
-            proc(pid, |p| *p = Proc { state: State::Running, space: Some(space), fds, ..EMPTY });
+            proc(pid, |p| *p = Proc { state: State::Running, space: Some(space), fds, exe: Some(elf), ..EMPTY });
         }
         None => space.destroy(),
     }
@@ -332,6 +360,7 @@ fn drop_file(file: usize) {
             io.status[file] = 0;
         }
         if let Some(Kind::File { handle, .. }) = last {
+            pagecache::closed(&mut io.cache, handle);
             if let Some(fs) = io.fs.as_mut() {
                 let _ = fs.close(handle);
             }
@@ -402,6 +431,11 @@ pub fn abort_all() {
 /// Every trap from ring 3, with interrupts off, on the task's kernel stack.
 /// Returns true if the frame may be resumed with `sysretq`.
 pub fn user_trap(f: &mut TrapFrame) -> bool {
+    if f.vector == entry::VECTOR {
+        if let Some(sysret) = fast_call(f) {
+            return sysret;
+        }
+    }
     // SAFETY: the kernel tables map the kernel image, this code and stack
     // included, at the same addresses as the process's tables.
     unsafe { cpu::leave_user_cr3(sched::kernel_cr3()) };
@@ -458,6 +492,42 @@ pub fn user_trap(f: &mut TrapFrame) -> bool {
     abi::sysret_ok(LINUX_BASE, USER_TOP, f.rip, f.rcx, f.rflags, f.r11)
 }
 
+/// Calls that only read the process table, served on the process's own page
+/// tables. Everything they touch (the process and scheduler tables, the
+/// seccomp modes, this code and the kernel stack) is in the kernel image,
+/// which every address space maps below `LINUX_BASE` (linker.ld asserts it),
+/// so the two CR3 loads of the full path, most of the cost of such a call,
+/// are skipped. None, with nothing changed, when seccomp or a signal has work
+/// to do or the return is not plain: the full path then handles the call.
+/// Every other call pays only the first comparison.
+#[inline(always)]
+fn fast_call(f: &mut TrapFrame) -> Option<bool> {
+    if !matches!(f.rax, 39 | 110 | 102 | 104 | 107 | 108) {
+        return None;
+    }
+    fast_value(f)
+}
+
+#[inline(never)]
+fn fast_value(f: &mut TrapFrame) -> Option<bool> {
+    let pid = sched::current_id();
+    if !seccomp::disabled(pid) {
+        return None;
+    }
+    let (signal, parent) = proc(pid, |p| (p.signals.kill_pending() || p.signals.peek().is_some(), p.parent));
+    if signal || !usermem::sys_return_ok(LINUX_BASE, USER_TOP, f.rip, f.rsp) {
+        return None;
+    }
+    // The same values as `system_call`.
+    f.rax = match f.rax {
+        39 => pid as u64,
+        110 => parent.unwrap_or(0) as u64,
+        _ => 0, // 102, 104, 107, 108: one user, root
+    };
+    SYSCALLS.fetch_add(1, Ordering::Relaxed);
+    Some(abi::sysret_ok(LINUX_BASE, USER_TOP, f.rip, f.rcx, f.rflags, f.r11))
+}
+
 fn space(pid: usize) -> AddressSpace {
     match proc(pid, |p| p.space) {
         Some(space) => space,
@@ -485,6 +555,13 @@ fn system_call(pid: usize, f: &mut TrapFrame) {
         8 => lseek(pid, a[0], a[1], a[2]),
         9 => mmap(pid, a[1], a[2], a[3], a[4], a[5]),
         11 => munmap(pid, a[0], a[1]),
+        40 => sendfile(pid, a[0], a[1]),
+        14 => sigprocmask(pid, a[0], a[1], a[2], a[3]),
+        201 => time(pid, a[0]),
+        267 => dir::readlinkat(pid, a[0], a[1], a[2], a[3]),
+        273 => set_robust_list(a[0], a[1]),
+        302 => prlimit64(pid, a[0], a[1], a[2], a[3]),
+        334 => rseq(pid, a[0], a[1], a[2], a[3]),
         13 => sigaction(pid, a[0], a[1], a[2], a[3]),
         15 => {
             sigreturn(pid, f);
@@ -707,11 +784,13 @@ const AF_INET: u16 = 2;
 const SOCK_DGRAM: u64 = 2;
 const SOCKADDR: usize = 16;
 
+/// `SOCK_CLOEXEC` has the value of `O_CLOEXEC`; Rust's standard library
+/// always sets it. `SOCK_NONBLOCK` is refused: `recvfrom` always waits.
 fn socket(pid: usize, family: u64, kind: u64) -> Sys {
-    if family != u64::from(AF_INET) || kind != SOCK_DGRAM {
+    if family != u64::from(AF_INET) || kind & !O_CLOEXEC != SOCK_DGRAM {
         return Err(errno::EINVAL);
     }
-    add_fd(pid, Kind::Udp, O_RDWR)
+    add_fd(pid, Kind::Udp, O_RDWR | (kind & O_CLOEXEC))
 }
 
 /// The `sockaddr_in` at `ptr` as (address, port).
@@ -906,6 +985,7 @@ fn open_path(pid: usize, path: &str, flags: u64) -> Sys {
             let handle = dir::open_node(fs, path, flags)?;
             if flags & O_TRUNC != 0 && flags & O_ACCMODE != 0 {
                 fs.truncate(handle).map_err(fs_errno)?;
+                pagecache::changed(io, handle);
             }
             Ok(Kind::File { handle, flags })
         })?,
@@ -1057,7 +1137,12 @@ fn write(pid: usize, fd: u64, ptr: u64, len: u64) -> Sys {
                     }
                     return Err(errno::ENOSPC);
                 }
-                match io(|io| io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.write(handle, chunk))) {
+                let written = io(|io| {
+                    let n = io.fs.as_mut().map_or(Err(FsError::BadFd), |fs| fs.write(handle, chunk));
+                    pagecache::changed(io, handle);
+                    n
+                });
+                match written {
                     Ok(n) => n,
                     Err(e) if done == 0 => return Err(fs_errno(e)),
                     Err(_) => break,
@@ -1203,48 +1288,13 @@ fn mmap(pid: usize, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Sy
     }
     let pages = len.div_ceil(PAGE);
     let space = space(pid);
-    // A file is copied in before the protection is applied.
-    let fill = handle.is_some();
-    let start = space
-        .map_region(MMAP_LO, MMAP_HI, pages, fill || prot != 0, fill || write, !fill && exec)
-        .ok_or(errno::ENOMEM)?;
-    if let Some(handle) = handle {
-        if let Err(e) = map_file(&space, handle, start, len, offset) {
-            space.unmap(start, pages);
-            return Err(e);
-        }
-        for k in 0..pages {
-            space.protect(start + k * PAGE, prot != 0, write, exec);
-        }
-    }
+    let Some(handle) = handle else {
+        return space.map_region(MMAP_LO, MMAP_HI, pages, prot != 0, write, exec).ok_or(errno::ENOMEM);
+    };
+    // File pages come from the page cache, shared until written.
+    let start = space.find_free(MMAP_LO, MMAP_HI, pages).ok_or(errno::ENOMEM)?;
+    pagecache::map(&space, handle, start, pages, offset, (prot != 0, write, exec))?;
     Ok(start)
-}
-
-/// Copy a file's bytes into a fresh private mapping.
-fn map_file(space: &AddressSpace, handle: usize, start: u64, len: u64, offset: u64) -> Result<(), u64> {
-    io(|io| {
-        let fs = io.fs.as_mut().ok_or(errno::EBADF)?;
-        let (_, size, at) = fs.stat(handle).map_err(fs_errno)?;
-        let n = size.saturating_sub(offset as usize).min(len as usize);
-        if n == 0 {
-            return Ok(());
-        }
-        fs.seek(handle, offset as usize).map_err(fs_errno)?;
-        let mut failed = None;
-        let filled = space.fill_pages(start, n as u64, |page| match fs.read(handle, page) {
-            Ok(_) => true,
-            Err(e) => {
-                failed = Some(fs_errno(e));
-                false
-            }
-        });
-        fs.seek(handle, at).map_err(fs_errno)?;
-        if filled {
-            Ok(())
-        } else {
-            Err(failed.unwrap_or(errno::EFAULT))
-        }
-    })
 }
 
 fn munmap(pid: usize, addr: u64, len: u64) -> Sys {
@@ -1377,8 +1427,17 @@ fn execve(pid: usize, path: u64, argv: u64, envp: u64, f: &mut TrapFrame) -> Res
             *s = &bytes[at..at + n];
         }
     }
-    let program = read_program(path)?;
-    let (space, entry, sp) = uspace::load_linux(&program, &strings[0][..argc], &strings[1][..envc]).map_err(|e| {
+    // /proc does not exist, but busybox re-executes itself through this path.
+    let own = if path == "/proc/self/exe" { Some(proc(pid, |p| p.exe).ok_or(errno::ENOENT)?) } else { None };
+    let owned;
+    let program: &[u8] = match own {
+        Some(image) => image,
+        None => {
+            owned = read_program(path)?;
+            &owned
+        }
+    };
+    let (space, entry, sp) = uspace::load_linux(program, &strings[0][..argc], &strings[1][..envc]).map_err(|e| {
         match e {
             LoadError::Elf(_) => errno::ENOEXEC,
             LoadError::OutOfMemory => errno::ENOMEM,
@@ -1390,6 +1449,8 @@ fn execve(pid: usize, path: u64, argv: u64, envp: u64, f: &mut TrapFrame) -> Res
     let closed = proc(pid, |p| {
         p.space = Some(space);
         p.brk = 0;
+        p.rseq = 0;
+        p.exe = own;
         p.signals.exec();
         let mut closed = FdTable::EMPTY;
         for (from, to) in p.fds.0.iter_mut().zip(closed.0.iter_mut()) {
@@ -1490,6 +1551,129 @@ fn clock_gettime(pid: usize, clock: u64, out: u64) -> Sys {
     } else {
         Err(errno::EFAULT)
     }
+}
+
+/// sendfile(2): the answer of a file that cannot be spliced, EINVAL, after the
+/// descriptors are checked; callers (cat, cp) then use read and write, as they
+/// do on Linux for pipes and for filesystems without splice support.
+fn sendfile(pid: usize, out_fd: u64, in_fd: u64) -> Sys {
+    let (_, out_kind) = lookup(pid, out_fd)?;
+    let (_, in_kind) = lookup(pid, in_fd)?;
+    let _ = (out_kind, in_kind);
+    Err(errno::EINVAL)
+}
+
+/// time(2): seconds since the epoch.
+fn time(pid: usize, out: u64) -> Sys {
+    let seconds = monotonic().0 + EPOCH.load(Ordering::Relaxed);
+    if out != 0 && !space(pid).copy_to_user(out, &seconds.to_le_bytes()) {
+        return Err(errno::EFAULT);
+    }
+    Ok(seconds)
+}
+
+/// set_robust_list(2): the list is walked when a thread exits holding a
+/// futex; there are no futexes and no threads, so only the arguments are
+/// checked (the size of `struct robust_list_head` is 24).
+fn set_robust_list(_head: u64, len: u64) -> Sys {
+    if len != 24 {
+        return Err(errno::EINVAL);
+    }
+    Ok(0)
+}
+
+/// prlimit(2) on the calling process (pid 0 or its own).
+fn prlimit64(pid: usize, target: u64, resource: u64, new: u64, old: u64) -> Sys {
+    if target != 0 && target != pid as u64 {
+        return Err(errno::ESRCH);
+    }
+    let r = usize::try_from(resource).ok().filter(|&r| r < NRLIMIT).ok_or(errno::EINVAL)?;
+    let space = space(pid);
+    let mut wanted = None;
+    if new != 0 {
+        let mut b = [0u8; 16];
+        space.copy_from_user(new, 16, &mut b).ok_or(errno::EFAULT)?;
+        let [cur, max] = words(&b);
+        if cur > max {
+            return Err(errno::EINVAL);
+        }
+        wanted = Some([cur, max]);
+    }
+    let was = proc(pid, |p| p.rlimits[r]);
+    if old != 0 {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&was[0].to_le_bytes());
+        b[8..].copy_from_slice(&was[1].to_le_bytes());
+        if !space.copy_to_user(old, &b) {
+            return Err(errno::EFAULT);
+        }
+    }
+    // The only user is root: the maximum may be raised, but not past what the
+    // kernel has room for.
+    if let Some(w) = wanted {
+        if r == 7 && w[0] > abi::MAX_FDS as u64 {
+            return Err(errno::EPERM);
+        }
+        proc(pid, |p| p.rlimits[r] = w);
+    }
+    Ok(0)
+}
+
+/// rseq(2): there is one CPU and no migration, so the area only needs the
+/// CPU number once at registration.
+fn rseq(pid: usize, area: u64, len: u64, flags: u64, _sig: u64) -> Sys {
+    const UNREGISTER: u64 = 1;
+    const MIN_LEN: u64 = 32;
+    if flags & !UNREGISTER != 0 {
+        return Err(errno::EINVAL);
+    }
+    let current = proc(pid, |p| p.rseq);
+    if flags & UNREGISTER != 0 {
+        if current != area || len < MIN_LEN {
+            return Err(errno::EINVAL);
+        }
+        proc(pid, |p| p.rseq = 0);
+        return Ok(0);
+    }
+    if current != 0 {
+        return Err(if current == area { errno::EBUSY } else { errno::EINVAL });
+    }
+    if area % 32 != 0 || len < MIN_LEN {
+        return Err(errno::EINVAL);
+    }
+    // cpu_id_start = cpu_id = 0, rseq_cs = 0 (the first 24 bytes).
+    if !space(pid).copy_to_user(area, &[0u8; 24]) {
+        return Err(errno::EFAULT);
+    }
+    proc(pid, |p| p.rseq = area);
+    Ok(0)
+}
+
+/// rt_sigprocmask(2).
+fn sigprocmask(pid: usize, how: u64, set: u64, old: u64, size: u64) -> Sys {
+    if size != 8 {
+        return Err(errno::EINVAL);
+    }
+    let space = space(pid);
+    let mut new = [0u8; 8];
+    if set != 0 {
+        space.copy_from_user(set, 8, &mut new).ok_or(errno::EFAULT)?;
+    }
+    let new = u64::from_le_bytes(new);
+    let was = proc(pid, |p| p.signals.blocked);
+    if set != 0 {
+        let blocked = match how {
+            0 => was | new,
+            1 => was & !new,
+            2 => new,
+            _ => return Err(errno::EINVAL),
+        };
+        proc(pid, |p| p.signals.blocked = abi::blockable(blocked));
+    }
+    if old != 0 && !space.copy_to_user(old, &was.to_le_bytes()) {
+        return Err(errno::EFAULT);
+    }
+    Ok(0)
 }
 
 // ---- signals -----------------------------------------------------------

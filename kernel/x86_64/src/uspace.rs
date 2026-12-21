@@ -275,6 +275,18 @@ impl AddressSpace {
     /// inaccessible mapping has neither flag set and `access` false. Returns
     /// None, with nothing mapped, when space or memory runs out.
     pub fn map_region(&self, lo: u64, hi: u64, pages: u64, access: bool, writable: bool, exec: bool) -> Option<u64> {
+        let start = self.find_free(lo, hi, pages)?;
+        for k in 0..pages {
+            if !self.map_zero(start + k * PAGE, access, writable, exec) {
+                self.unmap(start, k);
+                return None;
+            }
+        }
+        Some(start)
+    }
+
+    /// The lowest address of `pages` unmapped pages in `[lo, hi)`.
+    pub fn find_free(&self, lo: u64, hi: u64, pages: u64) -> Option<u64> {
         let mut start = lo;
         let mut at = lo;
         while at < start + pages * PAGE {
@@ -286,14 +298,37 @@ impl AddressSpace {
             }
             at += PAGE;
         }
-        for k in 0..pages {
-            let user = if access { USER } else { 0 };
-            if self.map_page(start + k * PAGE, user, writable, exec).is_none() {
-                self.unmap(start, k);
-                return None;
-            }
-        }
         Some(start)
+    }
+
+    /// Map a new zeroed page at the unmapped `vaddr`; false if memory ran out.
+    pub fn map_zero(&self, vaddr: u64, access: bool, writable: bool, exec: bool) -> bool {
+        self.map_page(vaddr, if access { USER } else { 0 }, writable, exec).is_some()
+    }
+
+    /// Map `frame`, a reference to which the caller hands over, read-only at
+    /// the unmapped `vaddr`. With `cow` the page is private and writable: the
+    /// first write copies it (`break_cow`), as after `fork`. False, with the
+    /// reference still the caller's, if a page table cannot be allocated.
+    pub fn map_frame(&self, vaddr: u64, frame: u64, access: bool, cow: bool, exec: bool) -> bool {
+        let Some((table, i)) = self.leaf(vaddr, true) else {
+            return false;
+        };
+        if entry(table, i) & PRESENT != 0 {
+            return false;
+        }
+        let mut flags = PRESENT;
+        if access {
+            flags |= USER;
+        }
+        if cow {
+            flags |= COW;
+        }
+        if !exec {
+            flags |= NO_EXECUTE;
+        }
+        set_entry(table, i, frame | flags);
+        true
     }
 
     /// Unmap whatever is mapped in `pages` pages from `start`. Page tables are
@@ -306,30 +341,6 @@ impl AddressSpace {
                 frames::free(e & ADDR_MASK);
             }
         }
-    }
-
-    /// Fill `len` bytes of freshly mapped, writable, unshared user pages from
-    /// the page-aligned `start`, one frame at a time, without a kernel buffer.
-    /// Stops and returns false if a page is inaccessible or `fill` fails.
-    pub fn fill_pages(&self, start: u64, len: u64, mut fill: impl FnMut(&mut [u8]) -> bool) -> bool {
-        if start % PAGE != 0 || !self.accessible(start, len, true) {
-            return false;
-        }
-        let mut done = 0;
-        while done < len {
-            let Some(phys) = self.translate(start + done, true) else {
-                return false;
-            };
-            let chunk = (len - done).min(PAGE);
-            // SAFETY: the frame is identity-mapped, owned by this space and not
-            // shared (fresh mapping), and `chunk` does not exceed one frame. No
-            // other reference to it exists while `fill` runs.
-            if !fill(unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, chunk as usize) }) {
-                return false;
-            }
-            done += chunk;
-        }
-        true
     }
 
     /// `mprotect`: take permissions away, or restate them. Write access is never
@@ -360,23 +371,6 @@ impl AddressSpace {
             }
         }
         true
-    }
-
-    /// Change the permissions of a mapped, unshared page.
-    pub fn protect(&self, vaddr: u64, access: bool, writable: bool, exec: bool) {
-        if let Some((table, i, e)) = self.lookup(vaddr) {
-            let mut new = e & ADDR_MASK | PRESENT;
-            if access {
-                new |= USER;
-            }
-            if writable {
-                new |= WRITABLE;
-            }
-            if !exec {
-                new |= NO_EXECUTE;
-            }
-            set_entry(table, i, new);
-        }
     }
 
     /// Whether `[ptr, ptr + len)` lies in this space and may be accessed.

@@ -26,7 +26,8 @@ enum {
     READ = 0, WRITE = 1, OPEN = 2, CLOSE = 3, FSTAT = 5, LSEEK = 8, MMAP = 9, MUNMAP = 11,
     SIGACTION = 13, SIGRETURN = 15, PIPE = 22, YIELD = 24, GETPID = 39, FORK = 57, EXECVE = 59,
     EXIT = 60, WAIT4 = 61, KILL = 62, GETPPID = 110, CLOCK_GETTIME = 228, EXIT_GROUP = 231,
-    OPENAT = 257, PIPE2 = 293,
+    OPENAT = 257, PIPE2 = 293, SENDFILE = 40, SIGPROCMASK = 14, TIME = 201, READLINKAT = 267,
+    SET_ROBUST_LIST = 273, PRLIMIT64 = 302, RSEQ = 334,
 };
 enum { EINTR = 4, ENOENT = 2, ESRCH = 3, EBADF = 9, ECHILD = 10, EFAULT = 14, EEXIST = 17,
        EINVAL = 22, ESPIPE = 29, EPIPE = 32, ENOSYS = 38 };
@@ -149,7 +150,86 @@ static u64 xmm_round_trip(u64 value, int fork_first) {
     return out;
 }
 
+// Each of two processes keeps its own xmm7 across `n` sched_yield calls that
+// switch to the other: the kernel saves the FPU of a system call that switches.
+static u64 xmm_across_yields(u64 value, i64 n) {
+    u64 out;
+    __asm__ volatile("movq %1, %%xmm7\n"
+                     "1: mov $24, %%eax\n syscall\n dec %2\n jnz 1b\n"
+                     "movq %%xmm7, %0"
+                     : "=r"(out), "+r"(value), "+r"(n)
+                     :
+                     : "rax", "rcx", "r11", "xmm7", "memory");
+    return out;
+}
+
+static void xmm_switches(void) {
+    i64 child = fork_();
+    if (child == 0) leave(xmm_across_yields(0x5555aaaa5555aaaaUL, 50) != 0x5555aaaa5555aaaaUL);
+    u64 mine = xmm_across_yields(0x0f0f0f0ff0f0f0f0UL, 50);
+    check(wait_for(child) == 0, "child keeps xmm across switches");
+    check(mine == 0x0f0f0f0ff0f0f0f0UL, "xmm across switches");
+}
+
+// getpid, getppid and the user and group ids, answered without a page-table
+// switch, in a parent and in its child.
+static void ids(void) {
+    i64 me = sys0(GETPID), parent = sys0(GETPPID);
+    i64 child = fork_();
+    if (child == 0) {
+        i64 self = sys0(GETPID);
+        int ok = sys0(GETPPID) == me && self != me && sys0(102) == sys0(107) && sys0(104) == sys0(108);
+        sys1(EXIT, ok ? 1 + (self & 63) : 0); // the parent compares it with fork's value
+    }
+    check(wait_for(child) == (1 + (child & 63)) << 8, "process ids in a child");
+    check(child != me && sys0(GETPID) == me && sys0(GETPPID) == parent, "process ids in the parent");
+}
+
 // ---- errors ------------------------------------------------------------
+
+// The calls a C library makes at start-up, and their errors.
+static u64 rseq_area[8] __attribute__((aligned(32)));
+static u64 robust_head[3];
+
+static void process_calls(void) {
+    i64 t = 0;
+    check(sys1(TIME, 0) > 1000000 && sys1(TIME, &t) == t && t > 1000000, "time");
+    check(sys1(TIME, KERNEL_ADDRESS) == -EFAULT, "time to kernel pointer");
+    u64 old = 7, set = 1UL << (SIGUSR1 - 1);
+    check(sys4(SIGPROCMASK, 0, &set, &old, 8) == 0 && old == 0, "block a signal");
+    check(sys4(SIGPROCMASK, 2, 0, &old, 8) == 0 && old == set, "read the mask");
+    check(sys4(SIGPROCMASK, 1, &set, 0, 8) == 0 && sys4(SIGPROCMASK, 0, 0, &old, 8) == 0 && old == 0,
+          "unblock a signal");
+    check(sys4(SIGPROCMASK, 3, &set, 0, 8) == -EINVAL, "bad mask operation");
+    check(sys4(SIGPROCMASK, 0, &set, 0, 4) == -EINVAL, "bad mask size");
+    check(sys4(SIGPROCMASK, 0, KERNEL_ADDRESS, 0, 8) == -EFAULT, "mask from kernel pointer");
+    check(sys4(SIGPROCMASK, 2, 0, KERNEL_ADDRESS, 8) == -EFAULT, "mask to kernel pointer");
+    u64 lim[2] = {0, 0}, wanted[2];
+    check(sys4(PRLIMIT64, 0, 7, 0, lim) == 0 && lim[0] > 0 && lim[0] <= lim[1], "prlimit64 NOFILE");
+    wanted[0] = lim[0]; wanted[1] = lim[1];
+    check(sys4(PRLIMIT64, 0, 7, wanted, 0) == 0, "prlimit64 sets the same limit");
+    wanted[0] = 5; wanted[1] = 3;
+    check(sys4(PRLIMIT64, 0, 7, wanted, 0) == -EINVAL, "prlimit64 current above maximum");
+    check(sys4(PRLIMIT64, 0, 99, 0, lim) == -EINVAL, "prlimit64 bad resource");
+    check(sys4(PRLIMIT64, 999999, 7, 0, lim) == -ESRCH, "prlimit64 missing process");
+    check(sys4(PRLIMIT64, 0, 7, KERNEL_ADDRESS, 0) == -EFAULT, "prlimit64 from kernel pointer");
+    check(sys4(PRLIMIT64, 0, 7, 0, KERNEL_ADDRESS) == -EFAULT, "prlimit64 to kernel pointer");
+    robust_head[0] = (u64)robust_head;
+    check(sys2(SET_ROBUST_LIST, robust_head, 24) == 0, "set_robust_list");
+    check(sys2(SET_ROBUST_LIST, robust_head, 8) == -EINVAL, "set_robust_list bad size");
+    char link[8];
+    check(sys4(READLINKAT, -100, "/", link, sizeof link) == -EINVAL, "readlink of a directory");
+    check(sys4(READLINKAT, -100, "lx_missing", link, sizeof link) == -ENOENT, "readlink of a missing file");
+    check(sys4(READLINKAT, -100, "/", link, 0) == -EINVAL, "readlink with no room");
+    check(sys4(SENDFILE, 98, 99, 0, 1) == -EBADF, "sendfile of bad descriptors");
+    u64 sig = 0x53053053;
+    check(sys4(RSEQ, rseq_area, 32, 0x1000, sig) == -EINVAL, "rseq bad flags");
+    check(sys4(RSEQ, (char *)rseq_area + 8, 32, 0, sig) == -EINVAL, "rseq unaligned");
+    check(sys4(RSEQ, rseq_area, 32, 0, sig) == 0, "rseq register");
+    check(sys4(RSEQ, rseq_area, 32, 0, sig) == -16, "rseq registered twice");
+    check(sys4(RSEQ, rseq_area, 32, 1, sig) == 0, "rseq unregister");
+    check(sys4(RSEQ, rseq_area, 32, 1, sig) == -EINVAL, "rseq unregister when none");
+}
 
 static void errors(void) {
     int p[2];
@@ -178,6 +258,7 @@ static void errors(void) {
     check(sys2(CLOCK_GETTIME, 99, &p) == -EINVAL, "bad clock");
     check(sys2(CLOCK_GETTIME, 1, KERNEL_ADDRESS) == -EFAULT, "clock to kernel pointer");
     check(sys3(EXECVE, "lx_missing", 0, 0) == -ENOENT, "execve missing file");
+    process_calls();
 }
 
 // ---- files -------------------------------------------------------------
@@ -337,12 +418,53 @@ static void memory(void) {
     sys2(MUNMAP, ro, 4096);
 }
 
+// Mappings of one file share its pages until a write: a write through one
+// private mapping reaches neither the file, another mapping nor the next one,
+// and a write to the file reaches the mappings made after it.
+static void file_pages(void) {
+    static char data[2 * 4096 + 100];
+    for (u64 i = 0; i < sizeof data; i++) data[i] = (char)(i * 7 + 1);
+    i64 fd = sys2(OPEN, "lx_map", O_RDWR);
+    check(fd >= 0 && sys3(WRITE, fd, data, sizeof data) == sizeof data, "file of three pages");
+    u64 size = 3 * 4096;
+    char *a = (char *)sys6(MMAP, 0, size, 3, 2, fd, 0), *b = (char *)sys6(MMAP, 0, size, 3, 2, fd, 0);
+    check((i64)a > 0 && (i64)b > 0 && a != b, "two mappings of one file");
+    int agree = (i64)a > 0 && (i64)b > 0;
+    for (u64 i = 0; agree && i < size; i++) {
+        char want = i < sizeof data ? data[i] : 0;
+        agree &= a[i] == want && b[i] == want;
+    }
+    check(agree, "both show the file, zero after its end");
+    if (!agree) return;
+    a[0] = 'X', a[4096] = 'Y', a[size - 1] = 'Z';
+    check(a[0] == 'X' && a[4096] == 'Y' && a[size - 1] == 'Z', "private mapping is writable");
+    check(b[0] == data[0] && b[4096] == data[4096] && b[size - 1] == 0, "a private write stays private");
+    char c = 0;
+    check(sys3(LSEEK, fd, 4096, 0) == 4096 && sys3(READ, fd, &c, 1) == 1 && c == data[4096], "the file is unchanged");
+    char *d = (char *)sys6(MMAP, 0, 4096, 1, 2, fd, 4096);
+    check((i64)d > 0 && d[0] == data[4096] && d[100] == data[4196], "a new mapping shows the file");
+    check(child_touches(b + 4097, 1) == 0 && b[4097] == data[4097], "a child's write stays in the child");
+    check(sys3(LSEEK, fd, 4096, 0) == 4096 && sys3(WRITE, fd, "new", 3) == 3, "rewrite the file");
+    char *e = (char *)sys6(MMAP, 0, 4096, 1, 2, fd, 4096);
+    check((i64)e > 0 && e[0] == 'n' && e[1] == 'e' && e[2] == 'w' && e[3] == data[4099],
+          "a mapping after a write shows it");
+    sys1(CLOSE, fd);
+    check(b[1] == data[1] && e[0] == 'n', "mappings outlive the descriptor");
+    check(sys2(MUNMAP, a, size) == 0 && sys2(MUNMAP, b, size) == 0, "unmap the file mappings");
+    sys2(MUNMAP, d, 4096);
+    sys2(MUNMAP, e, 4096);
+}
+
 // ---- signals -----------------------------------------------------------
 
 static volatile int handled, depth, max_depth, seen_sig;
+static volatile u64 handler_xmm7 = 1;
 
 static void count(int sig, void *info, u64 *context) {
     (void)context;
+    u64 x;
+    __asm__ volatile("movq %%xmm7, %0" : "=r"(x));
+    handler_xmm7 |= x; // a handler starts with a clean FPU
     seen_sig = sig == *(int *)info ? sig : -1;
     if (++depth > max_depth) max_depth = depth;
     if (++handled == 1) sys2(KILL, sys0(GETPID), sig); // blocked until return
@@ -388,6 +510,7 @@ static void signals(void) {
     check(rc == 0 && handled == 2 && seen_sig == SIGUSR1, "handler ran, twice");
     check(max_depth == 1, "signal masked in its handler");
     check(kept == 0x1234567 && xmm == 0x1234567, "registers restored by sigreturn");
+    check(handler_xmm7 == 1, "handler starts with clean xmm");
     handled = 1;
     interrupted(0, -EINTR, "read interrupted");
     interrupted(SA_RESTART, 1, "read restarted");
@@ -412,6 +535,9 @@ static void signals(void) {
 
 // ---- execve ------------------------------------------------------------
 
+// xmm7 as the program found it at _start.
+u64 start_xmm7;
+
 static void exec(const char *self) {
     int p[2], q[2];
     sys2(PIPE2, p, O_CLOEXEC);
@@ -421,7 +547,11 @@ static void exec(const char *self) {
     if (child == 0) {
         const char *argv[] = {self, "exec-child", closed, open_, 0};
         const char *envp[] = {"LX=1", 0};
-        sys3(EXECVE, self, argv, envp);
+        // xmm7 set right up to the call: the new program must not see it.
+        __asm__ volatile("movq %1, %%xmm7\n mov $59, %%eax\n syscall"
+                         :
+                         : "D"(self), "r"(0x7777777777777777UL), "S"(argv), "d"(envp)
+                         : "rax", "rcx", "r11", "xmm7", "memory");
         leave(1);
     }
     check(wait_for(child) == 42 << 8, "execve");
@@ -433,6 +563,7 @@ static int exec_child(char **argv, char **envp) {
     int ok = envp[0] && same(envp[0], "LX=1") && !envp[1];
     ok &= sys2(FSTAT, parse(argv[2]), &st) == -EBADF; // close-on-exec
     ok &= sys2(FSTAT, parse(argv[3]), &st) == 0;
+    ok &= start_xmm7 == 0; // execve resets the FPU
     return ok ? 42 : 2;
 }
 
@@ -764,7 +895,7 @@ static void process_corners(void) {
 // ---- descriptor duplication (mode "dup") -------------------------------
 // dup(2), dup2(2), dup3(2) and fcntl(2). Runs unchanged on Linux.
 
-enum { POLL = 7, DUP = 32, DUP2 = 33, CLONE = 56, FCNTL = 72, DUP3 = 292, PRLIMIT64 = 302 };
+enum { POLL = 7, DUP = 32, DUP2 = 33, CLONE = 56, FCNTL = 72, DUP3 = 292 };
 enum { POLLIN = 1, POLLOUT = 4, POLLHUP = 0x10 };
 #define CLONE_PARENT_SETTID 0x00100000UL
 #define CLONE_CHILD_SETTID 0x01000000UL
@@ -1302,10 +1433,13 @@ int run(int argc, char **argv) {
     registers_survive();
     check(xmm_round_trip(0x0123456789abcdefUL, 0) == 0x0123456789abcdefUL, "xmm across syscall");
     check(xmm_round_trip(0xfedcba9876543210UL, 1) == 0xfedcba9876543210UL, "xmm across fork and wait");
+    xmm_switches();
+    ids();
     errors();
     files();
     pipes();
     memory();
+    file_pages();
     signals();
     exec(argv[0]);
     i64 start = now();
@@ -1323,5 +1457,6 @@ int run(int argc, char **argv) {
 }
 
 __asm__(".text\n.global _start\n_start:\n"
+        " movq %xmm7, %rax\n mov %rax, start_xmm7(%rip)\n"
         " xor %ebp, %ebp\n mov (%rsp), %rdi\n lea 8(%rsp), %rsi\n and $-16, %rsp\n"
         " call run\n mov %eax, %edi\n mov $231, %eax\n syscall\n");

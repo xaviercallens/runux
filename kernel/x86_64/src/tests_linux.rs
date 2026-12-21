@@ -239,13 +239,18 @@ fn refusals() -> bool {
     installs && not_elf && started > 0 && frames::free_count() == free && linux::open_files() == files
 }
 
+/// Private file mappings share cached pages until written (`linux::pagecache`).
+fn page_cache() -> bool {
+    linux::pagecache::selftest(LINUX_ELF)
+}
+
 pub fn run_all() -> bool {
     linux::init();
     if !linux::install("lx", LINUX_ELF) {
         kprintln!("[LINUX] FAIL install");
         return false;
     }
-    let cases: [(&str, fn() -> bool); 11] = [
+    let cases: [(&str, fn() -> bool); 12] = [
         ("msrs", msrs),
         ("address_space", address_space),
         ("program_checks", program_checks),
@@ -257,6 +262,7 @@ pub fn run_all() -> bool {
         ("out_of_memory", out_of_memory),
         ("directories", directories),
         ("filesystem_full", filesystem_full),
+        ("page_cache", page_cache),
     ];
     let mut passed = 0;
     for (name, case) in cases {
@@ -285,18 +291,7 @@ pub fn run_program(name: &str, elf: &'static [u8], path: &[u8], deadline: u64) -
         kprintln!("[{}] install failed", name);
         return None;
     }
-    let flags = cpu::irq_save();
-    let status = linux::spawn(elf, &[path]).ok().flatten().and_then(|pid| {
-        let end = irq::ticks() + deadline;
-        while linux::is_running(pid) && irq::ticks() < end {
-            sched::sleep(1);
-        }
-        let ended = !linux::is_running(pid);
-        linux::abort_all();
-        ended.then(|| linux::last_status(pid))
-    });
-    cpu::irq_restore(flags);
-    status
+    run_module(elf, &[path], deadline)
 }
 
 /// Run an unmodified Ubuntu `busybox-static`, given to the bootloader as a
@@ -318,20 +313,23 @@ pub fn busybox() -> bool {
     linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
     let mut passed = 0;
     for args in cases {
-        let status = run_busybox(elf, args);
+        let status = run_module(elf, args, 3_000);
         passed += usize::from(status == Some(exit_status(0)));
         kprintln!("[BUSYBOX] status {:?}", status);
     }
     passed += usize::from(busybox_dirs(elf));
+    passed += usize::from(busybox_pipes(elf));
     linux::TRACE_UNKNOWN.store(false, core::sync::atomic::Ordering::Relaxed);
-    kprintln!("[BUSYBOX] passed={} of {}", passed, cases.len() + 1);
-    passed == cases.len() + 1
+    kprintln!("[BUSYBOX] passed={} of {}", passed, cases.len() + 2);
+    passed == cases.len() + 2
 }
 
-fn run_busybox(elf: &[u8], args: &[&[u8]]) -> Option<u32> {
+/// Run `elf` with `args` and return its wait status if it ended within
+/// `deadline` ticks. Remaining processes are killed.
+fn run_module(elf: &'static [u8], args: &[&[u8]], deadline: u64) -> Option<u32> {
     let flags = cpu::irq_save();
     let status = linux::spawn(elf, args).ok().flatten().and_then(|pid| {
-        let end = irq::ticks() + 3_000;
+        let end = irq::ticks() + deadline;
         while linux::is_running(pid) && irq::ticks() < end {
             sched::sleep(1);
         }
@@ -348,20 +346,32 @@ fn run_busybox(elf: &[u8], args: &[&[u8]]) -> Option<u32> {
 /// way, the shell forking (`clone`) for the applets that need a process.
 const DIRS_SCRIPT: &[u8] = b"mkdir -p /tmp/a/b && touch /tmp/a/f && ls /tmp/a && rm -r /tmp/a && ls /tmp";
 
-fn busybox_dirs(elf: &[u8]) -> bool {
+fn busybox_dirs(elf: &'static [u8]) -> bool {
+    busybox_script(elf, DIRS_SCRIPT, "BUSYBOX-DIRS")
+}
+
+/// Pipelines: the shell makes a pipe, forks, redirects with dup2 and runs the
+/// applets of each side. Compared with Linux by scripts/ubuntu_busybox.sh.
+const PIPES_SCRIPT: &[u8] = b"echo a b c | wc -w; echo hello | tr a-z A-Z; echo one two three four | wc -w | cat";
+
+fn busybox_pipes(elf: &'static [u8]) -> bool {
+    busybox_script(elf, PIPES_SCRIPT, "BUSYBOX-PIPES")
+}
+
+fn busybox_script(elf: &'static [u8], script: &[u8], tag: &str) -> bool {
     // A fresh filesystem, as Linux's side starts from an empty directory:
     // earlier programs (kselftest_lite) leave files in /tmp.
     if !(linux::reset_fs() && linux::install("lx", LINUX_ELF)) {
         return false;
     }
     linux::clear_console();
-    let status = run_busybox(elf, &[b"busybox", b"sh", b"-c", DIRS_SCRIPT]);
+    let status = run_module(elf, &[b"busybox", b"sh", b"-c", script], 3_000);
     kprintln!("[BUSYBOX] status {:?}", status);
     let ok = status == Some(exit_status(0));
     let mut out = [0u8; 1024];
     let n = linux::console(&mut out);
     for line in out[..n].split(|&b| b == b'\n') {
-        kprintln!("[BUSYBOX-DIRS] {}", core::str::from_utf8(line).unwrap_or("(not UTF-8)"));
+        kprintln!("[{}] {}", tag, core::str::from_utf8(line).unwrap_or("(not UTF-8)"));
     }
     ok
 }
@@ -370,6 +380,18 @@ fn busybox_dirs(elf: &[u8]) -> bool {
 pub fn udp_server() -> bool {
     const DEADLINE: u64 = 30_000;
     let status = run_program("srv", UDPSERVER_ELF, b"/bin/srv", DEADLINE);
+    status == Some(exit_status(0))
+}
+
+/// Step H3 (docs/CHANTIER_RUNUX_HPC.md): run the boot module as
+/// `worker serve 7777` (scripts/h3/sweep_worker.rs) until a coordinator tells
+/// it to quit, or ten minutes have passed. The status is `None` without a
+/// module or past the deadline. Unknown system calls are logged; nothing runs
+/// after it.
+pub fn sweep_worker() -> bool {
+    linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
+    let status = mb2::module().and_then(|elf| run_module(elf, &[b"worker", b"serve", b"7777"], 60_000));
+    kprintln!("[H3] worker status {:?}", status);
     status == Some(exit_status(0))
 }
 

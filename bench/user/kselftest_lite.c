@@ -243,6 +243,10 @@ static void sockets(void) {
     for (int i = 0; i < 100; i++) sys0(YIELD);
     check("udp_recv_blocks", child > 0 && sys2(KILL, child, 9) == 0 && wait_status(child) == 9);
     sys1(CLOSE, fd);
+    // SOCK_CLOEXEC, as Rust's standard library asks for it (H3).
+    fd = sys3(SOCKET, 2, 2 | 02000000, 0);
+    check("udp_socket_cloexec", fd >= 0 && sys2(72 /* fcntl */, fd, 1 /* F_GETFD */) == 1);
+    sys1(CLOSE, fd);
 }
 
 static int selftests(void) {

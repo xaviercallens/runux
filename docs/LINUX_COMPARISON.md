@@ -35,35 +35,35 @@ difference.
 
 | Operation | unit | RunuX (5 runs) | Linux (5 runs) | Linux mitigations=off (5 runs) | RunuX vs Linux |
 |---|---|---|---|---|---|
-| lat_syscall_null | ns | 686.7 [680.7..693.4] iqr 22.9 | 1,118 [1,101..1,171] iqr 22.3 | 215.2 [197.5..218.5] iqr 17.2 | 0.61x the time |
-| lat_syscall_read | ns | 849.2 [846.5..965.7] iqr 28.4 | 1,250 [1,224..1,269] iqr 70.5 | 287.4 [267.3..316.9] iqr 17.5 | 0.68x the time |
-| lat_syscall_write | ns | 781.9 [778.8..784.2] iqr 15.2 | 1,225 [1,208..1,252] iqr 49.9 | 273.8 [251.9..326.6] iqr 4.8 | 0.64x the time |
-| lat_pipe | ns | 4,857 [4,785..4,933] iqr 69.9 | 12,555 [12,477..13,735] iqr 486.8 | 7,661 [7,450..7,989] iqr 321.2 | 0.39x the time |
-| lat_ctx_pipe_overhead | ns | 1,773 [1,748..1,783] iqr 44.2 | 2,958 [2,848..2,968] iqr 105.8 | 1,016 [865.6..1,048] iqr 39.7 | 0.60x the time |
-| lat_ctx_2p_0k | ns | 633.6 [616.2..692.9] iqr 52.1 | 3,303 [3,291..3,584] iqr 579.0 | 2,834 [2,746..3,065] iqr 197.7 | 0.19x the time |
-| lat_ctx_6p_0k | ns | 620.7 [582.4..636.5] iqr 24.9 | 8,794 [8,582..9,505] iqr 327.0 | 4,277 [4,197..4,756] iqr 184.7 | 0.07x the time |
-| lat_proc_fork_exit_wait | ns | 45,717 [45,566..46,882] iqr 1,585 | 156,845 [149,884..175,092] iqr 10,156 | 128,387 [115,608..133,070] iqr 6,078 | 0.29x the time |
-| lat_sig_install | ns | 794.5 [781.4..990.3] iqr 17.2 | 1,184 [1,174..1,510] iqr 34.3 | 288.0 [285.7..314.8] iqr 29.7 | 0.67x the time |
-| lat_sig_catch | ns | 2,278 [2,234..2,310] iqr 80.2 | 4,693 [4,596..6,968] iqr 202.1 | 2,821 [2,781..3,885] iqr 55.1 | 0.49x the time |
-| lat_mmap_file_64k | ns | 17,196 [16,961..17,434] iqr 480.8 | 6,622 [6,407..6,685] iqr 399.9 | 4,397 [4,004..5,146] iqr 203.8 | 2.60x the time |
-| lat_mmap_file_64k_touch | ns | 25,770 [25,476..29,509] iqr 553.9 | 37,166 [35,717..54,510] iqr 1,584 | 26,240 [23,928..28,227] iqr 1,596 | 0.69x the time |
-| lat_mmap_anon_1m_touch | ns | 275,164 [272,732..295,562] iqr 3,110 | 1,087,998 [1,085,325..1,464,912] iqr 43,755 | 811,515 [739,688..825,622] iqr 15,091 | 0.25x the time |
-| bw_mem_rd_32k | MB/s | 22,948 [20,842..23,159] iqr 1,020 | 20,900 [20,746..21,161] iqr 407 | 21,361 [20,775..23,010] iqr 704 | 1.10x the bandwidth (ranges overlap) |
-| bw_mem_wr_32k | MB/s | 18,519 [18,223..18,646] iqr 319 | 16,987 [16,854..17,049] iqr 596 | 16,999 [16,686..18,103] iqr 351 | 1.09x the bandwidth |
-| bw_mem_cp_32k | MB/s | 10,092 [9,792..10,194] iqr 729 | 9,167 [8,896..9,188] iqr 106 | 9,142 [8,621..9,767] iqr 180 | 1.10x the bandwidth |
-| bw_mem_rd_16m | MB/s | 5,962 [5,787..5,979] iqr 424 | 5,009 [4,911..5,189] iqr 108 | 5,078 [4,795..5,688] iqr 296 | 1.19x the bandwidth |
-| bw_mem_wr_16m | MB/s | 4,637 [4,536..4,751] iqr 253 | 3,937 [3,909..3,966] iqr 196 | 3,946 [3,656..4,257] iqr 235 | 1.18x the bandwidth |
-| bw_mem_cp_16m | MB/s | 2,689 [2,659..2,760] iqr 59 | 2,478 [2,431..2,514] iqr 144 | 2,469 [2,406..2,723] iqr 76 | 1.09x the bandwidth |
+| lat_syscall_null | ns | 148.1 [147.2..148.4] iqr 3.9 | 1,101 [1,093..1,245] iqr 21.5 | 208.8 [207.8..211.4] iqr 3.1 | 0.13x the time |
+| lat_syscall_read | ns | 719.2 [717.6..719.6] iqr 5.7 | 1,228 [1,214..1,255] iqr 11.6 | 285.6 [279.7..287.0] iqr 8.2 | 0.59x the time |
+| lat_syscall_write | ns | 658.6 [656.2..664.0] iqr 13.0 | 1,205 [1,197..1,212] iqr 15.7 | 271.8 [270.0..275.3] iqr 5.1 | 0.55x the time |
+| lat_pipe | ns | 4,485 [4,477..4,510] iqr 75.4 | 12,510 [12,311..13,113] iqr 178.2 | 7,565 [7,518..7,896] iqr 98.4 | 0.36x the time |
+| lat_ctx_pipe_overhead | ns | 1,490 [1,484..1,503] iqr 20.0 | 2,907 [2,836..2,918] iqr 41.4 | 1,018 [945.2..1,024] iqr 19.5 | 0.51x the time |
+| lat_ctx_2p_0k | ns | 746.8 [731.2..760.8] iqr 36.8 | 3,368 [3,225..3,701] iqr 184.0 | 2,749 [2,706..3,025] iqr 50.6 | 0.22x the time |
+| lat_ctx_6p_0k | ns | 742.2 [733.7..882.0] iqr 43.6 | 8,732 [8,640..8,866] iqr 125.7 | 4,200 [4,152..4,655] iqr 106.8 | 0.09x the time |
+| lat_proc_fork_exit_wait | ns | 42,048 [41,559..52,773] iqr 1,273 | 149,110 [147,903..152,349] iqr 6,787 | 126,817 [123,270..128,965] iqr 3,150 | 0.28x the time |
+| lat_sig_install | ns | 656.6 [655.0..814.2] iqr 4.9 | 1,167 [1,157..1,174] iqr 13.8 | 285.6 [284.4..290.9] iqr 7.6 | 0.56x the time |
+| lat_sig_catch | ns | 2,247 [2,229..2,299] iqr 74.2 | 4,641 [4,615..4,735] iqr 211.2 | 2,773 [2,760..3,021] iqr 39.7 | 0.48x the time |
+| lat_mmap_file_64k | ns | 16,638 [16,562..17,619] iqr 264.5 | 6,339 [6,246..6,502] iqr 102.1 | 4,384 [4,350..4,583] iqr 128.7 | 2.62x the time |
+| lat_mmap_file_64k_touch | ns | 25,318 [25,008..26,303] iqr 966.3 | 36,378 [35,662..36,443] iqr 938.2 | 26,376 [26,149..26,630] iqr 496.4 | 0.70x the time |
+| lat_mmap_anon_1m_touch | ns | 271,296 [270,960..275,045] iqr 2,340 | 1,074,681 [1,072,939..1,078,143] iqr 16,580 | 814,759 [805,831..855,382] iqr 10,604 | 0.25x the time |
+| bw_mem_rd_32k | MB/s | 23,199 [22,708..23,343] iqr 255 | 21,107 [20,054..21,241] iqr 464 | 21,146 [21,024..21,429] iqr 726 | 1.10x the bandwidth |
+| bw_mem_wr_32k | MB/s | 18,673 [18,635..18,744] iqr 258 | 17,072 [16,414..17,754] iqr 243 | 17,119 [16,979..17,169] iqr 172 | 1.09x the bandwidth |
+| bw_mem_cp_32k | MB/s | 10,230 [10,186..10,262] iqr 93 | 9,158 [9,093..9,175] iqr 114 | 9,191 [9,124..9,255] iqr 123 | 1.12x the bandwidth |
+| bw_mem_rd_16m | MB/s | 6,146 [5,818..6,186] iqr 252 | 5,185 [4,963..5,206] iqr 94 | 5,217 [4,981..5,224] iqr 50 | 1.19x the bandwidth |
+| bw_mem_wr_16m | MB/s | 4,653 [4,564..4,668] iqr 170 | 3,936 [3,929..3,937] iqr 68 | 3,957 [3,938..3,975] iqr 86 | 1.18x the bandwidth |
+| bw_mem_cp_16m | MB/s | 2,685 [2,677..2,722] iqr 54 | 2,501 [2,434..2,550] iqr 53 | 2,539 [2,507..2,545] iqr 45 | 1.07x the bandwidth |
 
 Calibrated `rdtsc` rate that each guest reported:
 
-- RunuX: 3,208,767,616 .. 3,223,095,512 Hz
-- Linux: 3,192,626,136 .. 3,193,015,814 Hz
-- Linux mitigations=off: 3,192,623,108 .. 3,192,630,146 Hz
+- RunuX: 3,208,787,280 .. 3,213,346,039 Hz
+- Linux: 3,192,623,734 .. 3,192,630,661 Hz
+- Linux mitigations=off: 3,192,623,404 .. 3,192,632,810 Hz
 
 All guests read the same host TSC, so every value above is converted with the
-median Linux rate, 3,192,631,650 Hz. **RunuX's own calibration differs from it by
-+0.5% to +1.0%**: that is an error in RunuX's clock
+median Linux rate, 3,192,627,316 Hz. **RunuX's own calibration differs from it by
++0.5% to +0.6%**: that is an error in RunuX's clock
 (the shortest of five 10 ms PIT intervals at boot), and times a program measures with its
 `clock_gettime` are off by the same fraction.
 
@@ -78,7 +78,7 @@ binary makes `compare.py` fail.
 
 | Operation | Difference |
 |---|---|
-| lat_syscall_null | Linux: Meltdown/Spectre/MDS entry and exit work (see the guest's boot lines below), seccomp/audit/ptrace hooks, preemptible kernel with locking. RunuX: a seccomp check (one load and compare without a filter) and none of the rest, but it switches CR3 twice per call (with PCID, where the CPU has it, the TLB is kept). |
+| lat_syscall_null | Linux: Meltdown/Spectre/MDS entry and exit work (see the guest's boot lines below), seccomp/audit/ptrace hooks, preemptible kernel with locking. RunuX: a seccomp check (one load and compare without a filter) and none of the rest, and getppid is answered on the process's own page tables (no CR3 switch; other calls switch twice) (with PCID, where the CPU has it, the TLB is kept). |
 | lat_syscall_read | Linux: Meltdown/Spectre/MDS entry and exit work (see the guest's boot lines below), seccomp/audit/ptrace hooks, preemptible kernel with locking. RunuX: a seccomp check (one load and compare without a filter) and none of the rest, but it switches CR3 twice per call (with PCID, where the CPU has it, the TLB is kept). Linux also goes through VFS permission and LSM checks for read. |
 | lat_syscall_write | Linux: Meltdown/Spectre/MDS entry and exit work (see the guest's boot lines below), seccomp/audit/ptrace hooks, preemptible kernel with locking. RunuX: a seccomp check (one load and compare without a filter) and none of the rest, but it switches CR3 twice per call (with PCID, where the CPU has it, the TLB is kept). Linux also goes through VFS permission and LSM checks for write. |
 | lat_pipe | Linux: speculative-execution mitigations on every system call, fault and switch. Linux: wait queues and real sleep/wakeup, per-pipe mutex, SMP-safe scheduler (CFS/EEVDF) with fairness accounting. RunuX: interrupts off instead of locks, one CPU, a blocked reader polls by yielding in round-robin order, 8 task slots. |

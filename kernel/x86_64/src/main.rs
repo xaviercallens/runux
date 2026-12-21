@@ -254,6 +254,11 @@ pub extern "C" fn kmain() -> ! {
     if serve && !tests_linux::udp_server() {
         port::qemu_exit(0x11);
     }
+    // Only on request: `multiboot2 <kernel> worker` with the H3 sweep worker
+    // as module (scripts/h3_sweep.sh).
+    if mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "worker")) && !tests_linux::sweep_worker() {
+        port::qemu_exit(0x11);
+    }
     kprintln!("[SUCCESS] RunuX x86_64 kernel finished its test run");
     port::qemu_exit(0x00)
 }

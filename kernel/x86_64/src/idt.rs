@@ -135,11 +135,12 @@ isr_common:
     push r15
     mov rbx, rsp            # callee-saved: keeps the frame pointer across the call
     and rsp, -16
-    sub rsp, 512
-    fxsave64 [rsp]          # preempted code may have live SSE registers
+    sub rsp, 528            # "saved" word, padding, FXSAVE area (as entry.rs)
+    mov qword ptr [rsp], 1
+    fxsave64 [rsp + 16]     # preempted code may have live SSE registers
     mov rdi, rbx            # first argument: &mut TrapFrame
     call trap_dispatch
-    fxrstor64 [rsp]
+    fxrstor64 [rsp + 16]
     mov rsp, rbx
     pop r15
     pop r14
