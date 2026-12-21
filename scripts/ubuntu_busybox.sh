@@ -19,7 +19,7 @@ status=0
 RUNUX_CMDLINE=busybox RUNUX_MODULE="$DIR/root/usr/bin/busybox" SERIAL_OUT="$LOG" \
     "$REPO/scripts/x86_64_boot_test.sh" "$@" > "$DIR/boot.log" 2>&1 || status=$?
 grep -a -A0 -E "BUSYBOX|unknown system call|hello from|^Linux runux|answer=|redirected|err=|FAULT|PANIC|panic" "$LOG" || true
-grep -aq "\[BUSYBOX\] passed=5 of 5" "$LOG" || status=1
+grep -aq "\[BUSYBOX\] passed=6 of 6" "$LOG" || status=1
 # The redirection case: the file written by "echo >" is read back by "read <"
 # and printed by a subshell, and "1>&2" still reaches the console.
 grep -aqx "redirected" "$LOG" || status=1
@@ -38,6 +38,20 @@ if [ -n "$LINE" ] && [ "$got" = "$want" ]; then
     echo "directory applets: same output as Linux"
 else
     printf 'directory applets differ from Linux\n--- Linux\n%s\n--- RunuX\n%s\n' "$want" "$got"
+    status=1
+fi
+# Pipelines: the same line on Linux must print what RunuX printed.
+LINE="$(sed -n 's/^const PIPES_SCRIPT: &\[u8\] = b"\(.*\)";$/\1/p' "$REPO/kernel/x86_64/src/tests_linux.rs")"
+want="$("$BB" sh -c "$LINE" 2>&1)" || true
+got="$(grep -a '^\[BUSYBOX-PIPES\] ' "$LOG" | sed 's/^\[BUSYBOX-PIPES\] //' | tr -d '\r')"
+if [ -n "$LINE" ] && [ "$got" = "$want" ]; then
+    echo "pipelines: same output as Linux"
+else
+    printf 'pipelines differ from Linux\n--- Linux\n%s\n--- RunuX\n%s\n' "$want" "$got"
+    status=1
+fi
+# No system call at all may be unknown.
+if grep -a "unknown system call" "$LOG"; then
     status=1
 fi
 # None of the directory calls may be missing.

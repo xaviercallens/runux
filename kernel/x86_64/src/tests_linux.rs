@@ -329,12 +329,13 @@ pub fn busybox() -> bool {
         kprintln!("[BUSYBOX] status {:?}", status);
     }
     passed += usize::from(busybox_dirs(elf));
+    passed += usize::from(busybox_pipes(elf));
     linux::TRACE_UNKNOWN.store(false, core::sync::atomic::Ordering::Relaxed);
-    kprintln!("[BUSYBOX] passed={} of {}", passed, cases.len() + 1);
-    passed == cases.len() + 1
+    kprintln!("[BUSYBOX] passed={} of {}", passed, cases.len() + 2);
+    passed == cases.len() + 2
 }
 
-fn run_busybox(elf: &[u8], args: &[&[u8]]) -> Option<u32> {
+fn run_busybox(elf: &'static [u8], args: &[&[u8]]) -> Option<u32> {
     let flags = cpu::irq_save();
     let status = linux::spawn(elf, args).ok().flatten().and_then(|pid| {
         let end = irq::ticks() + 3_000;
@@ -354,20 +355,32 @@ fn run_busybox(elf: &[u8], args: &[&[u8]]) -> Option<u32> {
 /// way, the shell forking (`clone`) for the applets that need a process.
 const DIRS_SCRIPT: &[u8] = b"mkdir -p /tmp/a/b && touch /tmp/a/f && ls /tmp/a && rm -r /tmp/a && ls /tmp";
 
-fn busybox_dirs(elf: &[u8]) -> bool {
+fn busybox_dirs(elf: &'static [u8]) -> bool {
+    busybox_script(elf, DIRS_SCRIPT, "BUSYBOX-DIRS")
+}
+
+/// Pipelines: the shell makes a pipe, forks, redirects with dup2 and runs the
+/// applets of each side. Compared with Linux by scripts/ubuntu_busybox.sh.
+const PIPES_SCRIPT: &[u8] = b"echo a b c | wc -w; echo hello | tr a-z A-Z; echo one two three four | wc -w | cat";
+
+fn busybox_pipes(elf: &'static [u8]) -> bool {
+    busybox_script(elf, PIPES_SCRIPT, "BUSYBOX-PIPES")
+}
+
+fn busybox_script(elf: &'static [u8], script: &[u8], tag: &str) -> bool {
     // A fresh filesystem, as Linux's side starts from an empty directory:
     // earlier programs (kselftest_lite) leave files in /tmp.
     if !(linux::reset_fs() && linux::install("lx", LINUX_ELF)) {
         return false;
     }
     linux::clear_console();
-    let status = run_busybox(elf, &[b"busybox", b"sh", b"-c", DIRS_SCRIPT]);
+    let status = run_busybox(elf, &[b"busybox", b"sh", b"-c", script]);
     kprintln!("[BUSYBOX] status {:?}", status);
     let ok = status == Some(exit_status(0));
     let mut out = [0u8; 1024];
     let n = linux::console(&mut out);
     for line in out[..n].split(|&b| b == b'\n') {
-        kprintln!("[BUSYBOX-DIRS] {}", core::str::from_utf8(line).unwrap_or("(not UTF-8)"));
+        kprintln!("[{}] {}", tag, core::str::from_utf8(line).unwrap_or("(not UTF-8)"));
     }
     ok
 }
