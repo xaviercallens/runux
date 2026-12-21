@@ -216,6 +216,12 @@ fn start_timer(index: usize) {
     apic_write(APIC_TIMER_INITIAL, count as u32);
 }
 
+/// TSC cycles in 10 ms, as CPU 0 measured them before starting the APs (0 if
+/// no AP was started).
+pub fn tsc_per_10ms() -> u64 {
+    TSC_PER_10MS.load(Ordering::SeqCst)
+}
+
 pub fn current_apic_id() -> u8 {
     (cpu::cpuid(1)[1] >> 24) as u8
 }

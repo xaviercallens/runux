@@ -139,6 +139,12 @@ if [ "$TICKING" -ne "$((SMP - 1))" ]; then
     echo "FAIL: $TICKING application processors report ticking from their own timer, expected $((SMP - 1))" >&2
     FAIL=1
 fi
+# Every AP ran a compute job and returned CPU 0's result bit for bit (H5b).
+JOBS="$(grep -cE '^\[SMP\] job cpu=[1-9][0-9]* matmul_i8 .* equal=true$' "$LOG" || true)"
+if [ "$JOBS" -ne "$((SMP - 1))" ]; then
+    echo "FAIL: $JOBS application processors returned a job result equal to CPU 0's, expected $((SMP - 1))" >&2
+    FAIL=1
+fi
 
 # A failed capability does not stop the kernel, so look for it here.
 if grep -E "\[CAP\] C[0-9]+ (FAIL|TODO)" "$LOG" >&2; then
