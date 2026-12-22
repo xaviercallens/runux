@@ -115,7 +115,7 @@ else
 fi
 mkdir -p "$WORK/tamper"
 cp "$WORKER" "$WORK/tamper/worker"
-printf '\x00' | dd of="$WORK/tamper/worker" bs=1 seek=100 conv=notrunc status=none
+python3 -c 'import sys; f = open(sys.argv[1], "r+b"); f.seek(4096); b = f.read(1); f.seek(4096); f.write(bytes([b[0] ^ 1]))' "$WORK/tamper/worker"
 "$COMPANION" --kernel "$KERNEL" --module "$WORK/tamper/worker" --manifest "$HASHES" >"$WORK/tamper.log" 2>&1
 TAMPER_RC=$?
 if [ "$TAMPER_RC" -eq 3 ] && ! grep -q "VM started" "$WORK/tamper.log"; then
