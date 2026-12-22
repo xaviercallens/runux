@@ -133,7 +133,8 @@ free). It now uses a ticket lock.
   `sync::TicketLock` in the kernel masks interrupts while it is held, like
   `SpinLock`, and counts acquisitions that had to wait (`frames::contended`).
   `frames::LOCK` guards `MAP` and `SHARES` as before; nothing else changed
-  owner. The heap, the SMP mailbox and the bench lock stay on `SpinLock`.
+  owner. The SMP mailbox and the bench lock stay on `SpinLock`; the heap
+  moved to the ticket lock in H6b (below).
 - Host tests (`cargo test -p kcore ticket`): 16 threads x 5000 acquisitions
   (waiters yield, since a ticket lock with more threads than host CPUs stalls
   behind every preempted waiter), 2 purely spinning threads x 20000, 8 threads
@@ -209,6 +210,121 @@ free). It now uses a ticket lock.
   on this stress. Under TCG (no KVM) one boot took 0.48 s at `-smp 2` and
   3.2 s at `-smp 4` for the stress (36 s and 40 s for the whole boot test).
 
+## Ticket lock on the kernel heap (H6b)
+
+The kernel heap (`heap.rs`, the global allocator: `kcore::heap`, first fit
+with coalescing, over a 1 MiB static arena) was the next shared global an AP
+reaches once it does more than a `smp_job`: any `Vec`, `Box` or `String`. It
+was behind the test-and-set `SpinLock`; it now uses the same
+`sync::TicketLock` as the frame allocator, which masks interrupts while held
+(IRQ-save, so an interrupt handler that allocates on the same CPU cannot
+deadlock against the code it interrupted) and counts waits
+(`heap::contended`). The heap and frame locks never nest: the heap takes no
+frames (its arena is static) and the frame allocator allocates nothing.
+
+- Stress test, part of C47 (`tests_smp::heap_stress_all`), after the frame
+  stress: every online CPU runs 5000 rounds through `alloc`/`dealloc` (the
+  `GlobalAlloc` path, not `kcore::heap` directly); each round moves the CPU's
+  holding to a random number of blocks between 0 and 16, of random sizes from
+  1 to 2048 bytes (log-uniform), allocating or freeing (a random one) as
+  needed. Every block is checked to lie inside the arena and be 16-byte
+  aligned, marked in a shared atomic bitmap of the arena (one bit per 16
+  bytes; a bit already set means two live blocks overlap) and filled
+  entirely with words and bytes derived from CPU, round and address; the
+  whole block is read back and the marks cleared before it is freed. At the
+  end the free bytes must equal the count before and no mark may remain. It
+  prints `[SMP] heap-stress cpus=N ... double=0 torn=0 stray=0 exhausted=0
+  held_after=0 free_bytes=B/B ok`, which `scripts/x86_64_boot_test.sh`
+  requires for `RUNUX_SMP` CPUs (at `-smp 1` it runs on CPU 0 alone).
+- `bench.rs` prints one more line, `[LOCKCOST] heap_8alloc_8free raw=...
+  global=...`: the pattern of the `heap_8alloc_8free` row (8 allocations, 8
+  frees) on an unlocked `kcore::heap::Heap` and through the global allocator,
+  sampled like the Rust-vs-C rows. `scripts/bench/perf.py` does not read it.
+
+### Results (2026-12-22, shared and loaded 8-CPU host, KVM `-cpu host`)
+
+- Stress: 10 of 10 boots at `-smp 2` and 10 of 10 at `-smp 4` passed the
+  whole boot test (`QEMU_EXTRA_ARGS="-enable-kvm -cpu host"`, not pinned);
+  every boot reported `double=0 torn=0 stray=0 exhausted=0 held_after=0` and
+  `free_bytes=1048576/1048576` (the whole arena is free at that point of
+  C47). 56640 allocations and frees per boot at `-smp 2` (4.8 MB
+  allocated), of which 1111 to 11123 (median 3554) waited for the other
+  CPU; 113539 at `-smp 4`, of which 93734 to 109638 waited. Duration of the
+  stress: median 22 ms (12 to 77) at `-smp 2`, 159 ms (93 to 385) at
+  `-smp 4`.
+- Mutation: the lock removed from `heap::with_heap` (interrupts still
+  masked, so only the exclusion between CPUs is gone). In the committed
+  order C47 meets the broken heap first in its older `allocate` step (a `Vec`
+  per round on every CPU): 2 boots, both failed (`-smp 2`: page fault in
+  `Vec` construction in that step; `-smp 4`: hang). To see whether the new
+  stress catches the bug on its own, a second mutant ran the heap stress
+  first among C47's concurrent steps: 11 boots (6 at `-smp 2`, 5 at
+  `-smp 4`), 11 failed. 3 stopped on a general-protection fault in
+  `tests_smp::heap_stress` (the faulting address, the same in all 3, lies
+  in that function), 8 hung inside C47 until the
+  90 s time-out. None reached the `heap-stress` line: without the
+  lock the free list breaks before a counter can report anything, so the
+  mutant fails by crash or hang, not by `double=`/`torn=` counts. The boot
+  test fails in every case (no `heap-stress` line, no `[SUCCESS]`).
+- Which benchmarks reach the heap lock: no lmbench-lite row, and not the
+  Rust-vs-C row `heap_8alloc_8free`. A counting build (not committed) printed the number of global
+  allocations before each lmbench-lite row: it stays at 33634 from
+  `lat_syscall_null` to `lat_sig_catch` and at 33643 from `lat_mmap_file_64k`
+  on (9 allocations while setting up the file); `fork` and `mmap`
+  allocate frames, not heap blocks. The Rust-vs-C row
+  `heap_8alloc_8free` times `kcore::heap` on its own arena, without the
+  kernel lock. Both can only move through code placement; the `[LOCKCOST]`
+  line is the direct measurement.
+- Single-CPU cost, lmbench-lite and the Rust-vs-C rows in the same boots
+  (`multiboot2 <kernel> lmbench`, `-smp 2`, QEMU pinned to host CPUs 4 and 5),
+  baseline `main` (A), this change (B) and a control (C: this change with the
+  heap back on `SpinLock`), 7 boots each, order rotated. Medians of the
+  per-boot medians, range in brackets:
+
+  | row | A main | B ticket lock | C control |
+  |---|---|---|---|
+  | lat_proc_fork_exit_wait | 41.92 us (41.24..54.39) | 41.65 us (41.55..56.20) | 42.13 us (41.50..47.38) |
+  | lat_mmap_anon_1m_touch | 273.5 us (269.2..276.7) | 273.9 us (272.1..283.8) | 272.8 us (269.7..290.4) |
+  | lat_mmap_file_64k | 3.874 us (3.787..3.984) | 3.903 us (3.870..4.053) | 3.863 us (3.815..3.965) |
+  | lat_mmap_file_64k_touch | 12.40 us (12.22..13.79) | 12.42 us (12.31..13.10) | 12.43 us (12.28..13.64) |
+  | lat_pipe | 4.536 us (4.440..4.837) | 4.508 us (4.488..4.631) | 4.491 us (4.426..5.845) |
+  | heap_8alloc_8free, Rust vs C (`perf.py`) | +3.6% (+3.2..+5.0) | +4.2% (+3.2..+6.9) | -15.9% (-19.5..+5.1) |
+  | `[LOCKCOST]` global minus raw, cycles per 8+8 | (no line) | 487.5 (486.7..512.0) | 533.1 (532.0..535.0) |
+
+  The lmbench rows of A and B differ by less than 1%, inside the spread of
+  each. In C the C twin of `heap_8alloc_8free`, which no variant changes,
+  took 186 to 196 cycles instead of about 149 in 6 of 7 boots: moving code around changes
+  this row by 25% on its own, much more than any lock could. The
+  `[LOCKCOST]` line says that going through the global allocator adds about
+  490 cycles per 16 operations, about 30 per operation (call, `pushf`/`cli`/
+  `popf`, the locked `fetch_add` and the release store), and that with the
+  ticket lock this was 46 cycles per 16 operations less than with the
+  test-and-set lock, ranges disjoint. Part of that may be placement as well;
+  what the figures show is that the ticket lock costs no more than the old
+  lock on one CPU.
+- Perf gate (`scripts/bench/perf_gate.sh`'s method: boot test,
+  `QEMU_PIN=2`, KVM, judged by `perf.py --max-degradation 5`), A and B
+  alternated, 7 boots each: `heap_8alloc_8free` +4.4% (+3.4..+5.8) on `main`
+  and +4.0% (+3.4..+4.8) with this change; both pass. The +6% failure seen
+  earlier on this host did not reproduce today on either build, so this
+  change neither caused nor fixed it; the limit is unchanged. One `main`
+  boot ran in the slow mode noted in `PERFORMANCE.md` (C 250 and Rust 265
+  cycles), which the per-boot ratio absorbs.
+- TCG and CI-equivalent runs, same day (the host was loaded by other QEMU
+  runs): the default boot test (`-smp 2`, 90 s) timed out at the virtio
+  disk tests after C47 had passed, and so did `main`'s, which needed 101 s
+  and 71 s with `--timeout 300` against 79 s and 119 s for this change
+  (alternated; the heap stress takes 0.35 s of that under TCG, 3.9 s at
+  `-smp 4`). `scripts/ubuntu_busybox.sh --timeout 300` passed (6 of 6, same
+  output as Linux); `RUNUX_SMP=1` under KVM passed. `scripts/bench/coverage.sh`
+  failed for this change and for `main` alike: in the UEFI boot under tracing
+  `[KLOG]` reaches its 3000-tick deadline (`status None`) and the boot then
+  hits the 1800 s time-out (2 of 2 runs of this change, 1 of 1 of `main`);
+  the BIOS boot failed the same way in 1 of the 2 runs of this change and
+  passed in `main`'s run, too few runs to tell a difference. Under tracing the heap stress took 4.5 to 4.8 s
+  (BIOS) and 14 to 20 s (UEFI) of guest time, the frame stress 3.2 to 3.5 s
+  and 6.6 to 14.6 s.
+
 ## Measurements (2026-12-21, QEMU TCG, shared and loaded 8-CPU host)
 
 - `RUNUX_SMP=2 scripts/x86_64_boot_test.sh`: 10 of 10 passed; `RUNUX_SMP=4`:
@@ -228,9 +344,8 @@ free). It now uses a ticket lock.
 Today mutual exclusion on CPU 0 is "interrupts are masked" (`cpu::irq_save`):
 `Semaphore`, `Mutex`, `Channel`, the scheduler and most `Global<T>` users rely
 on it. Masking interrupts excludes nothing on another CPU. Only `SpinLock`
-(heap, SMP mailbox, bench), `TicketLock` (frames, H6a) and the console lock
-(`serial.rs`) are
-correct across CPUs.
+(SMP mailbox, bench), `TicketLock` (frames, H6a; kernel heap, H6b) and the
+console lock (`serial.rs`) are correct across CPUs.
 
 ### Hardware interrupt handlers (`idt::trap_dispatch`, `process::user_trap`, `linux::user_trap`)
 
@@ -272,8 +387,11 @@ afterwards; they are not changed later.
 
 H5b shows that an AP can do useful work, but only work shaped like the
 `smp_job` slot: a pure function of a few numbers, results through atomics,
-no allocation, no page-table change, interrupts masked, one job per CPU at a
-time and CPU 0 always the one that posts and collects. A general scheduler
+no page-table change, interrupts masked, one job per CPU at a time and CPU 0
+always the one that posts and collects. Since H6a and H6b such a job may
+also take frames and heap blocks (`Vec`, `Box`): both allocators are behind
+ticket locks and pass a concurrent stress on every CPU. That removes the two
+allocators from the list; it does not let a task run on an AP. A general scheduler
 that moves tasks between CPUs is still blocked by everything below; in
 particular a task cannot run on an AP until items 1, 2, 3 and 5 are done,
 because every task switch touches `sched::SCHED`, the TSS, the `syscall`
@@ -285,6 +403,8 @@ globals and CR3. Two smaller gaps from H5b itself:
 - a job runs with interrupts masked, so a long job delays the AP's timer
   and cannot be preempted; running jobs with interrupts on needs the
   per-CPU state of item 1 for anything the interrupt handler touches.
+
+What still blocks a multi-CPU scheduler, in the order a task meets it:
 
 1. Per-CPU data reached through GS (or `rdtscp`/`rdpid`): current task, TSS,
    kernel and user `syscall` stacks, `FPU_PENDING`, PCID bookkeeping, probe
@@ -306,3 +426,18 @@ globals and CR3. Two smaller gaps from H5b itself:
    (`sched_getaffinity` is not implemented), and idle CPUs halting.
 7. x2APIC support for more than 255 CPUs or firmware that enables it, and more
    than `MAX_CPUS = 4`.
+8. Allocator scalability: the heap and the frame allocator are one global
+   lock each. At `-smp 4` almost every heap operation of the stress waited
+   (93734 to 109638 of 113539) and the stress ran 7 times longer than at
+   `-smp 2`. A scheduler that allocates on every CPU will want per-CPU
+   caches in front of both (free lists or magazines per CPU, refilled under
+   the global lock). The heap is also a fixed 1 MiB static arena that cannot
+   grow, and nothing yet frees a heap block allocated on one CPU on another
+   CPU except through the global lock (correct, but not cheap).
+9. Lock rules written down and checked: today there are three cross-CPU
+   locks besides the console (frames, heap: ticket; mailbox: test-and-set),
+   none nested in another. Each new lock from item 2 needs its place in an
+   order and its IRQ rule (every one so far masks interrupts); nothing checks
+   this at run time yet (no lockdep-like debug build), and the host model of
+   `kcore::ticket` is an exhaustive interleaving check of the algorithm, not
+   loom on the kernel code.
