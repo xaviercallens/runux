@@ -153,6 +153,16 @@ if [ "$JOBS" -ne "$((SMP - 1))" ]; then
     echo "FAIL: $JOBS application processors returned a job result equal to CPU 0's, expected $((SMP - 1))" >&2
     FAIL=1
 fi
+# Every CPU allocated and freed frames at once; no frame was handed out twice
+# or lost (H6a, ticket lock on the frame allocator).
+STRESS="$(grep -E "^\[SMP\] frame-stress cpus=$SMP .* double=0 torn=0 unowned=0 exhausted=0 held_after=0 free=[0-9]+/[0-9]+/[0-9]+ ok$" "$LOG" || true)"
+FREE="${STRESS##*free=}"
+FREE="${FREE% ok}"
+IFS=/ read -r BEFORE COUNTED SCANNED <<< "$FREE"
+if [ -z "$STRESS" ] || [ "$BEFORE" != "$COUNTED" ] || [ "$BEFORE" != "$SCANNED" ]; then
+    echo "FAIL: no passing frame-stress line for $SMP CPUs" >&2
+    FAIL=1
+fi
 
 # A failed capability does not stop the kernel, so look for it here.
 if grep -E "\[CAP\] C[0-9]+ (FAIL|TODO)" "$LOG" >&2; then

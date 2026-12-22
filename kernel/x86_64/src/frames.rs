@@ -1,7 +1,7 @@
 // Physical page-frame allocator over the first 1 GiB (identity-mapped).
 // The bit bookkeeping lives in `kcore::bitmap`, which is unit-tested on the host.
 use crate::mb2;
-use crate::sync::{Global, SpinLock};
+use crate::sync::{Global, TicketLock};
 use kcore::bitmap::Bitmap;
 use kcore::cow::Shares;
 
@@ -13,7 +13,8 @@ static MAP: Global<Bitmap<4096>> = Global::new(Bitmap::new());
 /// Extra owners of frames shared copy-on-write.
 static SHARES: Global<Shares<{ MAX_FRAMES as usize }>> = Global::new(Shares::new());
 /// Guards `MAP` and `SHARES` together, against interrupts and other CPUs.
-static LOCK: SpinLock = SpinLock::new();
+/// A ticket lock, so that a CPU allocating in a loop cannot starve another.
+static LOCK: TicketLock = TicketLock::new();
 
 type State<'a> = (&'a mut Bitmap<4096>, &'a mut Shares<{ MAX_FRAMES as usize }>);
 
@@ -97,6 +98,17 @@ pub fn alloc_contiguous(n: usize) -> Option<u64> {
 
 pub fn free_count() -> usize {
     with_map(|m| m.free_count())
+}
+
+/// (free count kept by the allocator, free frames counted in the map). They
+/// differ only if the map was changed without the lock.
+pub fn audit() -> (usize, usize) {
+    with_map(|m| (m.free_count(), m.scan_free()))
+}
+
+/// Frame allocations that had to wait for another holder (other CPUs).
+pub fn contended() -> u64 {
+    LOCK.contended()
 }
 
 pub fn free(addr: u64) {
