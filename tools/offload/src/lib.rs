@@ -64,7 +64,8 @@ pub const SMALL_DIM: usize = 64;
 /// Completed or partial requests the server remembers, oldest dropped first.
 pub const SERVER_MEMORY: usize = 1024;
 /// Bytes of requests and results the server keeps at most (oldest dropped
-/// first); a 512 x 512 x 512 product holds 1.5 MiB.
+/// first, never the entry just answered); a 512 x 512 x 512 product holds
+/// its 512 KiB request while it arrives, then only its 1 MiB result.
 pub const SERVER_BYTES: usize = 64 << 20;
 /// Header flag: the last datagram of a burst; answer with a bitmap.
 pub const FLAG_ACK: u8 = 1;
@@ -494,14 +495,25 @@ impl Server {
         }
     }
 
-    /// Store `entry` under `key`; a new key is the newest, and the oldest
-    /// entries go while there are too many or they hold too many bytes.
-    fn remember(&mut self, key: (SocketAddr, u32), entry: Entry) {
+    /// Store `entry` under `key` (taken out of `entries` beforehand, if
+    /// known), as the newest if `is_new`, then evict.
+    fn remember(&mut self, key: (SocketAddr, u32), entry: Entry, is_new: bool) {
         self.bytes += entry.bytes();
         self.entries.insert(key, entry);
-        self.order.push_back(key);
+        if is_new {
+            self.order.push_back(key);
+        }
+        self.evict(key);
+    }
+
+    /// Drop the oldest entries other than `keep` while there are too many or
+    /// they hold too many bytes; `keep` alone may exceed [`SERVER_BYTES`].
+    fn evict(&mut self, keep: (SocketAddr, u32)) {
         while self.order.len() > SERVER_MEMORY || (self.bytes > SERVER_BYTES && self.order.len() > 1) {
-            if let Some(old) = self.order.pop_front() {
+            let Some(at) = self.order.iter().position(|k| *k != keep) else {
+                break;
+            };
+            if let Some(old) = self.order.remove(at) {
                 if let Some(e) = self.entries.remove(&old) {
                     self.bytes -= e.bytes();
                 }
@@ -553,7 +565,7 @@ impl Server {
                     return vec![reply(Kind::Refused, &[])];
                 }
                 // A known entry is taken out and put back under the key that
-                // `order` still holds; a new one goes through `remember`.
+                // `order` still holds; a new one becomes the newest.
                 let known = self.entries.remove(&key);
                 let is_new = known.is_none();
                 let entry = match known {
@@ -589,12 +601,9 @@ impl Server {
                         other
                     }
                 };
-                if is_new {
-                    self.remember(key, entry);
-                } else {
-                    self.bytes += entry.bytes();
-                    self.entries.insert(key, entry);
-                }
+                // A partial request that completes grows into its result:
+                // `remember` evicts on both paths.
+                self.remember(key, entry, is_new);
                 out
             }
             Kind::Poll => {
@@ -1130,6 +1139,47 @@ mod tests {
         assert_eq!(server.entries.len(), SERVER_BYTES / per);
         assert!(server.bytes <= SERVER_BYTES);
         assert!(!server.entries.contains_key(&(addr(), 0)));
+    }
+
+    #[test]
+    fn server_bounds_its_bytes_when_requests_complete() {
+        let mut server = Server::new();
+        // A 3 KiB request in 3 chunks whose result is 1 MiB: completing a
+        // known partial entry must evict like a new entry does.
+        let shape = Shape { m: MAX_DIM, k: 3, n: MAX_DIM };
+        let request = vec![1u8; shape.request_bytes()];
+        assert_eq!(chunks(request.len()), 3);
+        let send = |server: &mut Server, id: u32, i: usize| {
+            let end = ((i + 1) * CHUNK).min(request.len());
+            let h = Header { index: i as u16, count: 3, ..Header::new(Kind::Request, id, shape) };
+            server.handle(addr(), &h.encode(&request[i * CHUNK..end]))
+        };
+        let ids = 200u32;
+        for id in 0..ids {
+            assert!(send(&mut server, id, 0).is_empty());
+        }
+        for id in 0..ids {
+            assert!(send(&mut server, id, 1).is_empty());
+            assert!(!send(&mut server, id, 2).is_empty());
+            assert!(server.entries.contains_key(&(addr(), id)), "the entry just answered stays");
+            assert!(server.bytes <= SERVER_BYTES);
+            assert_eq!(server.bytes, server.entries.values().map(Entry::bytes).sum::<usize>());
+        }
+        assert_eq!(server.stats.computed, ids as u64);
+        assert_eq!(server.entries.len(), server.order.len());
+        assert_eq!(server.entries.len(), SERVER_BYTES / shape.result_bytes());
+    }
+
+    #[test]
+    fn server_keeps_one_entry_over_its_bytes() {
+        let mut server = Server::new();
+        let key = (addr(), 7);
+        let big = Entry::Done(Shape { m: 1, k: 1, n: 1 }, vec![0; SERVER_BYTES + 4], Bitmap::new(1), (0, Instant::now()));
+        server.remember((addr(), 6), Entry::Partial(Shape { m: 1, k: 1, n: 1 }, Assembly::new(2)), true);
+        server.remember(key, big, true);
+        assert_eq!(server.order.len(), 1);
+        assert!(server.entries.contains_key(&key));
+        assert_eq!(server.bytes, SERVER_BYTES + 4);
     }
 
     #[test]
