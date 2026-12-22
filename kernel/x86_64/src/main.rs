@@ -214,6 +214,12 @@ pub extern "C" fn kmain() -> ! {
     random::init();
     // Application processors: own stack, GDT/TSS, IDT and timer; no tasks.
     smp::boot();
+    // Host-side check of the 2D path (scripts/virtio_gpu_screendump.sh): draw,
+    // then halt with the frame on the scanout; nothing else runs.
+    if mb2::command_line().is_some_and(|c| c.split_whitespace().any(|w| w == "gpu_hold")) {
+        kprintln!("[GPU] FAIL virtio_gpu_2d (hold): {:?}", tests_gpu::virtio_gpu_2d(true));
+        port::qemu_exit(0x11);
+    }
 
     let (_passed, _failed) = testing::run_all(tests::ALL);
     // Outside the scored catalogue: needs QEMU's user network (see the test).
@@ -233,6 +239,14 @@ pub extern "C" fn kmain() -> ! {
             port::qemu_exit(0x11);
         }
         None => kprintln!("[GPU] NOT RUN virtio_gpu_display_info"),
+    }
+    match tests_gpu::virtio_gpu_2d(false) {
+        Some(true) => kprintln!("[GPU] PASS virtio_gpu_2d"),
+        Some(false) => {
+            kprintln!("[GPU] FAIL virtio_gpu_2d");
+            port::qemu_exit(0x11);
+        }
+        None => kprintln!("[GPU] NOT RUN virtio_gpu_2d"),
     }
     bench::run();
     // A failure here fails the whole boot: the success line is never printed.

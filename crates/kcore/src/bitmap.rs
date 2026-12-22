@@ -89,6 +89,12 @@ impl<const WORDS: usize> Bitmap<WORDS> {
     pub fn free_count(&self) -> usize {
         self.free
     }
+
+    /// Free frames counted bit by bit. Equal to `free_count` unless the map
+    /// was changed without mutual exclusion (a lost update).
+    pub fn scan_free(&self) -> usize {
+        self.words.iter().map(|w| w.count_zeros() as usize).sum()
+    }
 }
 
 #[cfg(test)]
@@ -108,6 +114,18 @@ mod tests {
         let mut b: Bitmap<4> = Bitmap::new();
         assert_eq!(b.alloc(), None);
         assert_eq!(b.free_count(), 0);
+        assert_eq!(b.scan_free(), 0);
+    }
+
+    #[test]
+    fn scan_matches_count() {
+        let mut b = with_free(3..200);
+        assert_eq!(b.scan_free(), 197);
+        b.alloc();
+        assert!(b.alloc_contiguous(5).is_some());
+        assert!(b.release(250));
+        assert_eq!(b.scan_free(), b.free_count());
+        assert_eq!(b.scan_free(), 197 - 6 + 1);
     }
 
     #[test]

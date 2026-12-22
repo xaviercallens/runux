@@ -1,7 +1,8 @@
 // C47: a second CPU runs Rust code, on its own stack, and the state it shares
 // with CPU 0 stays consistent under concurrent use. Each AP also runs a pure
 // compute job posted through its slot (`smp_job`, H5b) and returns the same
-// result as CPU 0, bit for bit.
+// result as CPU 0, bit for bit. Every CPU then allocates and frees frames
+// at once, and the frame accounting must come out exact (H6a).
 use crate::smp::{self, MAX_CPUS, STACKS};
 use crate::smp_job;
 use crate::sync::{Global, SpinLock};
@@ -119,6 +120,137 @@ fn chatter(cpu: usize) {
     }
 }
 
+/// Rounds of the frame stress (H6a); each round moves a CPU's holding to a
+/// new random size between 0 and `STRESS_HELD` frames.
+const STRESS_ROUNDS: u64 = 5_000;
+const STRESS_HELD: usize = 24;
+const FRAME_WORDS: usize = 1 << 12; // 2^18 frames, the allocator's range
+/// One bit per frame index, set while some CPU of the stress holds it.
+static OWNED: [AtomicU64; FRAME_WORDS] = [const { AtomicU64::new(0) }; FRAME_WORDS];
+/// Frames handed out while another CPU already held them.
+static DOUBLE: AtomicU64 = AtomicU64::new(0);
+/// Frames whose tag was overwritten while this CPU held them.
+static TORN: AtomicU64 = AtomicU64::new(0);
+/// Frames freed that were not marked as held, or out of the range.
+static UNOWNED: AtomicU64 = AtomicU64::new(0);
+static EXHAUSTED: AtomicU64 = AtomicU64::new(0);
+static STRESS_OPS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+fn frame_tag(cpu: usize, round: u64, frame: u64) -> u64 {
+    (cpu as u64 + 1) << 56 ^ round << 32 ^ frame
+}
+
+fn stress_take(cpu: usize, round: u64) -> Option<(u64, u64)> {
+    let Some(frame) = frames::alloc() else {
+        EXHAUSTED.fetch_add(1, SeqCst);
+        return None;
+    };
+    let i = (frame / frames::PAGE) as usize;
+    if i / 64 >= FRAME_WORDS {
+        UNOWNED.fetch_add(1, SeqCst);
+        return None;
+    }
+    let bit = 1u64 << (i % 64);
+    if OWNED[i / 64].fetch_or(bit, SeqCst) & bit != 0 {
+        DOUBLE.fetch_add(1, SeqCst);
+    }
+    let tag = frame_tag(cpu, round, frame);
+    // SAFETY: the frame was just allocated to this CPU; it is identity-mapped,
+    // aligned and, unless the allocator is broken, referenced nowhere else.
+    unsafe {
+        write_volatile(frame as *mut u64, tag);
+        write_volatile((frame + frames::PAGE - 8) as *mut u64, !tag);
+    }
+    Some((frame, tag))
+}
+
+fn stress_give(frame: u64, tag: u64) {
+    // SAFETY: the frame is still allocated to this CPU.
+    let (head, tail) = unsafe {
+        (read_volatile(frame as *const u64), read_volatile((frame + frames::PAGE - 8) as *const u64))
+    };
+    if head != tag || tail != !tag {
+        TORN.fetch_add(1, SeqCst);
+    }
+    let i = (frame / frames::PAGE) as usize;
+    let bit = 1u64 << (i % 64);
+    // Cleared before the frame goes back, so a CPU that gets it next sees it
+    // free.
+    if OWNED[i / 64].fetch_and(!bit, SeqCst) & bit == 0 {
+        UNOWNED.fetch_add(1, SeqCst);
+    }
+    frames::free(frame);
+}
+
+/// H6a: allocate and free frames in a random pattern, concurrently with the
+/// other CPUs, checking that no frame is handed out twice.
+fn frame_stress(cpu: usize) {
+    barrier();
+    let mut held = [(0u64, 0u64); STRESS_HELD];
+    let mut n = 0;
+    let mut ops = 0;
+    let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (cpu as u64 + 1) * 0x1000_0001;
+    for round in 0..STRESS_ROUNDS {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let want = (x % (STRESS_HELD as u64 + 1)) as usize;
+        while n < want {
+            let Some(taken) = stress_take(cpu, round) else {
+                break;
+            };
+            held[n] = taken;
+            n += 1;
+            ops += 1;
+        }
+        while n > want {
+            let k = (x >> 32) as usize % n;
+            let (frame, tag) = held[k];
+            stress_give(frame, tag);
+            n -= 1;
+            held[k] = held[n];
+            ops += 1;
+        }
+    }
+    for &(frame, tag) in &held[..n] {
+        stress_give(frame, tag);
+    }
+    STRESS_OPS[cpu].store(ops, SeqCst);
+}
+
+/// Run the frame stress on every online CPU and check the final accounting.
+fn frame_stress_all(cpus: usize) -> bool {
+    let before = frames::free_count();
+    let contended_before = frames::contended();
+    let start = cpu::rdtsc();
+    // Up to 20 s for the APs to finish after CPU 0 has: a loaded host can
+    // stop a virtual CPU for a while.
+    let ran = on_all_patient(frame_stress, 40);
+    let cycles = cpu::rdtsc().wrapping_sub(start);
+    // Printed as 0 if the TSC rate was never measured.
+    let ms = cycles * 10 / smp::tsc_per_10ms().max(1);
+    let (count, scanned) = frames::audit();
+    let still_owned: u64 = OWNED.iter().map(|w| u64::from(w.load(SeqCst).count_ones())).sum();
+    let ops: u64 = STRESS_OPS.iter().take(cpus).map(|c| c.load(SeqCst)).sum();
+    let (double, torn, unowned, exhausted) =
+        (DOUBLE.load(SeqCst), TORN.load(SeqCst), UNOWNED.load(SeqCst), EXHAUSTED.load(SeqCst));
+    let ok = ran
+        && double == 0
+        && torn == 0
+        && unowned == 0
+        && exhausted == 0
+        && still_owned == 0
+        && count == before
+        && scanned == before
+        && ops > 0;
+    kprintln!(
+        "[SMP] frame-stress cpus={} rounds={} ops={} cycles={} ms={} contended={} double={} torn={} unowned={} exhausted={} held_after={} free={}/{}/{} {}",
+        cpus, STRESS_ROUNDS, ops, cycles, if smp::tsc_per_10ms() == 0 { 0 } else { ms }, frames::contended() - contended_before, double, torn, unowned,
+        exhausted, still_owned, before, count, scanned, if ok { "ok" } else { "FAIL" }
+    );
+    ok
+}
+
 static FIRST_RUNNING: AtomicBool = AtomicBool::new(false);
 static SECOND_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -169,6 +301,20 @@ fn on_all(job: fn(usize)) -> bool {
     }
     job(0);
     (1..smp::online()).all(|cpu| smp::wait(cpu, tickets[cpu]))
+}
+
+/// `on_all` for longer jobs: waits up to `waits` times 500 ms for each AP.
+fn on_all_patient(job: fn(usize), waits: usize) -> bool {
+    READY.store(0, SeqCst);
+    let mut tickets = [0u64; MAX_CPUS];
+    for (cpu, ticket) in tickets.iter_mut().enumerate().take(smp::online()).skip(1) {
+        match smp::post(cpu, job) {
+            Some(t) => *ticket = t,
+            None => return false,
+        }
+    }
+    job(0);
+    (1..smp::online()).all(|cpu| (0..waits).any(|_| smp::wait(cpu, tickets[cpu])))
 }
 
 extern "C" fn identify_boot_cpu() {
@@ -223,6 +369,7 @@ fn single_cpu(cpus: usize) -> bool {
     let ok = cpus == 1
         && smp::post(1, identify).is_none()
         && smp_job::check(cpus, JOB_ROUNDS)
+        && frame_stress_all(1)
         && SEEN_ID[0].load(SeqCst) == u64::from(smp::current_apic_id())
         && stacks_ok(1);
     kprintln!("[INFO] smp: one CPU in the MADT, no second CPU to test; single-CPU checks ok={}", ok);
@@ -263,6 +410,7 @@ pub fn smp_secondary_cpu() -> bool {
     let frames_before = frames::free_count();
     let allocated = on_all(allocate);
     let frames_after = frames::free_count();
+    let stressed = frame_stress_all(cpus);
     let printed = on_all(chatter);
     let jobs = smp_job::check(cpus, JOB_ROUNDS) && smp_job::bench(JOB_TRIALS, JOB_ROUNDS);
     kprintln!("[INFO] smp: cpus={} count={} handovers={}", cpus, value, handovers);
@@ -276,14 +424,15 @@ pub fn smp_secondary_cpu() -> bool {
         && allocated
         && !BAD.load(SeqCst)
         && frames_before == frames_after
+        && stressed
         && printed
         && console_intact(cpus)
         && jobs;
     if !ok {
         kprintln!(
-            "[INFO] smp failed: ids={} stacks={} queued={} counted={} expected={} allocated={} bad={} frames={}/{} printed={} jobs={}",
+            "[INFO] smp failed: ids={} stacks={} queued={} counted={} expected={} allocated={} bad={} frames={}/{} stressed={} printed={} jobs={}",
             ids_ok, stacks, queued, counted, expected, allocated, BAD.load(SeqCst),
-            frames_before, frames_after, printed, jobs
+            frames_before, frames_after, stressed, printed, jobs
         );
     }
     ok

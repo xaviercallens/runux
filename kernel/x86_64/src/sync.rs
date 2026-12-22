@@ -1,11 +1,11 @@
 // Kernel synchronisation primitives, plus an interior-mutable global.
 //
-// `SpinLock` is correct across CPUs. The other state here is not: threads,
-// `Semaphore`, `Mutex` and `Channel` belong to CPU 0, where the timer can
-// preempt a thread, so they mask interrupts (`cpu::irq_save`). State that an
-// application processor may reach (console, frame allocator, heap, the job
-// mailbox) is behind a `SpinLock`; see `smp.rs`. Callers of `as_ptr` must keep
-// accesses non-overlapping.
+// `SpinLock` and `TicketLock` are correct across CPUs. The other state here
+// is not: threads, `Semaphore`, `Mutex` and `Channel` belong to CPU 0, where
+// the timer can preempt a thread, so they mask interrupts (`cpu::irq_save`).
+// State that an application processor may reach (console, frame allocator,
+// heap, the job mailbox) is behind one of the two spinlocks; see `smp.rs`.
+// Callers of `as_ptr` must keep accesses non-overlapping.
 use core::cell::UnsafeCell;
 
 pub struct Global<T>(UnsafeCell<T>);
@@ -26,7 +26,7 @@ impl<T> Global<T> {
 
 use crate::cpu::{irq_restore, irq_save};
 use crate::sched;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kcore::queue::Queue;
 
 /// Busy-wait lock that masks interrupts while held.
@@ -46,6 +46,37 @@ impl SpinLock {
         self.0.store(false, Ordering::Release);
         irq_restore(flags);
         r
+    }
+}
+
+/// Fair busy-wait lock (`kcore::ticket`): CPUs are served in arrival order.
+/// Masks interrupts while held, like `SpinLock`.
+pub struct TicketLock {
+    lock: kcore::ticket::TicketLock,
+    /// Acquisitions that found the lock held or waited for.
+    contended: AtomicU64,
+}
+
+impl TicketLock {
+    pub const fn new() -> Self {
+        Self { lock: kcore::ticket::TicketLock::new(), contended: AtomicU64::new(0) }
+    }
+
+    #[inline]
+    pub fn with<R>(&self, f: impl FnOnce() -> R) -> R {
+        let flags = irq_save();
+        let ticket = self.lock.lock();
+        if ticket.waited() {
+            self.contended.fetch_add(1, Ordering::Relaxed);
+        }
+        let r = f();
+        self.lock.unlock(ticket);
+        irq_restore(flags);
+        r
+    }
+
+    pub fn contended(&self) -> u64 {
+        self.contended.load(Ordering::Relaxed)
     }
 }
 

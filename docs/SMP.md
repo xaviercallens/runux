@@ -118,6 +118,97 @@ anything else fails, this change passed 10 of 10 at `-smp 2` (pinned, with
 133 s (median 116 s): no difference beyond the noise. The TCG 10-of-10 at
 the 90 s time-out is still to be repeated on a quieter host or in CI.
 
+## Ticket lock on the frame allocator (H6a)
+
+First step towards running kernel code on an AP that allocates. Among the
+globals of the audit below, the frame allocator is the one an AP reaches
+first: a page table, a stack or a buffer for a job all need frames. It was
+already behind the test-and-set `SpinLock`; that lock is correct but not fair
+(a CPU that allocates in a loop can take it again before a waiting CPU sees it
+free). It now uses a ticket lock.
+
+- `kcore::ticket::TicketLock` (host-tested): `next.fetch_add(1)` takes a
+  ticket, the CPU spins until `serving` equals it (acquire), and `unlock`
+  stores `ticket + 1` into `serving` (release). Tickets wrap at 2^32.
+  `sync::TicketLock` in the kernel masks interrupts while it is held, like
+  `SpinLock`, and counts acquisitions that had to wait (`frames::contended`).
+  `frames::LOCK` guards `MAP` and `SHARES` as before; nothing else changed
+  owner. The heap, the SMP mailbox and the bench lock stay on `SpinLock`.
+- Host tests (`cargo test -p kcore ticket`): 16 threads x 5000 acquisitions
+  (waiters yield, since a ticket lock with more threads than host CPUs stalls
+  behind every preempted waiter), 2 purely spinning threads x 20000, 8 threads
+  across the 2^32 wrap-around, served-in-ticket-order with 6 queued threads,
+  and a control in which 8 unlocked threads lose increments. An exhaustive
+  model of the three atomic steps explores every interleaving (2 threads x 3
+  acquisitions: 184 states, 3 x 3: 2152, 4 x 1: 624, also across the
+  wrap-around) and finds no state with two holders, a lost increment, a ticket
+  served out of order or every thread waiting; the same checker finds the
+  violation when the ticket is taken by a separate load and store, or when
+  there is no lock. It is a model of the algorithm, not loom running the
+  kernel code.
+- Stress test, part of C47 (`tests_smp::frame_stress_all`): every online CPU
+  runs 5000 rounds; each round moves the CPU's holding to a random size
+  between 0 and 24 frames, allocating or freeing (a random one) as needed.
+  Each frame taken is marked in a shared atomic bitmap (a mark already set is
+  a double allocation) and tagged at both ends; the tags are checked and the
+  mark cleared before the frame is freed. At the end the free count, a
+  bit-by-bit recount of the allocator's map (`Bitmap::scan_free`) and the
+  count before must be equal and no mark may remain. It prints
+  `[SMP] frame-stress cpus=N ... double=0 torn=0 unowned=0 exhausted=0
+  held_after=0 free=B/B/B ok`, which `scripts/x86_64_boot_test.sh` requires
+  for `RUNUX_SMP` CPUs (it also runs, on CPU 0 alone, at `-smp 1`).
+
+### Results (2026-12-22, shared and loaded 8-CPU host, KVM `-cpu host`)
+
+- Stress: 10 of 10 boots at `-smp 2` and 10 of 10 at `-smp 4` passed the
+  whole boot test (`QEMU_EXTRA_ARGS="-enable-kvm -cpu host"`; one more boot
+  at each after a comment-only edit also passed); every boot reported `double=0 torn=0
+  unowned=0` and an exact count (31805 frames free before and after at
+  `-smp 2`, 31795 at `-smp 4`). 83009 allocations and frees in total at
+  `-smp 2`, of which 3548 to 24093 (median 8301) had to wait for the other
+  CPU; 165490 at `-smp 4`, of which 157962 to 163233 waited.
+- Mutation: the lock removed from `frames::with_state` (interrupts still
+  masked, so only the exclusion between CPUs is gone), 5 boots at `-smp 2`
+  and 5 at `-smp 4`: 10 of 10 failed the stress, with 14 to 4779 double
+  allocations at `-smp 2`, 5919 to 13555 at `-smp 4`; in every boot the
+  free count after the stress, or the recount of the map, differed from the
+  count before (by up to 9422 frames). The older C47 allocation check (4
+  frames per round) missed it in 1 of the 10 boots.
+- Single-CPU cost: lmbench-lite (`multiboot2 <kernel> lmbench`), `-smp 2`
+  (only CPU 0 runs processes), QEMU pinned to host CPUs 4 and 5, baseline
+  `main` (A) and this change (D) alternated with a control (C: this change
+  but `frames::LOCK` back on `SpinLock`), 7 boots each, rotating order.
+  Medians of the per-boot medians, range in brackets:
+
+  | row | A main | D ticket lock | C control |
+  |---|---|---|---|
+  | lat_proc_fork_exit_wait | 41.80 us (41.65..42.13) | 41.83 us (41.50..42.08) | 42.61 us |
+  | lat_mmap_anon_1m_touch | 272.4 us (270.6..278.2) | 272.7 us (271.1..273.4) | 273.5 us |
+  | lat_mmap_file_64k | 3.853 us (3.824..3.871) | 3.848 us (3.817..3.857) | 4.100 us |
+  | lat_mmap_file_64k_touch | 12.35 us (12.27..14.23) | 12.36 us (12.30..12.39) | 12.60 us |
+  | lat_pipe | 4.439 us (4.416..4.481) | 4.456 us (4.444..4.868) | 4.602 us |
+  | lat_ctx_2p_0k (no allocation) | 0.731 us (0.727..0.742) | 0.748 us (0.735..1.315) | 0.809 us |
+
+  On every row that allocates, D's median is within 0.1% of A's (`lat_pipe`
+  0.4%), less than the spread of A's own boots. `lat_ctx_2p_0k`, which does
+  not allocate, is 2.3% higher, with ranges that overlap. The control C,
+  whose frame allocator is the old code, is 2 to 10% slower than A on
+  `lat_mmap_file_64k`, `lat_pipe` and `lat_ctx_2p_0k`: moving code and
+  statics around changes these timings by that much, so a difference of a
+  few percent between two builds is within the noise of this method.
+- A first candidate whose `lock`/`unlock` were not inlined into the kernel
+  (kcore is a separate crate and the kernel is built without LTO) was 10.7%
+  slower on `lat_proc_fork_exit_wait` (46.1 us against 41.7 us, 7 boots each,
+  ranges disjoint), while the control C was 2.3% slower. Marking them
+  `#[inline]` removed the difference (D above).
+- Duration of the stress (KVM): median 25 ms (16 to 109) at `-smp 2` and
+  237 ms (173 to 554) at `-smp 4` over the 10 boots each. Almost every
+  operation waits at `-smp 4`, and each hand-over waits for the virtual CPU
+  holding the next ticket to run on a loaded host. Without the lock the same
+  loop took 12 to 20 ms (and was wrong). A test-and-set lock was not timed
+  on this stress. Under TCG (no KVM) one boot took 0.48 s at `-smp 2` and
+  3.2 s at `-smp 4` for the stress (36 s and 40 s for the whole boot test).
+
 ## Measurements (2026-12-21, QEMU TCG, shared and loaded 8-CPU host)
 
 - `RUNUX_SMP=2 scripts/x86_64_boot_test.sh`: 10 of 10 passed; `RUNUX_SMP=4`:
@@ -137,7 +228,8 @@ the 90 s time-out is still to be repeated on a quieter host or in CI.
 Today mutual exclusion on CPU 0 is "interrupts are masked" (`cpu::irq_save`):
 `Semaphore`, `Mutex`, `Channel`, the scheduler and most `Global<T>` users rely
 on it. Masking interrupts excludes nothing on another CPU. Only `SpinLock`
-(frames, heap, SMP mailbox, bench) and the console lock (`serial.rs`) are
+(heap, SMP mailbox, bench), `TicketLock` (frames, H6a) and the console lock
+(`serial.rs`) are
 correct across CPUs.
 
 ### Hardware interrupt handlers (`idt::trap_dispatch`, `process::user_trap`, `linux::user_trap`)
