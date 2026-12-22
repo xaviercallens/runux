@@ -65,6 +65,23 @@ log "apt-get install ${PKGS[*]}"
 "${APT[@]}" update -q
 "${APT[@]}" install -y -q --no-install-recommends "${PKGS[@]}"
 
+# 2b. A recent QEMU. Ubuntu 22.04 ships QEMU 6.2, under which the guest's
+# "faults" test failed in the first TPU session. Build QEMU 10.2.1 into
+# /opt/qemu; if that fails, go on with the distribution's QEMU and say so
+# (experiment.sh puts /opt/qemu/bin first in PATH when it exists).
+if [ "${NO_QEMU_BUILD:-0}" != 1 ]; then
+    log "building QEMU 10.2.1 (falls back to the distribution QEMU on failure)"
+    if "${APT[@]}" install -y -q --no-install-recommends build-essential ninja-build pkg-config \
+        libglib2.0-dev libpixman-1-dev libslirp-dev flex bison curl ca-certificates xz-utils \
+        && "${SUDO[@]}" env QEMU_BUILD_DIR=/var/tmp/qemu-build "$BUNDLE/scripts/tpu/build_qemu.sh" /opt/qemu "$(nproc)" python3 \
+            > "$HOME/qemu-build.log" 2>&1; then
+        log "QEMU built: $(/opt/qemu/bin/qemu-system-x86_64 --version | head -1)"
+    else
+        log "QEMU build FAILED, using the distribution QEMU (see qemu-build.log)"
+        tail -15 "$HOME/qemu-build.log" 2>/dev/null || true
+    fi
+fi
+
 # 3. Python 3.11 or later.
 PY=""
 for cand in python3.13 python3.12 python3.11 python3; do

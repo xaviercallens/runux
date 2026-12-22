@@ -85,6 +85,7 @@ done
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 log() { echo "[experiment $(date -u +%T)] $*" | tee -a "$OUT/experiment.log"; }
+[ -x /opt/qemu/bin/qemu-system-x86_64 ] && export PATH="/opt/qemu/bin:$PATH"
 KERNEL="$BUNDLE/artifacts/x86_64_qemu_harness"
 GUEST="$BUNDLE/artifacts/offload-guest"
 CPU_SERVER="$BUNDLE/artifacts/offload-server"
