@@ -72,13 +72,13 @@ log "apt-get install ${PKGS[*]}"
 if [ "${NO_QEMU_BUILD:-0}" != 1 ]; then
     log "building QEMU 10.2.1 (falls back to the distribution QEMU on failure)"
     if "${APT[@]}" install -y -q --no-install-recommends build-essential ninja-build pkg-config \
-        libglib2.0-dev libpixman-1-dev libslirp-dev flex bison curl ca-certificates xz-utils \
+        libglib2.0-dev libpixman-1-dev libslirp-dev python3-tomli flex bison curl ca-certificates xz-utils \
         && "${SUDO[@]}" env QEMU_BUILD_DIR=/var/tmp/qemu-build "$BUNDLE/scripts/tpu/build_qemu.sh" /opt/qemu "$(nproc)" python3 \
             > "$HOME/qemu-build.log" 2>&1; then
         log "QEMU built: $(/opt/qemu/bin/qemu-system-x86_64 --version | head -1)"
     else
         log "QEMU build FAILED, using the distribution QEMU (see qemu-build.log)"
-        tail -15 "$HOME/qemu-build.log" 2>/dev/null || true
+        tail -40 "$HOME/qemu-build.log" 2>/dev/null || true
     fi
 fi
 
