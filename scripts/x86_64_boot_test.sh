@@ -177,6 +177,17 @@ if [ -z "$STRESS" ] || [ "$BEFORE" != "$COUNTED" ] || [ "$BEFORE" != "$SCANNED" 
     echo "FAIL: no passing frame-stress line for $SMP CPUs" >&2
     FAIL=1
 fi
+# The same with blocks of the kernel heap through the global allocator: no
+# two live blocks overlapped, no contents changed, free bytes back to the
+# count before (H6b, ticket lock on the heap).
+HSTRESS="$(grep -E "^\[SMP\] heap-stress cpus=$SMP .* double=0 torn=0 stray=0 exhausted=0 held_after=0 free_bytes=[0-9]+/[0-9]+ ok$" "$LOG" || true)"
+HFREE="${HSTRESS##*free_bytes=}"
+HFREE="${HFREE% ok}"
+IFS=/ read -r HBEFORE HAFTER <<< "$HFREE"
+if [ -z "$HSTRESS" ] || [ "$HBEFORE" != "$HAFTER" ]; then
+    echo "FAIL: no passing heap-stress line for $SMP CPUs" >&2
+    FAIL=1
+fi
 
 # A failed capability does not stop the kernel, so look for it here.
 if grep -E "\[CAP\] C[0-9]+ (FAIL|TODO)" "$LOG" >&2; then

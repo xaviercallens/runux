@@ -1,6 +1,6 @@
 # Feuille de route
 
-Mise à jour : 2026-12-20. Trois chantiers. Une étape est faite quand sa
+Mise à jour : 2026-12-22. Trois chantiers. Une étape est faite quand sa
 vérification passe ; les détails et les sources sont dans `docs/CHANTIER_*.md`.
 Les tâches à prendre sont dans [`TODO.md`](TODO.md).
 
@@ -12,7 +12,21 @@ Les tâches à prendre sont dans [`TODO.md`](TODO.md).
 
 Règles de réutilisation de code : [`docs/REUSE.md`](docs/REUSE.md).
 
-## Point de départ mesuré
+## État au 2026-12-22
+
+Cases cochées = fusionnées dans `main`, avec la PR (détail et limites dans
+[`TODO.md`](TODO.md), chiffres dans [`docs/STATUS_2026-12.md`](docs/STATUS_2026-12.md)).
+
+- [ ] Vague 1 : X0 en partie (#8, SUNDIALS#98 script sans CI, SUNDIALS#99 README), X1 (#9), G0 rapport (#15), L0 en partie (#7, #13). Non faits : couverture des appels de L0, `heap_8alloc_8free` au-dessus du seuil, latences écrites en dur de G0.
+- [x] Vague 2 : H0, H1 (#6), G1 (#12, #14), X2 (#10), X4 (#11).
+- [ ] Vague 3 : faits H2 (#16), X3 (#17), G2 et G3 (#18). Non fait : valeurs de sortie d'`attention_i8` prouvées.
+- [ ] Vague 4 : faits H3 (#22), H4 (#23), X7 et X8 (#23), X5 paquet (#24), G4 vers un serveur CPU (#23) ; X9 (démonstration) prête dans la branche, pas encore fusionnée. Non faits : build DKMS, G4 vers un GPU ou une TPU.
+- [ ] Vague 5 : faits H5 (#23, #24), H6a (#25), G5 (#24), G6a (#25), X6 en partie (SUNDIALS#100). Non faits : ordonnanceur multi-CPU, démonstration edge (H6), preuves sur les flottants, isolation IOMMU (G6).
+
+Limites : flottants opaques dans Aeneas ; build DKMS non testé ; pas d'ordonnanceur
+SMP ; aucun calcul GPU.
+
+## Point de départ mesuré (2026-12-20, avant les vagues 3 à 5)
 
 - Ubuntu `busybox-static` non modifié : 3 commandes sur 3 sur RunuX.
 - Même serveur UDP sur RunuX et Linux : 6 réponses identiques sur 6.

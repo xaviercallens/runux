@@ -2,12 +2,16 @@
 // with CPU 0 stays consistent under concurrent use. Each AP also runs a pure
 // compute job posted through its slot (`smp_job`, H5b) and returns the same
 // result as CPU 0, bit for bit. Every CPU then allocates and frees frames
-// at once, and the frame accounting must come out exact (H6a).
+// at once, and the frame accounting must come out exact (H6a); then the same
+// with blocks of the kernel heap (H6b).
 use crate::smp::{self, MAX_CPUS, STACKS};
 use crate::smp_job;
+use crate::smp_rows;
 use crate::sync::{Global, SpinLock};
-use crate::{acpi, cpu, frames, idt, serial};
+use crate::{acpi, cpu, frames, heap, idt, serial};
+use alloc::alloc::{alloc, dealloc};
 use alloc::vec::Vec;
+use core::alloc::Layout;
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -23,6 +27,9 @@ const LINES: usize = 6;
 /// short enough for the coverage boot. `smpjob=ROUNDS` times longer ones.
 const JOB_ROUNDS: u32 = 32;
 const JOB_TRIALS: usize = 3;
+/// G4b's row-split product (`smp_rows`), on shapes small enough for every
+/// boot: one with as many rows as CPUs could split evenly, one ragged.
+const ROWS_SHAPES: &str = "16:37";
 
 static SEEN_ID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 static SEEN_RSP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -251,6 +258,201 @@ fn frame_stress_all(cpus: usize) -> bool {
     ok
 }
 
+/// Rounds of the heap stress (H6b); each round moves a CPU's holding to a new
+/// random number of blocks between 0 and `HEAP_HELD`, of random sizes from 1
+/// to `HEAP_MAX_BYTES` (log-uniform, so small blocks dominate as in real use).
+const HEAP_ROUNDS: u64 = 5_000;
+const HEAP_HELD: usize = 16;
+const HEAP_MAX_BYTES: usize = 2048;
+const HEAP_ALIGN: usize = 16;
+const HEAP_UNITS: usize = heap::HEAP_SIZE / HEAP_ALIGN;
+/// One bit per 16-byte unit of the heap arena, set while some CPU of the
+/// stress holds a block covering it.
+static HEAP_OWNED: [AtomicU64; HEAP_UNITS / 64] = [const { AtomicU64::new(0) }; HEAP_UNITS / 64];
+/// Blocks handed out over a unit that another live block already covered.
+static HEAP_DOUBLE: AtomicU64 = AtomicU64::new(0);
+/// Blocks whose contents changed while this CPU held them.
+static HEAP_TORN: AtomicU64 = AtomicU64::new(0);
+/// Blocks outside the arena or misaligned, or freed while not marked held.
+static HEAP_STRAY: AtomicU64 = AtomicU64::new(0);
+static HEAP_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
+static HEAP_OPS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static HEAP_BYTES: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Set (`set`) or clear the ownership bits of `ptr..ptr + size`. Returns the
+/// number of bits that were already in the target state, which is 0 unless
+/// two live blocks overlap (set) or a block was not marked (clear).
+fn heap_mark(ptr: usize, size: usize, set: bool) -> u64 {
+    let lo = (ptr - heap::arena_start()) / HEAP_ALIGN;
+    let hi = (ptr - heap::arena_start() + size).div_ceil(HEAP_ALIGN);
+    let mut clashes = 0;
+    let mut i = lo;
+    while i < hi {
+        let end = hi.min((i / 64 + 1) * 64);
+        let width = end - i;
+        let mask = if width == 64 { u64::MAX } else { ((1u64 << width) - 1) << (i % 64) };
+        let word = &HEAP_OWNED[i / 64];
+        let old = if set { word.fetch_or(mask, SeqCst) } else { word.fetch_and(!mask, SeqCst) };
+        let already = if set { old & mask } else { !old & mask };
+        clashes += u64::from(already.count_ones());
+        i = end;
+    }
+    clashes
+}
+
+fn heap_word(tag: u64, j: usize) -> u64 {
+    tag ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Fill or check the block: whole words from `heap_word`, then tail bytes.
+/// Returns true if every word read back equals what was written.
+fn heap_fill(ptr: *mut u8, size: usize, tag: u64, write: bool) -> bool {
+    let words = size / 8;
+    let mut ok = true;
+    for j in 0..words {
+        let p = ptr.wrapping_add(8 * j).cast::<u64>();
+        // SAFETY: `ptr..ptr + size` is a live block of this CPU, 16-byte
+        // aligned, so `p` is aligned and inside it.
+        unsafe {
+            if write {
+                write_volatile(p, heap_word(tag, j));
+            } else {
+                ok &= read_volatile(p) == heap_word(tag, j);
+            }
+        }
+    }
+    for j in 8 * words..size {
+        let byte = (tag >> (8 * (j % 8))) as u8 ^ j as u8;
+        // SAFETY: as above, `j < size`.
+        unsafe {
+            if write {
+                write_volatile(ptr.wrapping_add(j), byte);
+            } else {
+                ok &= read_volatile(ptr.wrapping_add(j)) == byte;
+            }
+        }
+    }
+    ok
+}
+
+fn heap_take(cpu: usize, round: u64, size: usize) -> Option<(usize, usize, u64)> {
+    let Ok(layout) = Layout::from_size_align(size, HEAP_ALIGN) else {
+        HEAP_STRAY.fetch_add(1, SeqCst);
+        return None;
+    };
+    // SAFETY: `size` is at least 1.
+    let ptr = unsafe { alloc(layout) };
+    if ptr.is_null() {
+        HEAP_EXHAUSTED.fetch_add(1, SeqCst);
+        return None;
+    }
+    let p = ptr as usize;
+    let start = heap::arena_start();
+    if !p.is_multiple_of(HEAP_ALIGN) || p < start || p + size > start + heap::HEAP_SIZE {
+        HEAP_STRAY.fetch_add(1, SeqCst);
+        return None;
+    }
+    if heap_mark(p, size, true) != 0 {
+        HEAP_DOUBLE.fetch_add(1, SeqCst);
+    }
+    let tag = (cpu as u64 + 1) << 56 ^ round << 32 ^ p as u64;
+    heap_fill(ptr, size, tag, true);
+    Some((p, size, tag))
+}
+
+fn heap_give((p, size, tag): (usize, usize, u64)) {
+    if !heap_fill(p as *mut u8, size, tag, false) {
+        HEAP_TORN.fetch_add(1, SeqCst);
+    }
+    // Cleared before the block goes back, so a CPU that gets it next sees it
+    // free.
+    if heap_mark(p, size, false) != 0 {
+        HEAP_STRAY.fetch_add(1, SeqCst);
+    }
+    // SAFETY: `p` was returned by `alloc` with this layout (checked in
+    // `heap_take`) and is freed once.
+    unsafe { dealloc(p as *mut u8, Layout::from_size_align_unchecked(size, HEAP_ALIGN)) };
+}
+
+/// H6b: allocate and free heap blocks of random sizes, concurrently with the
+/// other CPUs, through the global allocator (`alloc`/`dealloc`).
+fn heap_stress(cpu: usize) {
+    barrier();
+    let mut held = [(0usize, 0usize, 0u64); HEAP_HELD];
+    let mut n = 0;
+    let mut ops = 0;
+    let mut bytes = 0;
+    let mut x = 0xD1B5_4A32_D192_ED03u64 ^ ((cpu as u64 + 1) * 0x1000_0001);
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let max_shift = HEAP_MAX_BYTES.trailing_zeros() as u64 + 1;
+    for round in 0..HEAP_ROUNDS {
+        let r = next();
+        let want = (r % (HEAP_HELD as u64 + 1)) as usize;
+        while n < want {
+            let s = next();
+            let size = 1 + (s >> 8) as usize % (1usize << (s % max_shift)).min(HEAP_MAX_BYTES);
+            let Some(taken) = heap_take(cpu, round, size) else {
+                break;
+            };
+            held[n] = taken;
+            n += 1;
+            ops += 1;
+            bytes += size as u64;
+        }
+        while n > want {
+            let k = (next() >> 32) as usize % n;
+            heap_give(held[k]);
+            n -= 1;
+            held[k] = held[n];
+            ops += 1;
+        }
+    }
+    for &block in &held[..n] {
+        heap_give(block);
+    }
+    HEAP_OPS[cpu].store(ops, SeqCst);
+    HEAP_BYTES[cpu].store(bytes, SeqCst);
+}
+
+/// Run the heap stress on every online CPU and check the final accounting.
+fn heap_stress_all(cpus: usize) -> bool {
+    let before = heap::free_bytes();
+    let contended_before = heap::contended();
+    let start = cpu::rdtsc();
+    let ran = on_all_patient(heap_stress, 40);
+    let cycles = cpu::rdtsc().wrapping_sub(start);
+    let ms = cycles * 10 / smp::tsc_per_10ms().max(1);
+    let after = heap::free_bytes();
+    let still_owned: u64 = HEAP_OWNED.iter().map(|w| u64::from(w.load(SeqCst).count_ones())).sum();
+    let ops: u64 = HEAP_OPS.iter().take(cpus).map(|c| c.load(SeqCst)).sum();
+    let bytes: u64 = HEAP_BYTES.iter().take(cpus).map(|c| c.load(SeqCst)).sum();
+    let (double, torn, stray, exhausted) = (
+        HEAP_DOUBLE.load(SeqCst),
+        HEAP_TORN.load(SeqCst),
+        HEAP_STRAY.load(SeqCst),
+        HEAP_EXHAUSTED.load(SeqCst),
+    );
+    let ok = ran
+        && double == 0
+        && torn == 0
+        && stray == 0
+        && exhausted == 0
+        && still_owned == 0
+        && after == before
+        && ops > 0;
+    kprintln!(
+        "[SMP] heap-stress cpus={} rounds={} ops={} bytes={} cycles={} ms={} contended={} double={} torn={} stray={} exhausted={} held_after={} free_bytes={}/{} {}",
+        cpus, HEAP_ROUNDS, ops, bytes, cycles, if smp::tsc_per_10ms() == 0 { 0 } else { ms }, heap::contended() - contended_before,
+        double, torn, stray, exhausted, still_owned, before, after, if ok { "ok" } else { "FAIL" }
+    );
+    ok
+}
+
 static FIRST_RUNNING: AtomicBool = AtomicBool::new(false);
 static SECOND_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -288,6 +490,47 @@ fn queued_job_is_awaited(cpu: usize) -> bool {
         second != first && smp::wait(cpu, second) && SECOND_DONE.load(SeqCst)
     })
 }
+
+/// `smp_rows::matmul` while AP `cpu` is still busy with an earlier job: the
+/// row block posted to it is not started when CPU 0 has finished its own, so
+/// CPU 0 takes it back (`POSTED -> EMPTY`) and computes it. The product must
+/// equal the one-CPU product. Afterwards the AP has run the stale mailbox
+/// entry (which finds its slot empty and returns), so no job is left behind.
+fn rows_withdrawn(cpu: usize) -> bool {
+    const D: usize = 16;
+    FIRST_RUNNING.store(false, SeqCst);
+    let (mut a, mut b) = (alloc::vec![0i8; D * D], alloc::vec![0i8; D * D]);
+    kcore::job::fill(0x6A4B_1000, &mut a);
+    kcore::job::fill(0x6A4B_2000, &mut b);
+    let mut want = alloc::vec![0i32; D * D];
+    let mut got = alloc::vec![0i32; D * D];
+    if !smp_rows::matmul(&a, &b, &mut want, D, D, D, 1) {
+        return false;
+    }
+    let Some(first) = smp::post(cpu, first_job) else {
+        return false;
+    };
+    while !FIRST_RUNNING.load(SeqCst) {
+        core::hint::spin_loop();
+    }
+    let ok = smp_rows::matmul(&a, &b, &mut got, D, D, D, cpu + 1) && got == want;
+    // The first job, then the stale `run` queued after it (ticket `first + 1`)
+    // if it was delivered, then an empty job: once that one has run, the
+    // mailbox holds nothing from this test.
+    let first_done = (0..8).any(|_| smp::wait(cpu, first));
+    let drained = first_done
+        && (0..8).any(|_| match smp::post(cpu, empty_job) {
+            Some(t) => smp::wait(cpu, t),
+            None => {
+                smp::wait(cpu, first + 1);
+                false
+            }
+        });
+    kprintln!("[SMP] rows withdrawn from cpu={} equal={} drained={}", cpu, ok, drained);
+    ok && drained
+}
+
+fn empty_job(_: usize) {}
 
 /// Run `job` on every online CPU at once.
 fn on_all(job: fn(usize)) -> bool {
@@ -369,7 +612,9 @@ fn single_cpu(cpus: usize) -> bool {
     let ok = cpus == 1
         && smp::post(1, identify).is_none()
         && smp_job::check(cpus, JOB_ROUNDS)
+        && smp_rows::bench(ROWS_SHAPES, 1, "SMP")
         && frame_stress_all(1)
+        && heap_stress_all(1)
         && SEEN_ID[0].load(SeqCst) == u64::from(smp::current_apic_id())
         && stacks_ok(1);
     kprintln!("[INFO] smp: one CPU in the MADT, no second CPU to test; single-CPU checks ok={}", ok);
@@ -411,8 +656,15 @@ pub fn smp_secondary_cpu() -> bool {
     let allocated = on_all(allocate);
     let frames_after = frames::free_count();
     let stressed = frame_stress_all(cpus);
+    let heap_stressed = heap_stress_all(cpus);
     let printed = on_all(chatter);
-    let jobs = smp_job::check(cpus, JOB_ROUNDS) && smp_job::bench(JOB_TRIALS, JOB_ROUNDS);
+    let jobs = smp_job::check(cpus, JOB_ROUNDS)
+        && smp_job::bench(JOB_TRIALS, JOB_ROUNDS)
+        && smp_rows::bench(ROWS_SHAPES, 1, "SMP")
+        && rows_withdrawn(1)
+        // Shapes outside 1..=512 are refused.
+        && !smp_rows::bench("0", 1, "SMP")
+        && !smp_rows::bench("513", 1, "SMP");
     kprintln!("[INFO] smp: cpus={} count={} handovers={}", cpus, value, handovers);
 
     let ok = ids_ok
@@ -425,14 +677,15 @@ pub fn smp_secondary_cpu() -> bool {
         && !BAD.load(SeqCst)
         && frames_before == frames_after
         && stressed
+        && heap_stressed
         && printed
         && console_intact(cpus)
         && jobs;
     if !ok {
         kprintln!(
-            "[INFO] smp failed: ids={} stacks={} queued={} counted={} expected={} allocated={} bad={} frames={}/{} stressed={} printed={} jobs={}",
+            "[INFO] smp failed: ids={} stacks={} queued={} counted={} expected={} allocated={} bad={} frames={}/{} stressed={} heap_stressed={} printed={} jobs={}",
             ids_ok, stacks, queued, counted, expected, allocated, BAD.load(SeqCst),
-            frames_before, frames_after, stressed, printed, jobs
+            frames_before, frames_after, stressed, heap_stressed, printed, jobs
         );
     }
     ok

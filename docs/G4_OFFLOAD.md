@@ -14,11 +14,12 @@ would be, only how much a GPU would have to win to pay for the trip.
 | Part | Where | File |
 |---|---|---|
 | Protocol, server logic, client logic, unit tests | host and guest | `tools/offload/src/lib.rs` |
-| Server (`offload-server`) | host, one CPU | `tools/offload/src/bin/offload_server.rs` |
+| Server (`offload-server`) | host, one CPU or several (`--threads`, G4b) | `tools/offload/src/bin/offload_server.rs` |
 | Client (`offload-guest`) | RunuX boot module, static, linked at 0x400000 | `tools/offload/src/bin/offload_guest.rs` |
-| Boot mode `offload=PORT` | kernel | `kernel/x86_64/src/main.rs`, `tests_linux.rs::offload_client` |
+| Boot mode `offload=PORT[,ARG...]` | kernel | `kernel/x86_64/src/main.rs`, `tests_linux.rs::offload_client` |
 | `SO_RCVTIMEO` (`setsockopt`) and the receive timeout | kernel | `kernel/x86_64/src/linux.rs` |
-| Driver | host | `scripts/g4_offload.sh` |
+| Product split over the guest's CPUs, boot mode `g4local=D:D:...` (G4b) | kernel | `kernel/x86_64/src/smp_rows.rs` |
+| Drivers | host | `scripts/g4_offload.sh` (G4), `scripts/g4b_crossover.sh` (G4b) |
 
 Transport: UDP through QEMU user networking (slirp). RunuX has UDP but no
 virtio-vsock. The guest sends to 10.0.2.2:PORT, which slirp delivers to
@@ -26,19 +27,32 @@ virtio-vsock. The guest sends to 10.0.2.2:PORT, which slirp delivers to
 
 Protocol (`lib.rs` has the byte layout): a request is `a` (`m x k`, `i8`)
 then `b` (`n x k`, `i8`, the layout of `kcore::int8::matmul_i8`), cut into
-1400-byte chunks behind a 16-byte header; the result `c` (`m x n`, `i32`) is
-cut the same way. Shapes up to 64 x 64 x 64: 6 request datagrams and 12 result
-datagrams. Losses are repaired by the client: after 20 ms without a datagram
-it sends `Poll` with the bitmap of result chunks it holds; the server sends
-the missing result chunks, or, if it has not got the whole request, `Missing`
-with the bitmap of request chunks it holds, and the client sends those again.
-No authentication: local network only.
+1400-byte chunks behind a 20-byte header; the result `c` (`m x n`, `i32`) is
+cut the same way. Shapes up to 512 x 512 x 512 since G4b: 375 request
+datagrams and 749 result datagrams (64 x 64 x 64: 6 and 12). Both directions
+go in bursts of at most `window` chunks (chosen by the client, 32 by default,
+carried in every header); the last datagram of a burst is flagged, and the
+receiver answers it with the bitmap of the chunks it holds (`Missing` from the
+server, `Poll` from the client), after which the sender sends the next burst:
+the chunks still missing first, then new ones. At most one burst is in
+flight. Losses are repaired the same way: after 20 ms without a datagram the
+client sends `Poll` with the bitmap of result chunks it holds; the server
+sends the next burst of missing result chunks, or, if it has not got the
+whole request, `Missing` with the bitmap of request chunks it holds. Polls
+sent while the server was computing arrive together; the server answers the
+first and ignores repeats holding no more than it within 5 ms, and the client
+answers a burst only if it brought something new, so duplicate bursts do not
+multiply. No authentication: local network only. (G4, measured below with
+the protocol of that day, had a 16-byte header, no window and 64 x 64 x 64 at
+most; its tables were not re-measured.)
 
-The server's product (`server_matmul`) is written separately from `kcore`
-(right-hand side transposed first, the inner loop over a row of the output),
-so the comparison checks two implementations. With `|a|, |b| <= 128` and
-`k <= 64` no sum overflows `i32`, so the order of the additions cannot change a
-result: bit-exact is the only acceptable outcome.
+The server's product (`server_matmul_threads`) is written separately from
+`kcore` (right-hand side transposed first, four rows of the output at a time,
+products in `i16`, sums in `i32`, rows split into one block per thread), so the
+comparison checks two implementations. With `|a|, |b| <= 128` and
+`k <= 512` no sum overflows `i32` (at most `2^23`), so neither the order of the
+additions nor the split can change a result: bit-exact is the only acceptable
+outcome.
 
 ### Kernel change
 
@@ -156,3 +170,269 @@ What would change:
 The ROADMAP question for G4 is the break-even size: offload pays when the
 accelerator saves more than the round trip. The round trip measured here
 gives the guest-side part of that threshold; the GPU side is not measured.
+
+## G4b: larger shapes, a multi-threaded server, and the guest's other CPUs
+
+2026-12-22. Question: can offloading to the host beat computing in the
+guest at all, and from which size? G4 said no up to 64 x 64 x 64. G4b
+extends the shapes to 512 x 512 x 512, adds a server that uses several host
+CPUs, and measures local compute on every CPU of the guest.
+
+**Answer: yes, from 256 x 256 x 256 (between 192 and 256) at host load
+1.8-3.5, against the guest computing on one CPU with `kcore`; on a loaded
+host (load 7-16) the crossover moves to about 512 x 512 x 512, so where it
+lies depends on the host's load (see *Loaded host* below). Against the guest using its four CPUs,
+the crossover moves to 448 x 448 x 448 (384 is a tie). Both crossovers come
+from the host's faster code and its extra cores, not from a cheap transport:
+the transport alone of a 192-cube takes 86% of the time of its whole local
+product, and with a local product as fast as the host's there would be no
+crossover up to 512.** The
+server is still the host CPU, not an accelerator.
+
+### What was added
+
+- Protocol: 16-bit chunk indices and counts, variable-length bitmaps,
+  bursts of a bounded window (above), shapes up to 512, server memory bounded
+  by bytes too (64 MiB) as well as by entries (1024).
+- Server: `--threads T` splits the rows of `c` into blocks, one per thread
+  (`std::thread::scope`); a product smaller than 2^18 multiply-adds per
+  thread uses fewer. It prints the compute time of every product, so the
+  offload time can be split into compute and transport.
+  `scripts/g4b_crossover.sh` builds the server with `-C target-cpu=native`
+  (AVX2 on this host): it is a host program, as a GPU service would be. The
+  guest is built for plain x86-64 (RunuX enables SSE, not AVX).
+- Guest: `--large D:D:...` times square products: inputs drawn from the seed
+  and the shape (`bench_inputs`), local and offload alternating, which goes
+  first alternating too; every result, local and offloaded, compared with the
+  first local one, and the FNV-1a digest of that result printed. The host
+  recomputes each digest from the seed with `kcore`
+  (`offload-guest --digests`), and the script fails if one differs.
+- Kernel: `offload=PORT,ARG,...` passes further words to the client.
+  `smp_rows.rs` splits one product by rows over CPU 0 and the APs: a second
+  per-CPU slot beside H5b's (whose jobs take no input data) carries the
+  addresses of a block of rows of `a`, `b` and `c`, with the slot protocol of
+  `kcore::job::step` as the ownership rule (the AP alone writes its rows of
+  `c` from `POSTED` until CPU 0 takes `DONE` back; a job not yet started is
+  withdrawn and computed by CPU 0; a running one is waited for without limit).
+  Buffers are identity-mapped frames. Boot mode `g4local=D:D:...` times each
+  shape on CPU 0 alone and on every CPU, alternated, 7 trials; every result
+  is compared with the one-CPU result, and its digest is recomputed on the
+  host (`offload-guest --job-digests`). The C47 boot test runs it on 16 and 37
+  (ragged blocks) in every boot. With two or more CPUs it also posts a row
+  block to AP 1 while that AP is still busy with an earlier job, so CPU 0
+  takes the block back (`POSTED -> EMPTY`) and computes it; the product must
+  equal the one-CPU product (`[SMP] rows withdrawn ... equal=true`). Shapes
+  0 and 513 must be refused.
+
+### How it was measured
+
+`scripts/g4b_crossover.sh --loss-boots 3 --boots 7 --large
+64:96:128:192:256:320:384:448:512 --large-samples 7` on 2026-12-22, KVM,
+`-cpu host`, 512 MB, on the shared 8-CPU host (i7-4930MX, 4 cores with 2
+threads each; 1-minute load 1.8 to 3.5 during the run). Every boot holds the
+shared QEMU lock.
+
+- Guest at `-smp 1`: its vCPU thread pinned to host CPU 4, QEMU's other
+  threads (the I/O thread that runs the user network) to CPU 5.
+- Server A, single-threaded (ST): pinned to CPU 6. Server B, multi-threaded
+  (MT): 6 threads on CPUs 0-3, 6, 7, every host CPU but the guest's two.
+- Boots alternated ST, MT, ST, MT, ... 7 of each; in each boot, 7 samples
+  per shape, local and offload alternating. Then 7 boots at `-smp 4` (vCPU
+  `n` pinned to host CPU `3 + n`, the other threads to CPU 7) in `g4local=`
+  mode.
+- First, 3 boots with injected losses (the MT server drops every 13th
+  datagram received and every 17th sent), one sample per shape.
+
+The pinning matters. In trial runs with QEMU allowed on two host CPUs as a
+whole (as G4 did with one), the transport of the same product changed by a
+factor of 2 to 5 from boot to boot and within a boot (for 512 x 512 x 512
+from about 80 to 300 ms), and the empty round trip sat near 1 ms; with the
+vCPU and the I/O thread on separate CPUs the spread went down to the ranges
+below and the empty round trip to 120 µs (per-boot medians 84-162 µs). The
+vCPU spins in `recvfrom`, so when the I/O thread shares its CPU it runs only
+when the scheduler preempts the vCPU. The G4 figures above were taken that
+way and were not re-measured; they overstate the round trip.
+
+### Correctness
+
+**24 of 24 boots bit-exact.** Every boot: 100 random products up to
+64 x 64 x 64 exact, and all 9 large shapes exact in the guest with the
+guest's digest equal to the host's. The 3 boots with injected losses (17-21
+polls, 101-103 request chunks resent per boot over the large shapes) are the
+3-of-3 check over the extended shapes; the 14 timing boots checked 7 samples
+of each shape each, and the 7 `-smp 4` boots 15 products of each shape
+(one-CPU and all-CPU, against the first). The ST boots polled 15-16 times
+each (the server was still computing after 20 ms), the MT boots 0-1 times.
+
+After this run the kernel's splitting of `offload=PORT,ARG,...` was moved
+into a function that every boot checks (`[LINUX] PASS offload_arguments`);
+nothing else changed. Three more boots with injected losses on that final
+code, all 9 large shapes: 3 of 3 bit-exact, digests equal to the host's
+(16-29 polls, 101-103 request chunks resent per boot).
+
+### Timing, guest at -smp 1
+
+Median over the 7 boots of the per-boot medians (range of the per-boot
+medians), µs. Local: `kcore::int8::matmul_i8` in the guest, one vCPU, SSE2.
+ST and MT: offload, one request in flight. Server compute: from the complete
+request to the encoded result, measured by the server. Ratio: offload MT /
+local per boot.
+
+| shape | local | offload ST | offload MT | server compute ST | server compute MT | MT / local | MT beats local |
+|---|---|---|---|---|---|---|---|
+| 64x64x64 | 284.6 (283.8-290.6) | 932.3 (767.4-1014.4) | 985.5 (866.2-1098.8) | 91.1 (86.4-114.3) | 112.6 (86.0-132.2) | 3.46 (3.04-3.85) | no |
+| 96x96x96 | 930.8 (906.7-932.5) | 1944.0 (1625.9-2193.6) | 2080.7 (1960.0-2309.7) | 290.9 (245.3-293.2) | 372.2 (371.1-411.2) | 2.25 (2.11-2.54) | no |
+| 128x128x128 | 2118.0 (2089.7-2161.9) | 3161.8 (3053.2-3374.4) | 3338.0 (3165.3-4073.6) | 538.3 (534.8-619.9) | 593.7 (541.5-657.0) | 1.55 (1.49-1.90) | no |
+| 192x192x192 | 6921.7 (6884.7-6975.1) | 7434.4 (6998.7-8864.6) | 7120.4 (6354.0-8537.1) | 1649.7 (1565.0-2016.6) | 1072.5 (1034.9-1358.9) | 1.02 (0.91-1.23) | in 2 of 7 boots |
+| 256x256x256 | 16162.0 (16108.7-16297.9) | 14508.6 (13053.3-15780.8) | 12414.8 (11651.8-12925.8) | 3860.5 (3700.7-4601.3) | 2171.9 (2134.3-2252.4) | 0.76 (0.72-0.80) | yes, 7 of 7 |
+| 320x320x320 | 32292.9 (32105.4-32533.7) | 24892.2 (22850.3-26352.5) | 20526.9 (19224.9-24081.1) | 7426.2 (7346.1-8984.5) | 3729.1 (3653.9-5706.6) | 0.64 (0.59-0.74) | yes |
+| 384x384x384 | 55680.3 (55439.1-55951.4) | 39598.0 (38811.4-43734.7) | 30999.0 (30366.2-32960.6) | 14891.7 (12394.8-15259.1) | 5617.9 (5237.2-7004.5) | 0.56 (0.54-0.59) | yes |
+| 448x448x448 | 87405.4 (87192.1-87671.8) | 53887.9 (47580.4-55747.2) | 43865.1 (41388.7-46172.6) | 19122.5 (18805.0-23008.9) | 8926.1 (8519.0-12285.2) | 0.50 (0.47-0.53) | yes |
+| 512x512x512 | 129466.9 (128949.9-129943.5) | 94740.8 (73461.2-98123.0) | 58682.2 (56225.5-60699.6) | 50290.0 (29866.5-50918.0) | 12394.0 (11997.6-12552.4) | 0.45 (0.43-0.47) | yes |
+
+- **Crossover at host load 1.8-3.5, MT server: 256 x 256 x 256** (offload faster in all 7 boots,
+  0.72-0.80 of local). At 192 the noise is as large as the effect: offload
+  won in 2 boots and lost in 5, ratio 0.91 to 1.23. Below, local wins.
+- **Crossover, ST server: also 256** (ST / local per boot 0.81 to 0.98; at
+  192, 1.02 to 1.28, local wins in all 7). One host thread already wins at
+  256, because the server's code computes 512 x 512 x 512 in 30 to 50 ms where
+  the guest's `kcore` takes 129 ms: AVX2 against SSE2, `i16` products, four
+  output rows per pass. The ST compute at 512 is bimodal (29.9 or about
+  50 ms): CPU 6 shares a core with CPU 2, which other users load.
+- Local timings are stable (ranges within 1%, 2% at 64); the offload ones vary
+  by 10 to 25% between boots.
+
+### Loaded host: the crossover moves
+
+A verification rerun on 2026-12-22, `scripts/g4b_crossover.sh --loss-boots 1
+--boots 7 --large 192:256:512 --large-samples 7 --no-ap`, ST and MT boots
+alternated as above, at host load 7 to 16 instead of 1.8 to 3.5. All 15 boots
+were bit-exact, with the host's digests equal. MT offload / local, median of
+the 7 per-boot ratios (range):
+
+| shape | MT / local, load 1.8-3.5 | MT / local, load 7-16 | MT beats local, load 7-16 |
+|---|---|---|---|
+| 192x192x192 | 1.02 (0.91-1.23) | 2.07 (1.42-2.91) | no, slower in all 7 boots |
+| 256x256x256 | 0.76 (0.72-0.80) | 1.55 (1.07-1.82) | no, slower in all 7 boots |
+| 512x512x512 | 0.45 (0.43-0.47) | 0.90 (0.82-1.14) | yes in 6 of 7 boots |
+
+The transport fell to 16-17 MB/s (about 80 µs per datagram) from 34-39 MB/s.
+Under that load the crossover is about 512 x 512 x 512, and at 512 the noise
+(0.82 to 1.14) is nearly as large as the effect. The crossover point is
+therefore not a property of the path alone: it depends on the host's load,
+which slows the transport (QEMU's network thread and the server) much more
+than the pinned guest's local compute.
+
+### Transport (MT boots, host load 1.8-3.5)
+
+Offload time minus the server's compute time, per product; the datagrams
+are those sent and received by the guest.
+
+| shape | bytes | datagrams sent / received | transport µs | µs per datagram | MB/s |
+|---|---|---|---|---|---|
+| 64x64x64 | 24576 | 6 / 12 | 872.9 (775.4-986.0) | 48.5 | 28.15 |
+| 96x96x96 | 55296 | 14 / 27 | 1708.8 (1586.6-1932.4) | 41.7 | 32.36 |
+| 128x128x128 | 98304 | 25 / 47 | 2721.9 (2590.5-3476.4) | 37.8 | 36.12 |
+| 192x192x192 | 221184 | 56 / 107 | 5967.9 (5296.2-7464.6) | 36.6 | 37.06 |
+| 256x256x256 | 393216 | 99 / 190 | 10162.4 (9485.7-10687.1) | 35.2 | 38.69 |
+| 320x320x320 | 614400 | 156 / 297 | 16760.6 (15495.8-18940.3) | 37.0 | 36.66 |
+| 384x384x384 | 884736 | 224 / 428 | 25305.7 (24847.5-27204.8) | 38.8 | 34.96 |
+| 448x448x448 | 1204224 | 304 / 582 | 34222.1 (32435.4-37246.5) | 38.6 | 35.19 |
+| 512x512x512 | 1572864 | 398 / 760 | 46238.9 (43673.1-48581.6) | 39.9 | 34.02 |
+
+The UDP path carries 34 to 39 MB/s, about 36-40 µs per datagram of 1.4 KB in
+the guest (each one is a system call, a copy, and, in RunuX's virtio-net
+driver, a synchronous transmit that waits for QEMU, or a receive from a ring
+of only 4 buffers that is refilled and kicked one buffer at a time), plus a
+round trip of about 120 µs per burst of 32. The transport alone of a
+192-cube (6.0 ms) is 86% of its local product (6.9 ms), and the transport
+alone of a 512-cube (46 ms) is 36%: the transport grows as `d^2`, the product
+as `d^3`, so the crossover exists only because the host computes much faster
+than the guest. For comparison (one informal run, host load 8, not pinned
+like the guest): the same client as a Linux process over the host loopback
+needed about 20 ms of transport for 512 x 512 x 512 and had a 41 µs empty
+round trip.
+
+### Timing, guest using its APs (-smp 4)
+
+`g4local=`: the same products in the kernel on CPU 0 alone and split over
+CPU 0 and 3 APs, alternated inside each boot. The kernel is built for
+`x86_64-unknown-none`, without SSE, so one CPU here is about 2.2 times slower
+than the guest program's SSE2 build above (281 against 129 ms at 512).
+
+| shape | one CPU µs | four CPUs µs | speedup |
+|---|---|---|---|
+| 64x64x64 | 617 (611-640) | 280 (277-312) | 2.21 (2.05-2.24) |
+| 96x96x96 | 1996 (1969-2025) | 635 (608-637) | 3.14 (3.14-3.28) |
+| 128x128x128 | 4636 (4570-4691) | 1288 (1251-1301) | 3.59 (3.56-3.71) |
+| 192x192x192 | 15223 (15045-15283) | 3969 (3925-3987) | 3.83 (3.82-3.85) |
+| 256x256x256 | 35675 (35127-35731) | 9130 (8986-9175) | 3.91 (3.88-3.92) |
+| 320x320x320 | 69044 (68710-69449) | 17712 (17561-18243) | 3.90 (3.78-3.95) |
+| 384x384x384 | 119060 (117342-119167) | 30142 (29812-30559) | 3.94 (3.89-3.96) |
+| 448x448x448 | 188873 (187594-189194) | 48036 (47868-76670) | 3.92 (2.46-3.94) |
+| 512x512x512 | 281075 (280050-282068) | 71279 (71155-111923) | 3.94 (2.50-3.95) |
+
+(One boot, the 7th, was slower at 448 and 512, when the host's load rose
+from 1.7 to 8.5 during it.) Against MT offload (separate boots, not
+alternated with these): four guest CPUs win up to 320 x 320 x 320 (17.7
+against 20.5 ms), tie at 384 (30.1 against 31.0 ms, ranges overlapping), and
+lose from 448 (48.0 against 43.9 ms; 512: 71.3 against 58.7 ms). An estimate,
+not measured: the same four CPUs running the SSE2 code of the guest program
+would take about 71.3 / 2.2 = 33 ms at 512, and then offload would not win at
+any shape up to 512.
+
+### Verdict
+
+- At host load 1.8-3.5, offload to the host CPU over this UDP path beats the
+  guest's own single-CPU `kcore` from 256 x 256 x 256 up, by up to 2.2 times
+  at 512; it beats the guest's four CPUs (kernel build, no SSE) from 448 up.
+- At host load 7-16 the transport halves (16-17 MB/s), offload is slower at
+  256 (MT / local 1.55, range 1.07-1.82) and wins only around 512 (0.90,
+  0.82-1.14, faster in 6 of 7 boots). The crossover depends on host load.
+- It does so because the host runs better code on more cores, not because
+  the path is cheap: 36-40 µs and 1.4 KB per datagram, 34-39 MB/s. A local
+  product as fast as the host's single-threaded one (30 ms at 512) would
+  beat offload at every shape measured, since the transport alone of a
+  512-cube costs 46 ms.
+- Most of the transport is the VM's network path, not the protocol: in the
+  informal loopback run the same protocol moved the same bytes in less than
+  half the time.
+
+### What a real accelerator changes
+
+With a GPU or TPU behind the server, the server's compute becomes negligible
+(a T4 does about 65 TMAC/s INT8; a 512-cube is 134 M multiply-adds, about
+2 µs, plus PCIe copies of 1.5 MB, about 0.1 ms), so offload time is the
+transport. On this path that is roughly `120 µs * bursts + 36 µs * datagrams`,
+with about `6 d^2 / 1400` datagrams for a `d`-cube. Measured transport
+against measured local time:
+
+| local compute in the guest | time at 256 / 512 | transport at 256 / 512 | infinitely fast accelerator wins from |
+|---|---|---|---|
+| `kcore`, one vCPU, SSE2 (measured) | 16.2 / 129 ms | 10.2 / 46 ms | between 128 (transport 2.7 ms, local 2.1 ms) and 192 (6.0 against 6.9 ms, within the noise) |
+| four vCPUs, kernel build (measured) | 9.1 / 71 ms | 10.2 / 46 ms | between 256 and 320 (transport 16.8 ms, local 17.7 ms) |
+| a local product as fast as the host's ST one (30 ms at 512, extrapolated as `d^3`) | 3.8 / 30 ms | 10.2 / 46 ms | above 512: about 790, if transport stays at `d^2` |
+
+So on this path even an infinitely fast accelerator wins only for products
+whose arithmetic per byte moved (`d / 6` multiply-adds per byte for a
+`d`-cube) is large, and the threshold rises with every improvement of the
+local code. What would move it:
+
+1. **The transport.** A shared-memory ring (ivshmem or a virtio device of
+   its own) or virtio-vsock instead of UDP through slirp: no per-datagram
+   system call, copy or synchronous transmit, and no 1.4 KB cut. At memory
+   bandwidth (GB/s instead of 35 MB/s) the transport of a 512-cube falls from
+   46 ms to well under 1 ms and the threshold to small shapes. Second best on
+   the present path: a larger receive ring and an asynchronous transmit in
+   RunuX's virtio-net driver (the 4-buffer ring and the wait per sent frame
+   are visible in the per-datagram cost).
+2. **Batching.** Many products per request amortise the round trips; the
+   bytes per multiply-add do not change.
+3. **Less result traffic.** The `i32` result is two thirds of the bytes; a
+   service that returns requantised `i8` (as an inference layer does) moves
+   half as much, but that is a different operation and its check against
+   `kcore` would have to change with it.
+4. **The real device.** Unchanged: the protocol, the chunking and the
+   bit-exact check (INT8 products with `i32` sums are exact on GPU tensor
+   cores too). A TPU through JAX/PJRT on a TPU VM adds a network hop, so it
+   needs larger products still. No GPU, TPU or paid resource was used here.

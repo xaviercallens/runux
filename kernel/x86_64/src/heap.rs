@@ -1,11 +1,12 @@
 // Kernel heap: `kcore::heap` (first fit with coalescing, host-tested) over a
-// 1 MiB static arena, under a spinlock that also masks interrupts, so preempted
-// threads and other CPUs are safe.
-use crate::sync::{Global, SpinLock};
+// 1 MiB static arena, under a ticket lock that also masks interrupts, so
+// preempted threads and other CPUs are safe, and CPUs that allocate in a loop
+// are served in arrival order (H6b).
+use crate::sync::{Global, TicketLock};
 use core::alloc::{GlobalAlloc, Layout};
 use kcore::heap::Heap;
 
-const HEAP_SIZE: usize = 1 << 20;
+pub const HEAP_SIZE: usize = 1 << 20;
 
 #[repr(C, align(16))]
 struct Arena([u8; HEAP_SIZE]);
@@ -13,7 +14,8 @@ struct Arena([u8; HEAP_SIZE]);
 static ARENA: Global<Arena> = Global::new(Arena([0; HEAP_SIZE]));
 static HEAP_STATE: Global<Heap> = Global::new(Heap::new());
 
-static LOCK: SpinLock = SpinLock::new();
+/// Guards `HEAP_STATE` against interrupts and other CPUs.
+static LOCK: TicketLock = TicketLock::new();
 
 fn with_heap<R>(f: impl FnOnce(&mut Heap) -> R) -> R {
     // SAFETY: `LOCK` is held, and after `init` only this function creates a
@@ -49,4 +51,15 @@ unsafe impl GlobalAlloc for KernelHeap {
 
 pub fn free_bytes() -> usize {
     with_heap(|h| h.free_bytes())
+}
+
+/// Start address of the arena; every block the heap hands out lies in
+/// `arena_start()..arena_start() + HEAP_SIZE`.
+pub fn arena_start() -> usize {
+    ARENA.as_ptr() as usize
+}
+
+/// Heap operations that had to wait for another holder (other CPUs).
+pub fn contended() -> u64 {
+    LOCK.contended()
 }

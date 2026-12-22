@@ -68,3 +68,15 @@ The tool starts QEMU, and any `--qemu-prefix` wrapper such as `flock`, in its
 own process group and stops the whole group (SIGTERM, then SIGKILL after 10 s),
 so a wrapper cannot leave QEMU running. CI tests this with a forking wrapper
 and a fake QEMU. The kernel and module must have different base names.
+
+## One-command demo (X9)
+
+`scripts/xavuntu/demo.sh PATH/TO/rusty-SUNDIALS [--cpu N]` builds the `.deb` and
+runs the companion tool it installs, builds the kernel twice and the worker,
+checks the hash list, checks that a one-byte change in the worker is refused,
+solves Robertson in the VM over UDP and compares with the Linux run bit for
+bit. It prints one summary table and exits non-zero if any row fails. The
+hash list is built in the same run (kernel from the two reproducible builds,
+worker from this build), so it shows the checks work, not that the worker comes
+from a trusted source. The `.deb` itself is not reproducible (its hash changes
+between builds). Three consecutive runs passed on the branch that added it.
