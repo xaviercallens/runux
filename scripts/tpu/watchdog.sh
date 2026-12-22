@@ -26,7 +26,9 @@
 #                          whether the service account holds
 #                          tpu.nodes.delete on the project
 #                          (cloudresourcemanager testIamPermissions):
-#                          delete_perm=granted or delete_perm=missing
+#                          delete_perm=granted, delete_perm=missing (HTTP
+#                          200 without it) or delete_perm=unknown (any
+#                          other HTTP status)
 set -uo pipefail
 MD=http://metadata.google.internal/computeMetadata/v1
 LOG=/var/log/runux-watchdog.log
@@ -65,8 +67,14 @@ case "${1:-}" in
         perms="$(curl -s -X POST -H "Authorization: Bearer $(token)" -H "Content-Type: application/json" \
             -d '{"permissions":["tpu.nodes.delete"]}' -w '\n%{http_code}' \
             "https://cloudresourcemanager.googleapis.com/v1/projects/$(attr runux-project):testIamPermissions")"
-        echo "perm_http=$(tail -n 1 <<< "$perms")"
-        if head -n -1 <<< "$perms" | python3 -c 'import json,sys; sys.exit(0 if "tpu.nodes.delete" in json.load(sys.stdin).get("permissions", []) else 1)' 2> /dev/null; then
+        perm_http="$(tail -n 1 <<< "$perms")"
+        echo "perm_http=$perm_http"
+        # Only a 200 answer says anything about the permission; any other
+        # status (API disabled, 403 on the call itself, transient error)
+        # leaves it unknown.
+        if [ "$perm_http" != 200 ]; then
+            echo "delete_perm=unknown"
+        elif head -n -1 <<< "$perms" | python3 -c 'import json,sys; sys.exit(0 if "tpu.nodes.delete" in json.load(sys.stdin).get("permissions", []) else 1)' 2> /dev/null; then
             echo "delete_perm=granted"
         else
             echo "delete_perm=missing"

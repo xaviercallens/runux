@@ -141,10 +141,18 @@ cleanup() {
             echo "run_session: delete attempt $attempt failed" >&2
             [ "$DRY" -eq 1 ] || sleep 20
         done
-        local left
-        left="$(list_nodes)"
+        local left listed=0
+        for attempt in 1 2 3; do
+            # pipefail: a failed gcloud list fails list_nodes despite the sed.
+            if left="$(list_nodes)"; then listed=1; break; fi
+            echo "run_session: list attempt $attempt failed" >&2
+            [ "$DRY" -eq 1 ] || sleep 10
+        done
         if [ "$DRY" -eq 1 ]; then
             echo "run_session: (dry run) the list above is where a real run checks that $NAME is gone" >&2
+        elif [ "$listed" -eq 0 ]; then
+            echo "run_session: LEFTOVER?: cannot list TPU nodes, so $NAME may still exist; check by hand: gcloud compute tpus tpu-vm list --project $PROJECT --zone $ZONE" >&2
+            status=3
         elif grep -qFx "$NAME" <<< "$left"; then
             echo "run_session: LEFTOVER: $NAME still exists. Delete it: gcloud compute tpus tpu-vm delete $NAME --project $PROJECT --zone $ZONE --quiet" >&2
             status=3
@@ -199,11 +207,17 @@ if [ "$DRY" -eq 0 ]; then
         CHECK="$(ssh_vm 120 "sudo /var/lib/runux/watchdog.sh --check" || true)"
         grep -q "loop=running" <<< "$CHECK" && grep -q "get_http=200" <<< "$CHECK" \
             && grep -q "delete_perm=granted" <<< "$CHECK" && break
-        # A definite "missing" will not change by waiting: stop now (the trap deletes).
+        # A definite "missing" (HTTP 200 without it) will not change by
+        # waiting: stop now (the trap deletes). "unknown" (any other HTTP
+        # status) may be transient: retry it like the rest.
         grep -q "loop=running" <<< "$CHECK" && grep -q "get_http=200" <<< "$CHECK" \
             && grep -q "delete_perm=missing" <<< "$CHECK" \
             && die "the VM's service account lacks tpu.nodes.delete, so the watchdog could not delete it: $(tr '\n' ' ' <<< "$CHECK")" 1
-        [ "$i" -lt 8 ] || die "watchdog not running, cannot read its node, or lacks tpu.nodes.delete: $(tr '\n' ' ' <<< "$CHECK")" 1
+        if [ "$i" -ge 8 ]; then
+            grep -q "delete_perm=unknown" <<< "$CHECK" \
+                && die "cannot tell whether the VM's service account holds tpu.nodes.delete (testIamPermissions did not answer HTTP 200; is the Cloud Resource Manager API enabled?): $(tr '\n' ' ' <<< "$CHECK")" 1
+            die "watchdog not running, cannot read its node, or lacks tpu.nodes.delete: $(tr '\n' ' ' <<< "$CHECK")" 1
+        fi
         sleep 15
     done
     echo "run_session: watchdog: $(tr '\n' ' ' <<< "$CHECK")"

@@ -82,8 +82,11 @@ and `session.json` (name, zone, price, estimate, times, exit status).
    reports the loop running, a 200 to a GET of the node, and
    `delete_perm=granted` from `POST
    cloudresourcemanager.googleapis.com/v1/projects/P:testIamPermissions`
-   with `{"permissions":["tpu.nodes.delete"]}`. Otherwise it exits 1 before
-   copying anything, and the trap deletes the VM (the default compute
+   with `{"permissions":["tpu.nodes.delete"]}`. `delete_perm=missing` (an
+   HTTP 200 answer without the permission) stops the session at once; any
+   other HTTP status gives `delete_perm=unknown`, which is retried like the
+   other checks (9 checks, 15 s apart). Either way it exits 1 before copying
+   anything, with the cause, and the trap deletes the VM (the default compute
    service account has `tpu.nodes.delete` through the Editor role, if the
    project still grants it).
 4. **Run.** Copy the bundle, `bootstrap.sh --sums-sha256 ...`, then
@@ -91,9 +94,10 @@ and `session.json` (name, zone, price, estimate, times, exit status).
    the watchdog's deadline.
 5. **Results** are downloaded whatever the experiment's status.
 6. **Always** (trap on exit, error, Ctrl-C, TERM, HUP): kill the running
-   `gcloud` call, delete the node (3 tries), list the zone's nodes, and exit 3
-   with the command to delete by hand if the node or any other of the prefix
-   is still listed. The gcloud calls run in the background and are waited
+   `gcloud` call, delete the node (3 tries), list the zone's nodes (3 tries),
+   and exit 3 with the command to delete or list by hand if the node or any
+   other of the prefix is still listed, or if the list itself fails ("verified:
+   no node" is printed only after a successful list). The gcloud calls run in the background and are waited
    for, so a signal reaches the cleanup at once instead of after the current
    ssh.
 
@@ -166,13 +170,16 @@ are skipped and the log says so.
 - `run_session.sh --dry-run`: prints list, create (with `--spot`,
   `v6e-1`, watchdog), ssh, scp, delete and the final list; no gcloud call
   runs.
-- `test_run_session.sh`, fake `gcloud` on `PATH`: 17 of 17 checks. Over
+- `test_run_session.sh`, fake `gcloud` on `PATH`: 21 of 21 checks. Over
   budget refused with no gcloud call; dry run makes no call; existing node
   of the prefix refused; failed experiment, failed (partial) create and
   SIGTERM during the run all end with the node deleted and the zone listed
   after the delete; a delete that does nothing is reported as LEFTOVER (exit
-  3); a passing session downloads the results; a bundle hash mismatch is
-  refused.
+  3); a failed delete followed by a failed list is reported as LEFTOVER?
+  (exit 3, no "verified" line); a passing session downloads the results; a
+  bundle hash mismatch is refused; a missing `tpu.nodes.delete` stops the
+  session before any copy; `delete_perm=unknown` is retried, and if it
+  persists the session stops with that cause.
 - `bash -n` and shellcheck 0.12.0 (`shellcheck -x`) on every script of
   `scripts/tpu/` and on `x86_64_boot_test.sh`: no finding.
 - `bootstrap.sh --verify-only`: accepts the bundle; refuses a wrong

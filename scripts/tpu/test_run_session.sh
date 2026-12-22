@@ -15,7 +15,12 @@
 #   6. the delete does nothing (leftover): detected, exit 3;
 #   7. a SIGTERM to run_session.sh during the experiment: deleted;
 #   8. a passing session: results downloaded, deleted, exit 0;
-#   9. a bundle whose SHA256SUMS does not hash to --sums-sha256: refused.
+#   9. a bundle whose SHA256SUMS does not hash to --sums-sha256: refused;
+#  10. the VM's account lacks tpu.nodes.delete: exit 1 before any scp;
+#  11. the delete fails and so does the list after it: exit 3, no
+#      "verified" claim;
+#  12. testIamPermissions does not answer 200 (delete_perm=unknown): retried,
+#      a later "granted" proceeds; never answered: exit 1 with that cause.
 #
 # Usage: scripts/tpu/test_run_session.sh
 # The checks are strings given to eval, single-quoted on purpose.
@@ -34,20 +39,30 @@ args=("$@")
 name=""
 for a in "${args[@]:4}"; do case "$a" in -*) ;; *) name="$a"; break ;; esac; done
 case "$1 $2 $3 $4" in
-    "compute tpus tpu-vm list") cat "$FAKE_STATE" ;;
+    "compute tpus tpu-vm list")
+        # FAKE_LIST_FAIL_AFTER_DELETE: the list fails once a delete was tried.
+        if [ "${FAKE_LIST_FAIL_AFTER_DELETE:-0}" = 1 ] && grep -q "tpu-vm delete" "$FAKE_LOG"; then
+            echo "ERROR: network" >&2; exit 1
+        fi
+        cat "$FAKE_STATE" ;;
     "compute tpus tpu-vm create")
         echo "$name" >> "$FAKE_STATE"
         [ "${FAKE_CREATE_FAIL:-0}" = 1 ] && { echo "ERROR: create failed late" >&2; exit 1; }
         exit 0 ;;
     "compute tpus tpu-vm delete")
         [ "${FAKE_DELETE_NOOP:-0}" = 1 ] && exit 0
+        [ "${FAKE_DELETE_FAIL:-0}" = 1 ] && { echo "ERROR: delete failed" >&2; exit 1; }
         grep -vFx "$name" "$FAKE_STATE" > "$FAKE_STATE.new"; mv "$FAKE_STATE.new" "$FAKE_STATE" ;;
     "compute tpus tpu-vm ssh")
         cmd=""
         for a in "${args[@]}"; do case "$a" in --command=*) cmd="${a#--command=}" ;; esac; done
         case "$cmd" in
             *"watchdog.sh --check"*) echo "deadline=1 now=0 node=$name"; echo "loop=running"; echo "get_http=200"
-                if [ "${FAKE_NO_DELETE_PERM:-0}" = 1 ]; then echo "delete_perm=missing"; else echo "delete_perm=granted"; fi ;;
+                # FAKE_PERM_UNKNOWN=N: the first N checks cannot tell.
+                n=$(( $(grep -c "watchdog.sh --check" "$FAKE_LOG") ))
+                if [ "${FAKE_NO_DELETE_PERM:-0}" = 1 ]; then echo "perm_http=200"; echo "delete_perm=missing"
+                elif [ "$n" -le "${FAKE_PERM_UNKNOWN:-0}" ]; then echo "perm_http=403"; echo "delete_perm=unknown"
+                else echo "perm_http=200"; echo "delete_perm=granted"; fi ;;
             *experiment.sh*)
                 [ "${FAKE_EXPERIMENT_SLOW:-0}" = 1 ] && sleep 30
                 [ "${FAKE_EXPERIMENT_FAIL:-0}" = 1 ] && { echo "experiment failed" >&2; exit 1; }
@@ -142,6 +157,22 @@ check "9 bundle hash mismatch refused (exit 4), nothing created" '[ $st -eq 4 ] 
 FAKE_NO_DELETE_PERM=1 run --price-per-hour 1.4; st=$?
 check "10 no tpu.nodes.delete: exit 1, no scp, deleted, nothing left" \
     '[ $st -eq 1 ] && [ "$(calls scp)" -eq 0 ] && [ "$(calls delete)" -ge 1 ] && [ ! -s "$WORK/state" ] && grep -q "lacks tpu.nodes.delete" "$WORK/out"'
+
+: > "$WORK/state"
+FAKE_DELETE_FAIL=1 FAKE_LIST_FAIL_AFTER_DELETE=1 FAKE_EXPERIMENT_FAIL=1 run --price-per-hour 1.4; st=$?
+check "11 delete and list both fail: exit 3, LEFTOVER?, no verified claim" \
+    '[ $st -eq 3 ] && [ -s "$WORK/state" ] && grep -q "LEFTOVER?: cannot list" "$WORK/out" && ! grep -q "verified" "$WORK/out"'
+
+: > "$WORK/state"
+rm -rf "$WORK/results"
+FAKE_PERM_UNKNOWN=1 run --price-per-hour 1.4; st=$?
+check "12 delete_perm=unknown once, then granted: retried, exit 0, nothing left" \
+    '[ $st -eq 0 ] && [ "$(grep -c "watchdog.sh --check" "$WORK/log")" -eq 2 ] && [ -f "$WORK/results/session.json" ] && [ ! -s "$WORK/state" ]'
+
+: > "$WORK/state"
+FAKE_PERM_UNKNOWN=99 run --price-per-hour 1.4; st=$?
+check "12 delete_perm=unknown throughout: 9 checks, exit 1, accurate cause, no scp, nothing left" \
+    '[ $st -eq 1 ] && [ "$(grep -c "watchdog.sh --check" "$WORK/log")" -eq 9 ] && [ "$(calls scp)" -eq 0 ] && [ ! -s "$WORK/state" ] && grep -q "cannot tell whether" "$WORK/out" && ! grep -q "lacks tpu.nodes.delete" "$WORK/out"'
 
 echo "test_run_session: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
