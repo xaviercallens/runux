@@ -44,6 +44,19 @@
 //! complete, with `Missing` and the bitmap of request chunks it holds.
 //! Bitmaps are little-endian bit strings, chunk `i` in bit `i % 8` of byte
 //! `i / 8`. No authentication: local network only.
+//!
+//! # Resident model mode
+//!
+//! Four more kinds, the messages above unchanged: `LoadModel` makes a model
+//! of `L` int8 matrices `K x K` resident on the server, generated there from
+//! a seed ([`model_weights`]; nothing is uploaded), answered by `ModelReady`
+//! with the model's digest. `ChainRequest` carries one input `x` (`M x K`
+//! int8; header `m` = `M`, `k` = `K`, `n` = model id) in chunks, with the
+//! same bursts, `Missing`, `Poll` and repairs as `Request`; the server runs
+//! the whole chain `x <- requant(x * W_l)` over the `L` layers and answers
+//! with one `ChainResult` chunk: the digest of the final matrix, its first
+//! row and the server's timings ([`ChainOutcome`]). Unknown model, wrong
+//! `K` or a refused shape: `Refused`. docs/G4_OFFLOAD.md, "Resident model".
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -90,8 +103,19 @@ pub enum Kind {
     Poll = 5,
     /// Server to client. Data: bitmap of the request chunks held.
     Missing = 6,
-    /// Server to client: the shape is refused.
+    /// Server to client: the shape (or, for the resident mode, the model or
+    /// its parameters) is refused.
     Refused = 7,
+    /// Resident mode, client to server: make a model resident (see
+    /// [`ModelSpec`]); answered by `ModelReady` or `Refused`.
+    LoadModel = 8,
+    /// Server to client. Data: [`ModelReady`].
+    ModelReady = 9,
+    /// Resident mode: a chunk of the input of a chain (`m x k` `i8`); the
+    /// header's `n` is the model id. Answered like `Request`.
+    ChainRequest = 10,
+    /// A chunk of the result of a chain ([`ChainOutcome`], one chunk).
+    ChainResult = 11,
 }
 
 impl Kind {
@@ -104,6 +128,10 @@ impl Kind {
             5 => Kind::Poll,
             6 => Kind::Missing,
             7 => Kind::Refused,
+            8 => Kind::LoadModel,
+            9 => Kind::ModelReady,
+            10 => Kind::ChainRequest,
+            11 => Kind::ChainResult,
             _ => return None,
         })
     }
@@ -309,7 +337,11 @@ impl Assembly {
 /// of output. A product `x * y` with `|x|, |y| <= 128` is at most `2^14` in
 /// magnitude, so it is exact in `i16` (one SSE2 `pmullw` per 8 lanes) and only
 /// the sums need `i32`.
-fn server_rows(a_rows: &[i8], bt: &[i16], c_rows: &mut [i32], k: usize, n: usize) {
+///
+/// Generic over the element type of `bt`: `i16` for the products of G4
+/// (`b` widened once), `i8` for the resident weights of the chains, widened
+/// in the loop so a model of `L x K x K` bytes is not held twice.
+fn server_rows<T: Copy + Into<i16>>(a_rows: &[i8], bt: &[T], c_rows: &mut [i32], k: usize, n: usize) {
     c_rows.fill(0);
     let mut c_blocks = c_rows.chunks_mut(4 * n);
     let mut a_blocks = a_rows.chunks(4 * k);
@@ -323,7 +355,7 @@ fn server_rows(a_rows: &[i8], bt: &[i16], c_rows: &mut [i32], k: usize, n: usize
                 let (x0, x1, x2, x3) = (i16::from(a0[p]), i16::from(a1[p]), i16::from(a2[p]), i16::from(a3[p]));
                 let brow = &bt[p * n..(p + 1) * n];
                 for j in 0..n {
-                    let y = brow[j];
+                    let y: i16 = brow[j].into();
                     c0[j] += i32::from(x0 * y);
                     c1[j] += i32::from(x1 * y);
                     c2[j] += i32::from(x2 * y);
@@ -337,7 +369,7 @@ fn server_rows(a_rows: &[i8], bt: &[i16], c_rows: &mut [i32], k: usize, n: usize
             for (p, &x) in arow.iter().enumerate() {
                 let x = i16::from(x);
                 for (acc, &y) in row.iter_mut().zip(&bt[p * n..(p + 1) * n]) {
-                    *acc += i32::from(x * y);
+                    *acc += i32::from(x * y.into());
                 }
             }
         }
@@ -367,15 +399,21 @@ pub fn server_matmul_threads(a: &[i8], b: &[i8], shape: Shape, max_threads: usiz
             bt[p * n + j] = i16::from(b[j * k + p]);
         }
     }
+    product_threads(a, &bt, shape, max_threads)
+}
+
+/// `c = a * bt` (`a` is `m x k`, `bt` is `k x n`), the rows of `c` split into
+/// contiguous blocks, one per thread (see [`threads_for`]).
+fn product_threads<T: Copy + Into<i16> + Sync>(a: &[i8], bt: &[T], shape: Shape, max_threads: usize) -> Vec<i32> {
+    let Shape { m, k, n } = shape;
     let mut c = vec![0i32; m * n];
     let threads = threads_for(shape, max_threads);
     if threads == 1 {
-        server_rows(a, &bt, &mut c, k, n);
+        server_rows(a, bt, &mut c, k, n);
         return c;
     }
     let rows = m.div_ceil(threads);
     std::thread::scope(|s| {
-        let bt = &bt;
         let mut blocks = c.chunks_mut(rows * n).zip(a.chunks(rows * k));
         let first = blocks.next();
         for (c_rows, a_rows) in blocks {
@@ -418,18 +456,35 @@ pub fn digest(words: &[i32]) -> u64 {
     h
 }
 
+/// What a request asks for: a product (`Request`, G4) or a chain on a
+/// resident model (`ChainRequest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Op {
+    Matmul,
+    Chain,
+}
+
+impl Op {
+    fn result_kind(self) -> Kind {
+        match self {
+            Op::Matmul => Kind::Result,
+            Op::Chain => Kind::ChainResult,
+        }
+    }
+}
+
 enum Entry {
-    Partial(Shape, Assembly),
+    Partial(Shape, Assembly, Op),
     /// The result, the result chunks sent so far, and the number of chunks
     /// the client held when last answered, with the time of that answer.
-    Done(Shape, Vec<u8>, Bitmap, (usize, Instant)),
+    Done(Shape, Vec<u8>, Bitmap, (usize, Instant), Op),
 }
 
 impl Entry {
     fn bytes(&self) -> usize {
         match self {
-            Entry::Partial(_, asm) => asm.bytes.len(),
-            Entry::Done(_, c, _, _) => c.len(),
+            Entry::Partial(_, asm, _) => asm.bytes.len(),
+            Entry::Done(_, c, _, _, _) => c.len(),
         }
     }
 }
@@ -449,6 +504,10 @@ pub struct ServerStats {
     /// Polls not answered: a repeat of the last one answered (see
     /// [`REPEAT_GAP`]).
     pub repeats: u64,
+    /// `LoadModel` accepted (a repeat of a resident model's is counted too)
+    /// and chains computed.
+    pub loads: u64,
+    pub chains: u64,
 }
 
 /// One product computed by the server: its shape, the threads used and the
@@ -471,6 +530,12 @@ pub struct Server {
     pub stats: ServerStats,
     /// Products computed since the owner last emptied this list.
     pub computed: Vec<Computed>,
+    /// Resident models, oldest first, at most [`MODEL_SLOTS`].
+    models: Vec<Model>,
+    /// Models made resident and chains computed since the owner last emptied
+    /// these lists.
+    pub loaded: Vec<Loaded>,
+    pub chained: Vec<Chained>,
 }
 
 impl Default for Server {
@@ -492,6 +557,9 @@ impl Server {
             threads: threads.max(1),
             stats: ServerStats::default(),
             computed: Vec::new(),
+            models: Vec::new(),
+            loaded: Vec::new(),
+            chained: Vec::new(),
         }
     }
 
@@ -533,9 +601,9 @@ impl Server {
     }
 
     /// The next burst of result chunks for a client holding `held`.
-    fn result_burst(&mut self, h: &Header, c: &[u8], held: &Bitmap, sent: &mut Bitmap) -> Vec<Vec<u8>> {
+    fn result_burst(&mut self, h: &Header, op: Op, c: &[u8], held: &Bitmap, sent: &mut Bitmap) -> Vec<Vec<u8>> {
         let next = held.missing(h.window.into());
-        let out = chunk_datagrams(Kind::Result, h.id, h.shape, c, &next, h.window);
+        let out = chunk_datagrams(op.result_kind(), h.id, h.shape, c, &next, h.window);
         self.stats.result_chunks_sent += out.len() as u64;
         for i in next {
             if !sent.insert(i) {
@@ -559,11 +627,27 @@ impl Server {
                 self.stats.hellos += 1;
                 vec![reply(Kind::Welcome, data)]
             }
-            Kind::Request => {
-                if !h.shape.valid() {
+            Kind::LoadModel => match ModelSpec::decode(&h, data) {
+                Some(spec) => {
+                    self.stats.loads += 1;
+                    let ready = self.load(spec);
+                    vec![reply(Kind::ModelReady, &ready.encode())]
+                }
+                None => {
+                    self.stats.refused += 1;
+                    vec![reply(Kind::Refused, &[])]
+                }
+            },
+            Kind::Request | Kind::ChainRequest => {
+                let op = if h.kind == Kind::Request { Op::Matmul } else { Op::Chain };
+                let len = match op {
+                    Op::Matmul => h.shape.valid().then(|| h.shape.request_bytes()),
+                    Op::Chain => self.chain_input_bytes(h.shape),
+                };
+                let Some(len) = len else {
                     self.stats.refused += 1;
                     return vec![reply(Kind::Refused, &[])];
-                }
+                };
                 // A known entry is taken out and put back under the key that
                 // `order` still holds; a new one becomes the newest.
                 let known = self.entries.remove(&key);
@@ -573,25 +657,28 @@ impl Server {
                         self.bytes -= e.bytes();
                         e
                     }
-                    None => Entry::Partial(h.shape, Assembly::new(h.shape.request_bytes())),
+                    None => Entry::Partial(h.shape, Assembly::new(len), op),
                 };
                 let mut out = Vec::new();
                 let entry = match entry {
-                    Entry::Partial(shape, mut asm) if shape == h.shape => {
+                    Entry::Partial(shape, mut asm, e_op) if shape == h.shape && e_op == op => {
                         if !asm.put(h.index.into(), h.count.into(), data) {
                             self.stats.ignored += 1;
                         }
                         if asm.complete() {
-                            let c = self.compute(shape, &asm.bytes);
+                            let c = match op {
+                                Op::Matmul => self.compute(shape, &asm.bytes),
+                                Op::Chain => self.compute_chain(shape, &asm.bytes),
+                            };
                             let mut sent = Bitmap::new(chunks(c.len()));
-                            out = self.result_burst(&h, &c, &Bitmap::new(sent.len()), &mut sent);
-                            Entry::Done(shape, c, sent, (0, Instant::now()))
+                            out = self.result_burst(&h, op, &c, &Bitmap::new(sent.len()), &mut sent);
+                            Entry::Done(shape, c, sent, (0, Instant::now()), op)
                         } else {
                             if h.ack() {
                                 self.stats.missing_sent += 1;
                                 out = vec![reply(Kind::Missing, asm.held.as_bytes())];
                             }
-                            Entry::Partial(shape, asm)
+                            Entry::Partial(shape, asm, op)
                         }
                     }
                     // A late copy of a chunk of a finished request, or a
@@ -609,24 +696,24 @@ impl Server {
             Kind::Poll => {
                 self.stats.polls += 1;
                 match self.entries.remove(&key) {
-                    Some(Entry::Done(shape, c, mut sent, (count, at))) if shape == h.shape => {
+                    Some(Entry::Done(shape, c, mut sent, (count, at), op)) if shape == h.shape => {
                         let held = Bitmap::from_bytes(data, sent.len());
                         // Polls the client sent while the product was being
                         // computed arrive together, all holding as much as the
                         // first: answer one, not each with the same burst.
                         if held.count() == count && at.elapsed() < REPEAT_GAP {
                             self.stats.repeats += 1;
-                            self.entries.insert(key, Entry::Done(shape, c, sent, (count, at)));
+                            self.entries.insert(key, Entry::Done(shape, c, sent, (count, at), op));
                             return Vec::new();
                         }
-                        let out = self.result_burst(&h, &c, &held, &mut sent);
-                        self.entries.insert(key, Entry::Done(shape, c, sent, (held.count(), Instant::now())));
+                        let out = self.result_burst(&h, op, &c, &held, &mut sent);
+                        self.entries.insert(key, Entry::Done(shape, c, sent, (held.count(), Instant::now()), op));
                         out
                     }
                     other => {
                         self.stats.missing_sent += 1;
                         let out = match &other {
-                            Some(Entry::Partial(shape, asm)) if *shape == h.shape => {
+                            Some(Entry::Partial(shape, asm, _)) if *shape == h.shape => {
                                 vec![reply(Kind::Missing, asm.held.as_bytes())]
                             }
                             _ => vec![reply(Kind::Missing, &[])],
@@ -779,17 +866,26 @@ impl Client<'_> {
     /// `c = a * b^T` computed by the server (`a` is `m x k`, `b` is `n x k`).
     pub fn matmul(&mut self, a: &[i8], b: &[i8], shape: Shape) -> io::Result<(Vec<i32>, ClientStats)> {
         assert!(a.len() == shape.m * shape.k && b.len() == shape.n * shape.k);
-        let window = u16::try_from(self.window).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "window"))?;
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1);
         let mut request = i8s_to_bytes(a);
         request.extend(i8s_to_bytes(b));
+        let (c, stats) = self.exchange(Kind::Request, shape, &request, shape.result_bytes())?;
+        Ok((bytes_to_i32s(&c), stats))
+    }
+
+    /// One request (`kind` chunks of `request`) and its result
+    /// (`result_len` bytes of the matching result kind), with the bursts,
+    /// polls and repairs described at the top of this file.
+    fn exchange(&mut self, kind: Kind, shape: Shape, request: &[u8], result_len: usize) -> io::Result<(Vec<u8>, ClientStats)> {
+        let window = u16::try_from(self.window).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "window"))?;
+        let result_kind = if kind == Kind::ChainRequest { Kind::ChainResult } else { Kind::Result };
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
         let req_count = chunks(request.len());
         let mut stats = ClientStats::default();
         let mut sent_upto = 0;
         let first = self.request_burst(&Bitmap::new(req_count), &mut sent_upto, &mut stats);
-        self.send(chunk_datagrams(Kind::Request, id, shape, &request, &first, window), &mut stats)?;
-        let mut result = Assembly::new(shape.result_bytes());
+        self.send(chunk_datagrams(kind, id, shape, request, &first, window), &mut stats)?;
+        let mut result = Assembly::new(result_len);
         let poll = |held: &Bitmap| Header { window, ..Header::new(Kind::Poll, id, shape) }.encode(held.as_bytes());
         // Answer a burst only if it brought something: a `Missing` holding
         // more than the last one acted on (or answering a poll sent after a
@@ -811,13 +907,13 @@ impl Client<'_> {
                         continue;
                     }
                     match h.kind {
-                        Kind::Result => {
+                        k if k == result_kind => {
                             let before = result.held.count();
                             if !result.put(h.index.into(), h.count.into(), data) || result.held.count() == before {
                                 stats.stale += 1;
                             }
                             if result.complete() {
-                                return Ok((bytes_to_i32s(&result.bytes), stats));
+                                return Ok((result.bytes, stats));
                             }
                             if h.ack() && result.held.count() > polled_at {
                                 polled_at = result.held.count();
@@ -832,7 +928,7 @@ impl Client<'_> {
                             }
                             (missing_acted, timed_out) = (held.count(), false);
                             let next = self.request_burst(&held, &mut sent_upto, &mut stats);
-                            self.send(chunk_datagrams(Kind::Request, id, shape, &request, &next, window), &mut stats)?;
+                            self.send(chunk_datagrams(kind, id, shape, request, &next, window), &mut stats)?;
                         }
                         Kind::Refused => {
                             return Err(io::Error::new(io::ErrorKind::InvalidInput, "shape refused by the server"));
@@ -889,6 +985,435 @@ pub fn bench_inputs(seed: u64, shape: Shape) -> (Vec<i8>, Vec<i8>) {
     let a = rng.i8s(shape.m * shape.k);
     let b = rng.i8s(shape.n * shape.k);
     (a, b)
+}
+
+// ---- Resident model mode ----------------------------------------------------
+//
+// The server keeps `L` int8 weight matrices `W_0 .. W_{L-1}` (`K x K`)
+// resident and runs a whole chain on one input `x_0` (`M x K` int8) per
+// request: for each layer `acc = x_l * W_l` (`i32`, exact), then
+// `x_{l+1} = requant(acc, shift)`. Only the input travels to the server; a
+// digest of `x_L`, its first row (at most [`FIRST_ROW_MAX`] bytes) and the
+// server's timings come back. The weights are NOT sent: both sides generate
+// them from the model's seed ([`model_weights`]), which stands for "load a
+// model from storage". docs/G4_OFFLOAD.md, "Resident model", has the layout.
+
+/// Largest `K` of a resident model: `|acc| <= 8192 * 2^14 = 2^27`.
+pub const MAX_CHAIN_K: usize = 8192;
+/// Most layers of a resident model.
+pub const MAX_LAYERS: usize = 64;
+/// Largest `L * K * K` (bytes of weights) of one resident model.
+pub const MAX_MODEL_BYTES: usize = 1 << 31;
+/// Largest `M` of a chain, and largest `M * K` (bytes of one input: at most
+/// 2997 chunks, a bitmap of 375 bytes).
+pub const MAX_CHAIN_M: usize = 4096;
+pub const MAX_CHAIN_INPUT: usize = 1 << 22;
+/// Models a server keeps resident; loading one more drops the oldest.
+pub const MODEL_SLOTS: usize = 2;
+/// Bytes of the final matrix's first row sent back at most.
+pub const FIRST_ROW_MAX: usize = 1024;
+/// Bytes of a [`ChainOutcome`] before the first row.
+pub const CHAIN_FIXED: usize = 40;
+/// The increment of [`SplitMix64`]'s state.
+pub const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Round to nearest (ties towards +infinity) after an arithmetic shift right
+/// by `shift` (`1..=30`), then saturate to `i8`:
+/// `clamp((acc + 2^(shift-1)) >> shift, -128, 127)`. No overflow: `|acc| <=
+/// 2^27` and `2^27 + 2^29 < 2^31`.
+pub fn requant(acc: i32, shift: u32) -> i8 {
+    ((acc + (1 << (shift - 1))) >> shift).clamp(-128, 127) as i8
+}
+
+/// The default shift for `K`: `(13 + ceil(log2 K)) / 2`, about
+/// `log2(74 * sqrt(K))`, so a layer neither blows up nor shrinks its input
+/// much (74 is the standard deviation of a uniform int8).
+pub fn default_shift(k: usize) -> u32 {
+    (13 + k.max(1).next_power_of_two().trailing_zeros()) / 2
+}
+
+/// `len` int8 values from the SplitMix64 stream of `seed` starting at its
+/// `start`-th output: value `e` is the top byte of output `start + e`, whose
+/// state is `seed + (start + e + 1) * GAMMA` (mod 2^64).
+pub fn splitmix_i8s_at(seed: u64, start: u64, len: usize) -> Vec<i8> {
+    SplitMix64(seed.wrapping_add(start.wrapping_mul(GAMMA))).i8s(len)
+}
+
+/// The weights of a model, `layers` matrices `K x K` row-major one after the
+/// other (`W_l[p][j]` at `l*K*K + p*K + j`): the first `L*K*K` outputs of
+/// SplitMix64(`seed`), top byte of each. Generated in `threads` blocks
+/// (on the calling thread alone when `threads` is 1).
+pub fn model_weights(seed: u64, layers: usize, k: usize, threads: usize) -> Vec<i8> {
+    let len = layers * k * k;
+    let threads = threads.clamp(1, 64).min(len.div_ceil(1 << 20)).max(1);
+    if threads == 1 {
+        // No thread is started: the guest calls this too, and RunuX
+        // processes have one thread.
+        return SplitMix64(seed).i8s(len);
+    }
+    let block = len.div_ceil(threads);
+    let mut w = vec![0i8; len];
+    std::thread::scope(|s| {
+        for (b, out) in w.chunks_mut(block).enumerate() {
+            s.spawn(move || out.copy_from_slice(&splitmix_i8s_at(seed, (b * block) as u64, out.len())));
+        }
+    });
+    w
+}
+
+/// The input of chain number `index` of a run with input seed `seed`: the
+/// first `M*K` outputs of SplitMix64(`seed + index`), top byte of each.
+pub fn chain_input(seed: u64, index: u64, m: usize, k: usize) -> Vec<i8> {
+    SplitMix64(seed.wrapping_add(index)).i8s(m * k)
+}
+
+/// FNV-1a, 64 bits, over `bytes`.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3);
+    }
+    h
+}
+
+/// The digest of a matrix of `bytes` with rows of `cols` bytes: FNV-1a of
+/// each row, then FNV-1a of those row hashes as 8 little-endian bytes each.
+/// (Two levels, so a server can hash the rows in parallel.)
+pub fn rows_digest(bytes: &[u8], cols: usize) -> u64 {
+    let hashes: Vec<u8> = bytes.chunks(cols.max(1)).flat_map(|r| fnv1a(r).to_le_bytes()).collect();
+    fnv1a(&hashes)
+}
+
+/// The digest of a model: [`rows_digest`] of the `L x K` matrix of column
+/// sums `sum_p W_l[p][j]`, each an `i32` little-endian (rows of `4K` bytes).
+pub fn model_digest(weights: &[i8], layers: usize, k: usize) -> u64 {
+    let mut sums = Vec::with_capacity(layers * k * 4);
+    for w in weights.chunks(k * k).take(layers) {
+        let mut col = vec![0i32; k];
+        for row in w.chunks(k) {
+            for (c, &x) in col.iter_mut().zip(row) {
+                *c += i32::from(x);
+            }
+        }
+        sums.extend(col.iter().flat_map(|c| c.to_le_bytes()));
+    }
+    rows_digest(&sums, 4 * k)
+}
+
+/// The server's chain: each layer with the threaded product of G4
+/// (`W_l` is already `k x n`), then [`requant`].
+pub fn chain_threads(weights: &[i8], layers: usize, k: usize, x: &[i8], m: usize, shift: u32, threads: usize) -> Vec<i8> {
+    assert!(weights.len() >= layers * k * k && x.len() == m * k && k <= MAX_CHAIN_K);
+    let mut x = x.to_vec();
+    for w in weights.chunks(k * k).take(layers) {
+        let acc = product_threads(&x, w, Shape { m, k, n: k }, threads);
+        x = acc.iter().map(|&a| requant(a, shift)).collect();
+    }
+    x
+}
+
+/// The same chain written independently: the weights generated one layer at
+/// a time from one SplitMix64 stream, transposed, multiplied by
+/// `kcore::int8::matmul_i8` (the code RunuX runs), rounded in `i64`. The
+/// guest uses it to check small chains itself.
+pub fn chain_reference(seed: u64, layers: usize, k: usize, shift: u32, x: &[i8], m: usize) -> Vec<i8> {
+    let mut rng = SplitMix64(seed);
+    let mut x = x.to_vec();
+    let half = 1i64 << (shift - 1);
+    for _ in 0..layers {
+        let w = rng.i8s(k * k);
+        let mut wt = vec![0i8; k * k];
+        for p in 0..k {
+            for j in 0..k {
+                wt[j * k + p] = w[p * k + j];
+            }
+        }
+        let acc = reference(&x, &wt, Shape { m, k, n: k });
+        x = acc.iter().map(|&a| ((i64::from(a) + half) >> shift).clamp(-128, 127) as i8).collect();
+    }
+    x
+}
+
+/// A model to make resident. On the wire (`LoadModel`): the header's shape is
+/// (`m` = layers, `k`, `n` = id), the data `seed` (u64), `shift` (u32),
+/// `warm_m` (u32: an `M` the server may prepare for, 0 for none), all
+/// little-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelSpec {
+    pub id: u16,
+    pub layers: usize,
+    pub k: usize,
+    pub seed: u64,
+    pub shift: u32,
+    pub warm_m: usize,
+}
+
+impl ModelSpec {
+    pub fn valid(&self) -> bool {
+        (1..=MAX_LAYERS).contains(&self.layers)
+            && (1..=MAX_CHAIN_K).contains(&self.k)
+            && self.layers * self.k * self.k <= MAX_MODEL_BYTES
+            && (1..=30).contains(&self.shift)
+            && self.warm_m <= MAX_CHAIN_M
+    }
+    /// The same weights and shift (`warm_m` aside).
+    pub fn same_model(&self, o: &ModelSpec) -> bool {
+        (self.id, self.layers, self.k, self.seed, self.shift) == (o.id, o.layers, o.k, o.seed, o.shift)
+    }
+    pub fn shape(&self) -> Shape {
+        Shape { m: self.layers, k: self.k, n: self.id.into() }
+    }
+    pub fn data(&self) -> Vec<u8> {
+        let mut d = self.seed.to_le_bytes().to_vec();
+        d.extend_from_slice(&self.shift.to_le_bytes());
+        d.extend_from_slice(&(self.warm_m as u32).to_le_bytes());
+        d
+    }
+    pub fn datagram(&self, id: u32) -> Vec<u8> {
+        Header::new(Kind::LoadModel, id, self.shape()).encode(&self.data())
+    }
+    /// The spec of a `LoadModel` datagram, `None` if malformed or invalid.
+    pub fn decode(h: &Header, data: &[u8]) -> Option<ModelSpec> {
+        let d: &[u8; 16] = data.try_into().ok()?;
+        let spec = ModelSpec {
+            id: u16::try_from(h.shape.n).ok()?,
+            layers: h.shape.m,
+            k: h.shape.k,
+            seed: u64::from_le_bytes(d[0..8].try_into().ok()?),
+            shift: u32::from_le_bytes(d[8..12].try_into().ok()?),
+            warm_m: u32::from_le_bytes(d[12..16].try_into().ok()?) as usize,
+        };
+        spec.valid().then_some(spec)
+    }
+}
+
+/// The answer to `LoadModel`: the model digest ([`model_digest`]), the time
+/// the server took to make it resident (generation, upload, warm-up), then
+/// the 16 data bytes of the request, echoed. 32 bytes, little-endian.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModelReady {
+    pub digest: u64,
+    pub load_us: u64,
+    pub spec: ModelSpec,
+}
+
+impl ModelReady {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut d = self.digest.to_le_bytes().to_vec();
+        d.extend_from_slice(&self.load_us.to_le_bytes());
+        d.extend(self.spec.data());
+        d
+    }
+    pub fn decode(h: &Header, data: &[u8]) -> Option<ModelReady> {
+        if data.len() != 32 {
+            return None;
+        }
+        Some(ModelReady {
+            digest: u64::from_le_bytes(data[0..8].try_into().ok()?),
+            load_us: u64::from_le_bytes(data[8..16].try_into().ok()?),
+            spec: ModelSpec::decode(h, &data[16..])?,
+        })
+    }
+}
+
+/// The result of a chain: digest of `x_L` ([`rows_digest`], rows of `K`
+/// bytes), the server's compute time (the `L` layers, input already in
+/// place, until the result is ready), its total time (complete request to
+/// encoded result, as the `computed` line of G4), the model digest, `L`, the
+/// length of the first row sent, and that many bytes of `x_L`'s first row.
+/// Little-endian: u64 x 4, u32 x 2, then the row ([`CHAIN_FIXED`] + row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainOutcome {
+    pub digest: u64,
+    pub compute_us: u64,
+    pub total_us: u64,
+    pub model_digest: u64,
+    pub layers: u32,
+    pub first_row: Vec<i8>,
+}
+
+impl ChainOutcome {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut d = Vec::with_capacity(CHAIN_FIXED + self.first_row.len());
+        for v in [self.digest, self.compute_us, self.total_us, self.model_digest] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&self.layers.to_le_bytes());
+        d.extend_from_slice(&(self.first_row.len() as u32).to_le_bytes());
+        d.extend(i8s_to_bytes(&self.first_row));
+        d
+    }
+    pub fn decode(data: &[u8]) -> Option<ChainOutcome> {
+        let u64_at = |i: usize| data.get(i..i + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
+        let u32_at = |i: usize| data.get(i..i + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+        let len = u32_at(36)? as usize;
+        let row = data.get(CHAIN_FIXED..)?;
+        if row.len() != len {
+            return None;
+        }
+        Some(ChainOutcome {
+            digest: u64_at(0)?,
+            compute_us: u64_at(8)?,
+            total_us: u64_at(16)?,
+            model_digest: u64_at(24)?,
+            layers: u32_at(32)?,
+            first_row: row.iter().map(|&b| b as i8).collect(),
+        })
+    }
+    /// Bytes of the outcome of a chain with rows of `k` bytes.
+    pub fn len_for(k: usize) -> usize {
+        CHAIN_FIXED + k.min(FIRST_ROW_MAX)
+    }
+}
+
+/// A resident model of the CPU server.
+struct Model {
+    ready: ModelReady,
+    weights: Vec<i8>,
+}
+
+/// A model made resident, for the server's log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    pub ready: ModelReady,
+    /// False when the model was already resident (a repeated `LoadModel`).
+    pub fresh: bool,
+}
+
+/// A chain computed, for the server's log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chained {
+    pub model: u16,
+    pub m: usize,
+    pub k: usize,
+    pub layers: usize,
+    pub threads: usize,
+    pub compute: Duration,
+    pub total: Duration,
+    pub digest: u64,
+}
+
+impl Server {
+    /// Make `spec` resident, or find it resident already (idempotent: a
+    /// repeated `LoadModel` does not regenerate). Another model of the same
+    /// id is replaced; past [`MODEL_SLOTS`] the oldest is dropped.
+    fn load(&mut self, spec: ModelSpec) -> ModelReady {
+        if let Some(m) = self.models.iter().find(|m| m.ready.spec.same_model(&spec)) {
+            let ready = m.ready;
+            self.loaded.push(Loaded { ready, fresh: false });
+            return ready;
+        }
+        self.models.retain(|m| m.ready.spec.id != spec.id);
+        while self.models.len() >= MODEL_SLOTS {
+            self.models.remove(0);
+        }
+        let start = Instant::now();
+        let weights = model_weights(spec.seed, spec.layers, spec.k, self.threads);
+        let digest = model_digest(&weights, spec.layers, spec.k);
+        let ready = ModelReady { digest, load_us: start.elapsed().as_micros() as u64, spec };
+        self.models.push(Model { ready, weights });
+        self.loaded.push(Loaded { ready, fresh: true });
+        ready
+    }
+
+    /// Bytes of the input of a chain of `shape` (`m`, `k`, `n` = model id),
+    /// `None` if no such model is resident or the shape is refused.
+    fn chain_input_bytes(&self, shape: Shape) -> Option<usize> {
+        let m = self.models.iter().find(|m| usize::from(m.ready.spec.id) == shape.n)?;
+        (m.ready.spec.k == shape.k && (1..=MAX_CHAIN_M).contains(&shape.m) && shape.m * shape.k <= MAX_CHAIN_INPUT)
+            .then_some(shape.m * shape.k)
+    }
+
+    /// The encoded [`ChainOutcome`] of a complete chain request (checked by
+    /// `chain_input_bytes` in the same `handle` call).
+    fn compute_chain(&mut self, shape: Shape, request: &[u8]) -> Vec<u8> {
+        let start = Instant::now();
+        let model = self.models.iter().find(|m| usize::from(m.ready.spec.id) == shape.n).expect("model checked");
+        let spec = model.ready.spec;
+        let x: Vec<i8> = request.iter().map(|&b| b as i8).collect();
+        let t = Instant::now();
+        let y = chain_threads(&model.weights, spec.layers, spec.k, &x, shape.m, spec.shift, self.threads);
+        let compute = t.elapsed();
+        let bytes = i8s_to_bytes(&y);
+        let mut out = ChainOutcome {
+            digest: rows_digest(&bytes, spec.k),
+            compute_us: compute.as_micros() as u64,
+            total_us: 0,
+            model_digest: model.ready.digest,
+            layers: spec.layers as u32,
+            first_row: y[..spec.k.min(FIRST_ROW_MAX)].to_vec(),
+        };
+        out.total_us = start.elapsed().as_micros() as u64;
+        self.stats.chains += 1;
+        self.chained.push(Chained {
+            model: spec.id,
+            m: shape.m,
+            k: spec.k,
+            layers: spec.layers,
+            threads: threads_for(Shape { m: shape.m, k: spec.k, n: spec.k }, self.threads),
+            compute,
+            total: start.elapsed(),
+            digest: out.digest,
+        });
+        out.encode()
+    }
+}
+
+/// How often a client resends an unanswered `LoadModel`: the server may be
+/// generating (and, on an accelerator, uploading and compiling) a large
+/// model, during which it answers nothing.
+pub const LOAD_RESEND: Duration = Duration::from_millis(500);
+
+impl Client<'_> {
+    /// Make `spec` resident on the server; returns the server's answer and
+    /// the round trip. Resends every [`LOAD_RESEND`] until `max_wait`.
+    pub fn load_model(&mut self, spec: &ModelSpec, max_wait: Duration) -> io::Result<(ModelReady, Duration)> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let datagram = spec.datagram(id);
+        let start = Instant::now();
+        let mut sent_at = start;
+        self.socket.send_to(&datagram, self.server)?;
+        let mut buf = [0u8; 2048];
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((len, from)) => {
+                    let Some((h, data)) = Header::decode(&buf[..len]) else { continue };
+                    if from != self.server || h.id != id {
+                        continue;
+                    }
+                    match h.kind {
+                        Kind::ModelReady => match ModelReady::decode(&h, data) {
+                            Some(r) if r.spec == *spec => return Ok((r, start.elapsed())),
+                            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "ModelReady does not echo the model")),
+                        },
+                        Kind::Refused => return Err(io::Error::new(io::ErrorKind::InvalidInput, "model refused by the server")),
+                        _ => {}
+                    }
+                }
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                Err(e) => return Err(e),
+            }
+            if start.elapsed() >= max_wait {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer to LoadModel"));
+            }
+            if sent_at.elapsed() >= LOAD_RESEND {
+                sent_at = Instant::now();
+                self.socket.send_to(&datagram, self.server)?;
+            }
+        }
+    }
+
+    /// Run the resident model `model` on `x` (`m x k`): only `x` is sent,
+    /// the [`ChainOutcome`] comes back.
+    pub fn run_chain(&mut self, model: u16, x: &[i8], m: usize, k: usize) -> io::Result<(ChainOutcome, ClientStats)> {
+        assert_eq!(x.len(), m * k);
+        let shape = Shape { m, k, n: model.into() };
+        let (bytes, stats) = self.exchange(Kind::ChainRequest, shape, &i8s_to_bytes(x), ChainOutcome::len_for(k))?;
+        let out = ChainOutcome::decode(&bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed chain result"))?;
+        Ok((out, stats))
+    }
 }
 
 #[cfg(test)]
@@ -1174,8 +1699,14 @@ mod tests {
     fn server_keeps_one_entry_over_its_bytes() {
         let mut server = Server::new();
         let key = (addr(), 7);
-        let big = Entry::Done(Shape { m: 1, k: 1, n: 1 }, vec![0; SERVER_BYTES + 4], Bitmap::new(1), (0, Instant::now()));
-        server.remember((addr(), 6), Entry::Partial(Shape { m: 1, k: 1, n: 1 }, Assembly::new(2)), true);
+        let big = Entry::Done(
+            Shape { m: 1, k: 1, n: 1 },
+            vec![0; SERVER_BYTES + 4],
+            Bitmap::new(1),
+            (0, Instant::now()),
+            Op::Matmul,
+        );
+        server.remember((addr(), 6), Entry::Partial(Shape { m: 1, k: 1, n: 1 }, Assembly::new(2), Op::Matmul), true);
         server.remember(key, big, true);
         assert_eq!(server.order.len(), 1);
         assert!(server.entries.contains_key(&key));
@@ -1249,5 +1780,307 @@ mod tests {
     #[test]
     fn loopback_large_windowed_with_losses_is_exact() {
         loopback(16, 4, &[Shape::cube(MAX_DIM), Shape { m: 300, k: 77, n: 450 }], 10);
+    }
+    // ---- Resident model mode ----
+
+    /// Pinned values, asserted by tools/tpu_offload/test_resident.py too: the
+    /// Rust and Python generators, chains and digests agree bit for bit.
+    pub const KAT_MODEL_DIGEST: u64 = 0x1623_bc71_2021_a12f;
+    pub const KAT_CHAIN_DIGEST: u64 = 0x213a_1011_7ed0_75ad;
+
+    #[test]
+    fn resident_known_answers() {
+        // FNV-1a 64 of "a", the published test vector.
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b""), 0xCBF2_9CE4_8422_2325);
+        assert_eq!(rows_digest(b"ab", 1), fnv1a(&[fnv1a(b"a").to_le_bytes(), fnv1a(b"b").to_le_bytes()].concat()));
+        let w = model_weights(1, 2, 8, 1);
+        assert_eq!(&w[..8], &[-111, -66, -8, 113, 113, -61, -32, -123]);
+        assert_eq!(model_digest(&w, 2, 8), KAT_MODEL_DIGEST);
+        let x = chain_input(2, 0, 3, 8);
+        assert_eq!(default_shift(8), 8);
+        let y = chain_threads(&w, 2, 8, &x, 3, 8, 1);
+        assert_eq!(&y[..8], &[-44, 56, 2, -10, -47, 49, 47, -24]);
+        assert_eq!(rows_digest(&i8s_to_bytes(&y), 8), KAT_CHAIN_DIGEST);
+        assert_eq!(chain_reference(1, 2, 8, 8, &x, 3), y);
+    }
+
+    #[test]
+    fn requant_rounds_and_saturates() {
+        for shift in [1u32, 8, 13, 30] {
+            let h = 1i32 << (shift - 1);
+            assert_eq!(requant(0, shift), 0);
+            assert_eq!(requant(h, shift), 1, "a tie rounds up");
+            assert_eq!(requant(h - 1, shift), 0);
+            assert_eq!(requant(-h, shift), 0, "a negative tie rounds up too");
+            assert_eq!(requant(-h - 1, shift), -1);
+            assert_eq!(requant(1 << 27, shift), if shift >= 21 { ((1i64 << 27) + i64::from(h)) as i32 >> shift } else { 127 } as i8);
+            assert_eq!(requant(-(1 << 27), shift), if shift >= 21 { ((h - (1 << 27)) >> shift) as i8 } else { -128 });
+        }
+        assert_eq!(requant(127 << 8, 8), 127);
+        assert_eq!(requant(128 << 8, 8), 127);
+        assert_eq!(requant(-128 << 8, 8), -128);
+        assert_eq!(requant(-129 << 8, 8), -128);
+        assert_eq!([default_shift(1), default_shift(256), default_shift(512), default_shift(4096), default_shift(8192)], [6, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn weights_are_one_stream_whatever_the_threads() {
+        // 2 x 800 x 800 = 1.28 M values: two blocks of 1 MiB or more.
+        let want = SplitMix64(99).i8s(2 * 800 * 800);
+        for threads in [1, 2, 3, 7] {
+            assert_eq!(model_weights(99, 2, 800, threads), want, "threads={threads}");
+        }
+        assert_eq!(splitmix_i8s_at(99, 1000, 5), want[1000..1005]);
+        assert_eq!(chain_input(5, 3, 2, 4), SplitMix64(8).i8s(8));
+    }
+
+    #[test]
+    fn server_chain_equals_kcore_reference() {
+        let mut rng = SplitMix64(31);
+        let mut cases = vec![(3, 600, 5), (1, 1, 1), (2, 256, 8), (4, 97, 33)];
+        for _ in 0..6 {
+            cases.push((rng.dim(4), rng.dim(200), rng.dim(40)));
+        }
+        for (layers, k, m) in cases {
+            let seed = rng.next_u64();
+            let w = model_weights(seed, layers, k, 2);
+            let x = rng.i8s(m * k);
+            let shift = default_shift(k);
+            let want = chain_reference(seed, layers, k, shift, &x, m);
+            for threads in [1, 3, 8] {
+                assert_eq!(chain_threads(&w, layers, k, &x, m, shift, threads), want, "{layers}:{k}:{m} threads={threads}");
+            }
+        }
+    }
+
+    /// K = MAX_CHAIN_K with extreme values: sums of `2^27`, no overflow.
+    #[test]
+    fn chain_extremes_at_max_k() {
+        let k = MAX_CHAIN_K;
+        let w = vec![-128i8; k * k];
+        let x = vec![-128i8; 2 * k];
+        let acc = product_threads(&x, &w, Shape { m: 2, k, n: k }, 2);
+        assert!(acc.iter().all(|&a| a == 1 << 27));
+        assert_eq!(chain_threads(&w, 1, k, &x, 2, 20, 2), vec![127i8; 2 * k], "2^27 + 2^19 >> 20 = 128 saturates");
+        assert_eq!(chain_threads(&w, 1, k, &x, 2, 21, 4), vec![64i8; 2 * k]);
+    }
+
+    #[test]
+    fn model_spec_ready_and_outcome_round_trip() {
+        let spec = ModelSpec { id: 7, layers: 16, k: 8192, seed: 0xdead_beef_0123_4567, shift: 13, warm_m: 256 };
+        assert!(spec.valid());
+        let d = spec.datagram(42);
+        let (h, data) = Header::decode(&d).unwrap();
+        assert_eq!((h.kind, h.id, h.shape), (Kind::LoadModel, 42, Shape { m: 16, k: 8192, n: 7 }));
+        assert_eq!(data.len(), 16);
+        assert_eq!(ModelSpec::decode(&h, data), Some(spec));
+        assert_eq!(ModelSpec::decode(&h, &data[..15]), None);
+        for bad in [
+            ModelSpec { layers: 0, ..spec },
+            ModelSpec { layers: MAX_LAYERS + 1, k: 8, ..spec },
+            ModelSpec { k: MAX_CHAIN_K + 1, layers: 1, ..spec },
+            ModelSpec { layers: 33, ..spec },
+            ModelSpec { shift: 0, ..spec },
+            ModelSpec { shift: 31, ..spec },
+            ModelSpec { warm_m: MAX_CHAIN_M + 1, ..spec },
+        ] {
+            assert!(!bad.valid(), "{bad:?}");
+            let (h, data) = Header::decode(&bad.datagram(1)).map(|(h, d)| (h, d.to_vec())).unwrap();
+            assert_eq!(ModelSpec::decode(&h, &data), None);
+        }
+        assert!(spec.same_model(&ModelSpec { warm_m: 1, ..spec }));
+        assert!(!spec.same_model(&ModelSpec { seed: 1, ..spec }));
+        let ready = ModelReady { digest: 1, load_us: 2, spec };
+        assert_eq!(ModelReady::decode(&h, &ready.encode()), Some(ready));
+        assert_eq!(ModelReady::decode(&h, &ready.encode()[..31]), None);
+        let out = ChainOutcome { digest: 3, compute_us: 4, total_us: 5, model_digest: 6, layers: 7, first_row: vec![-1, 2, 127] };
+        let enc = out.encode();
+        assert_eq!(enc.len(), CHAIN_FIXED + 3);
+        assert_eq!(ChainOutcome::decode(&enc), Some(out));
+        assert_eq!(ChainOutcome::decode(&enc[..enc.len() - 1]), None);
+        assert_eq!(ChainOutcome::decode(&enc[..20]), None);
+        assert_eq!(ChainOutcome::len_for(8192), CHAIN_FIXED + FIRST_ROW_MAX);
+        assert!(HEADER + ChainOutcome::len_for(MAX_CHAIN_K) <= HEADER + CHUNK);
+        // The largest input's chunk count and bitmap fit the header and a datagram.
+        assert!(chunks(MAX_CHAIN_INPUT) <= usize::from(u16::MAX) && HEADER + chunks(MAX_CHAIN_INPUT).div_ceil(8) <= 1472);
+    }
+
+    fn load(server: &mut Server, spec: ModelSpec, id: u32) -> (Kind, Option<ModelReady>) {
+        let out = server.handle(addr(), &spec.datagram(id));
+        assert_eq!(out.len(), 1);
+        let (h, data) = Header::decode(&out[0]).unwrap();
+        (h.kind, ModelReady::decode(&h, data))
+    }
+
+    #[test]
+    fn server_loads_models_idempotently_and_evicts() {
+        let mut server = Server::with_threads(2);
+        let spec = ModelSpec { id: 1, layers: 2, k: 8, seed: 1, shift: 8, warm_m: 0 };
+        let (kind, ready) = load(&mut server, spec, 10);
+        assert_eq!(kind, Kind::ModelReady);
+        let ready = ready.unwrap();
+        assert_eq!(ready.digest, KAT_MODEL_DIGEST);
+        // A repeat (a retry, another warm_m): the same answer, no regeneration.
+        let (_, again) = load(&mut server, ModelSpec { warm_m: 3, ..spec }, 11);
+        assert_eq!(again.unwrap().digest, ready.digest);
+        assert_eq!(again.unwrap().load_us, ready.load_us);
+        assert_eq!(server.loaded.iter().map(|l| l.fresh).collect::<Vec<_>>(), [true, false]);
+        // Same id, another seed: replaced.
+        let (_, other) = load(&mut server, ModelSpec { seed: 2, ..spec }, 12);
+        assert_ne!(other.unwrap().digest, ready.digest);
+        assert_eq!(server.models.len(), 1);
+        // More models than slots: the oldest goes.
+        for id in 2..=(MODEL_SLOTS as u16 + 1) {
+            load(&mut server, ModelSpec { id, ..spec }, 20 + u32::from(id));
+        }
+        assert_eq!(server.models.len(), MODEL_SLOTS);
+        assert!(server.models.iter().all(|m| m.ready.spec.id != 1));
+        // Invalid parameters: refused.
+        assert_eq!(load(&mut server, ModelSpec { shift: 0, ..spec }, 30).0, Kind::Refused);
+        let short = Header::new(Kind::LoadModel, 31, spec.shape()).encode(&[0; 15]);
+        assert_eq!(Header::decode(&server.handle(addr(), &short)[0]).unwrap().0.kind, Kind::Refused);
+        assert_eq!(server.stats.refused, 2);
+        assert_eq!(server.stats.loads, 2 + MODEL_SLOTS as u64 + 1);
+    }
+
+    /// A chain driven through `Server::handle` in bursts, with lost input
+    /// chunks and a lost result: the outcome must equal the reference.
+    #[test]
+    fn server_chain_with_lost_chunks() {
+        let mut server = Server::with_threads(3);
+        let spec = ModelSpec { id: 5, layers: 3, k: 300, seed: 77, shift: default_shift(300), warm_m: 0 };
+        let ready = load(&mut server, spec, 1).1.unwrap();
+        let (m, k) = (20, 300);
+        let x = chain_input(9, 0, m, k);
+        let input = i8s_to_bytes(&x);
+        let count = chunks(input.len());
+        assert_eq!(count, 5);
+        let shape = Shape { m, k, n: 5 };
+        let w = 2u16;
+        let burst = chunk_datagrams(Kind::ChainRequest, 8, shape, &input, &[0, 1], w);
+        assert!(server.handle(addr(), &burst[0]).is_empty());
+        // Chunk 1 (flagged) arrives; chunk 0 is "lost" on the second try.
+        let answer = decode_all(&server.handle(addr(), &burst[1]));
+        assert_eq!(answer[0].0.kind, Kind::Missing);
+        assert_eq!(Bitmap::from_bytes(&answer[0].1, count).missing(0), vec![2, 3, 4]);
+        // A poll before the input is complete: Missing again.
+        let poll = |held: &Bitmap| Header { window: w, ..Header::new(Kind::Poll, 8, shape) }.encode(held.as_bytes());
+        let answer = decode_all(&server.handle(addr(), &poll(&Bitmap::new(1))));
+        assert_eq!(answer[0].0.kind, Kind::Missing);
+        let mut out = Vec::new();
+        for d in chunk_datagrams(Kind::ChainRequest, 8, shape, &input, &[2, 3, 4], w) {
+            out.extend(server.handle(addr(), &d));
+        }
+        let res = decode_all(&out);
+        assert_eq!(res.len(), 1);
+        assert_eq!((res[0].0.kind, res[0].0.count), (Kind::ChainResult, 1));
+        let got = ChainOutcome::decode(&res[0].1).unwrap();
+        let want = chain_reference(77, 3, k, spec.shift, &x, m);
+        assert_eq!(got.digest, rows_digest(&i8s_to_bytes(&want), k));
+        assert_eq!(got.first_row, want[..k]);
+        assert_eq!((got.model_digest, got.layers), (ready.digest, 3));
+        assert!(got.total_us >= got.compute_us);
+        // The result is lost: a poll gets it again, as a ChainResult.
+        let again = decode_all(&server.handle(addr(), &poll(&Bitmap::new(1))));
+        assert_eq!(again[0].0.kind, Kind::ChainResult);
+        assert_eq!(ChainOutcome::decode(&again[0].1).unwrap(), got);
+        assert_eq!(server.stats.chains, 1);
+        assert_eq!(server.chained.len(), 1);
+        assert_eq!(server.chained[0].digest, got.digest);
+        // A late copy does not recompute; the same id as a product is ignored.
+        assert!(server.handle(addr(), &burst[0]).is_empty());
+        let as_product = Header::new(Kind::Request, 8, Shape { m: 20, k: 300, n: 5 }).encode(&[0; 10]);
+        assert!(server.handle(addr(), &as_product).is_empty());
+        assert_eq!(server.stats.chains, 1);
+    }
+
+    #[test]
+    fn server_refuses_chains_without_their_model() {
+        let mut server = Server::new();
+        let refused = |server: &mut Server, shape: Shape| {
+            let d = Header::new(Kind::ChainRequest, 1, shape).encode(&[0]);
+            Header::decode(&server.handle(addr(), &d)[0]).unwrap().0.kind
+        };
+        assert_eq!(refused(&mut server, Shape { m: 1, k: 8, n: 1 }), Kind::Refused);
+        load(&mut server, ModelSpec { id: 1, layers: 1, k: 8, seed: 1, shift: 8, warm_m: 0 }, 2);
+        assert_eq!(refused(&mut server, Shape { m: 1, k: 9, n: 1 }), Kind::Refused, "wrong K");
+        assert_eq!(refused(&mut server, Shape { m: 0, k: 8, n: 1 }), Kind::Refused, "M = 0");
+        assert_eq!(refused(&mut server, Shape { m: MAX_CHAIN_M + 1, k: 8, n: 1 }), Kind::Refused);
+        assert_eq!(refused(&mut server, Shape { m: 1, k: 8, n: 2 }), Kind::Refused, "unknown model");
+        // One complete one-chunk chain: answered.
+        let d = Header::new(Kind::ChainRequest, 3, Shape { m: 1, k: 8, n: 1 }).encode(&[1; 8]);
+        assert_eq!(Header::decode(&server.handle(addr(), &d)[0]).unwrap().0.kind, Kind::ChainResult);
+        assert_eq!(server.stats.refused, 5);
+    }
+
+    /// Load and chains over real UDP with losses both ways (the `LoadModel`
+    /// itself is resent), mixed with ordinary products: all exact.
+    #[test]
+    fn loopback_resident_with_losses_is_exact() {
+        let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server_socket.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let thread = std::thread::spawn(move || {
+            // The first datagram received (the LoadModel) is lost.
+            let (mut din, mut dout) = (Dropper::new(5), Dropper::new(7));
+            din.seen = 4;
+            let mut server = Server::with_threads(2);
+            serve(&server_socket, &mut din, &mut dout, &mut server, |_, _, _| stop2.load(Ordering::Relaxed)).unwrap();
+            (server.stats, din.dropped, dout.dropped)
+        });
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let mut client = Client { socket: &socket, server: server_addr, max_polls: 400, next_id: 1, window: 8 };
+        let (layers, k, m) = (3, 256, 40);
+        let spec = ModelSpec { id: 9, layers, k, seed: 5, shift: default_shift(k), warm_m: m };
+        let (ready, _) = client.load_model(&spec, Duration::from_secs(20)).unwrap();
+        assert_eq!(ready.digest, model_digest(&model_weights(5, layers, k, 1), layers, k));
+        let mut rng = SplitMix64(4);
+        let mut total = ClientStats::default();
+        for index in 0..6 {
+            let x = chain_input(17, index, m, k);
+            let (out, stats) = client.run_chain(9, &x, m, k).unwrap();
+            total.add(stats);
+            let want = chain_reference(5, layers, k, spec.shift, &x, m);
+            assert_eq!(out.digest, rows_digest(&i8s_to_bytes(&want), k), "chain {index}");
+            assert_eq!(out.first_row, want[..k]);
+            let shape = Shape { m: rng.dim(SMALL_DIM), k: rng.dim(SMALL_DIM), n: rng.dim(SMALL_DIM) };
+            let (a, b) = (rng.i8s(shape.m * shape.k), rng.i8s(shape.n * shape.k));
+            assert_eq!(client.matmul(&a, &b, shape).unwrap().0, reference(&a, &b, shape));
+        }
+        // A chain on a model the server does not have: an error, not a hang.
+        assert_eq!(client.run_chain(3, &[0; 8], 1, 8).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(client.load_model(&ModelSpec { shift: 0, ..spec }, Duration::from_secs(5)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        stop.store(true, Ordering::Relaxed);
+        let (stats, dropped_in, dropped_out) = thread.join().unwrap();
+        assert!(dropped_in > 0 && dropped_out > 0);
+        assert!(total.request_chunks_resent > 0 || total.polls > 0, "{total:?}");
+        assert_eq!(stats.chains, 6);
+        assert!(stats.loads >= 1);
+    }
+
+    #[test]
+    fn load_model_times_out_without_a_server() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let mut client = Client { socket: &socket, server: silent.local_addr().unwrap(), max_polls: 3, next_id: 1, window: 0 };
+        let spec = ModelSpec { id: 1, layers: 1, k: 8, seed: 1, shift: 8, warm_m: 0 };
+        let start = Instant::now();
+        assert_eq!(client.load_model(&spec, LOAD_RESEND * 2).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() >= LOAD_RESEND * 2);
+        // It was resent: the silent socket holds more than one LoadModel.
+        silent.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let mut buf = [0u8; 64];
+        let mut n = 0;
+        while silent.recv_from(&mut buf).is_ok() {
+            assert_eq!(Header::decode(&buf[..HEADER + 16]).unwrap().0.kind, Kind::LoadModel);
+            n += 1;
+        }
+        assert!(n >= 2, "{n}");
+        assert_eq!(client.run_chain(1, &[0; 8], 1, 8).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

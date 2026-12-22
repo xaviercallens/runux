@@ -14,6 +14,29 @@ jobs:
       - name: Unit and integration tests
         run: cargo test --workspace
 
+  # The resident-model mode on the JAX CPU simulator (the TPU server's JAX
+  # code with JAX_PLATFORMS=cpu): the Python tests with numpy and JAX, the
+  # Rust server's outcomes against the Python one, and the Rust guest (on
+  # Linux, not under QEMU) against the simulator with injected losses, its
+  # digests checked by the host reference.
+  resident-jax-cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the offload server and guest
+        run: cargo build --release -q -p runux-offload --bin offload-server --bin offload-guest
+      - name: JAX (CPU wheels) and numpy, pinned ranges
+        run: python -m pip install -q "jax>=0.4.30,<0.13" "numpy>=1.26,<3"
+      - name: Resident-model tests, JAX CPU simulator included
+        env:
+          OFFLOAD_SERVER: target/release/offload-server
+          OFFLOAD_GUEST: target/release/offload-guest
+        run: python tools/tpu_offload/test_resident.py
+
   licenses:
     runs-on: ubuntu-24.04
     strategy:
@@ -92,6 +115,8 @@ jobs:
         run: python3 scripts/h3/test_coordinator.py
       - name: Python G4 offload server, protocol and losses (torch tests skip without torch)
         run: python3 tools/tpu_offload/test_server.py
+      - name: Resident-model mode, protocol and losses (numpy and JAX tests skip without them)
+        run: python3 tools/tpu_offload/test_resident.py
       - name: Companion launcher image check (X7, X8)
         run: python3 scripts/xavuntu/test_companion.py
       - name: Xavuntu DKMS package

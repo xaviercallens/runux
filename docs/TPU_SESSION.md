@@ -32,6 +32,7 @@ at start); powering off does not stop TPU billing.
 | `scripts/tpu/experiment.sh` | VM | TorchTPU self-check, RunuX default boot, offload boots CPU/TPU alternated, `results.json` |
 | `scripts/tpu/tpu_selfcheck.py` | VM | TPU present; INT8 product exact on the device, per path |
 | `scripts/tpu/summarize.py` | VM | `results.json` and a Markdown table |
+| `scripts/tpu/resident_summary.py` | VM | the resident stage: `resident.json` and `resident.md` |
 | `scripts/tpu/test_run_session.sh` | build host | guard-rail tests of `run_session.sh` with a fake `gcloud` |
 | `tools/tpu_offload/server.py` | VM | the TPU server; written separately (interface below) |
 
@@ -163,6 +164,53 @@ server's last lines), run until SIGTERM, and print one line per product,
 request to the encoded result), as `offload-server` does, so compute and
 transport can be told apart. If the bundle has no `server.py`, the TPU boots
 are skipped and the log says so.
+
+### Resident-model stage (not run on a TPU yet)
+
+`experiment.sh` step 1c, after the benchmarks and before the default boot
+(skip with `--skip-resident`). The mode is described in
+[G4_OFFLOAD.md, "Resident model"](G4_OFFLOAD.md#resident-model): the guest
+loads once a model of `L` int8 matrices `K x K`, generated on the server from
+a seed (standing for a model loaded from storage; no weights cross the
+network), then each request sends only an input `M x K` and gets back the
+digest of the final matrix of the `L`-layer chain and the server's timings.
+
+For each shape of `--resident-shapes` (default `8:4096:128,16:8192:256`, so
+the host CPU server's compute is visible: about 17 and 275 G multiply-adds per
+chain):
+1. the host reference (`tools/tpu_offload/resident_reference.py`, numpy
+   float64, run by the JAX venv's python) computes the digests of the
+   `--resident-chains` (3) inputs, once per shape (`resident_ref_N.json`);
+2. `--resident-boots` (2) pairs of boots, alternated: the CPU server
+   (`artifacts/offload-server --threads 0`) then the JAX server
+   (`$VENV-jax/bin/python server.py --resident --device tpu`; with
+   `--device cpu`, a test of the script, `--device jax-cpu`). The guest
+   (`-smp 1`, TCG) runs `--resident L:K:M --chains 3 --naive 2:512:32`: the
+   resident chains, then a small chain both as layer-by-layer product requests
+   and as one resident chain;
+3. a boot is `exact` only if the guest printed `G4R DONE ok=true` with every
+   chain and `naive=match`, and every chain's digest, first row and model
+   digest equal the host reference. Anything else sets the experiment's
+   failure status.
+
+`resident.json` holds each boot's chains (digest, server compute and total
+us, guest round trip us), load time, the naive comparison and the verdict;
+`resident.md` the medians per shape and server. Without the JAX venv the JAX
+boots are skipped and the log says so. The TPU server owns the TPU alone:
+the benchmarks have exited before, and each server is stopped before the next
+boot. Budget: 8 boots by default (2 shapes x 2 servers x 2); the JAX server's
+load at `16:8192:256` generates 1 GiB of weights on the host and uploads them,
+and the CPU server's chain at that shape is several seconds per chain; under
+TCG the stage is expected to take a few minutes (not measured on a TPU VM).
+
+JAX CPU simulator: `server.py --resident --device jax-cpu` runs this JAX code
+unchanged on JAX's CPU backend (`JAX_PLATFORMS=cpu` forced), so the digests
+can be checked anywhere, and CI does (job `resident-jax-cpu`). It shows that
+the integer arithmetic and the protocol are identical to the CPU servers' and
+the reference's, so exactness carries over to a TPU that implements
+`dot_general` int8 -> int32 as specified (which the server's start-up
+self-check verifies on the device). It says nothing about TPU timings,
+TPU-specific compilation or memory layout, HBM limits or transfer costs.
 
 ## Checked on the build host (2026-12-22)
 

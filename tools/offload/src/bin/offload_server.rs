@@ -11,6 +11,10 @@
 //! It prints its counters at most once a second, when they change, and one
 //! `computed` line per product (shape, threads, microseconds from the
 //! complete request to the encoded result). It runs until it is killed.
+//! Resident mode (docs/G4_OFFLOAD.md): one `loaded` line per `LoadModel`
+//! (model, shape, seed, shift, digest, microseconds to generate the weights;
+//! `fresh=false` when it was resident already) and one `chain` line per
+//! chain (model, M x K x L, threads, compute and total microseconds, digest).
 
 use runux_offload::{serve, Dropper, Server, ServerStats};
 use std::net::UdpSocket;
@@ -44,6 +48,26 @@ fn main() -> std::io::Result<()> {
     let mut last = ServerStats::default();
     let mut last_print = Instant::now();
     serve(&socket, &mut din, &mut dout, &mut server, |s, din, dout| {
+        for l in s.loaded.drain(..) {
+            let r = l.ready;
+            println!(
+                "offload-server: loaded model={} layers={} k={} seed={} shift={} digest={:#018x} us={} fresh={}",
+                r.spec.id, r.spec.layers, r.spec.k, r.spec.seed, r.spec.shift, r.digest, r.load_us, l.fresh
+            );
+        }
+        for c in s.chained.drain(..) {
+            println!(
+                "offload-server: chain model={} shape={}x{}x{} threads={} compute_us={:.1} total_us={:.1} digest={:#018x}",
+                c.model,
+                c.m,
+                c.k,
+                c.layers,
+                c.threads,
+                c.compute.as_secs_f64() * 1e6,
+                c.total.as_secs_f64() * 1e6,
+                c.digest
+            );
+        }
         for c in s.computed.drain(..) {
             println!(
                 "offload-server: computed shape={}x{}x{} threads={} us={:.1}",
