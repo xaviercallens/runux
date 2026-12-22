@@ -108,6 +108,7 @@ for needle in \
     "[SUMMARY] total=" \
     "[NET] PASS net_arp_icmp" \
     "[GPU] PASS virtio_gpu_display_info" \
+    "[GPU] PASS virtio_gpu_2d" \
     "[RANDOM] passed=3 of 3" \
     "[SUCCESS] RunuX x86_64 kernel finished its test run"
 do
@@ -122,6 +123,19 @@ if ! grep -qF "[GPU] virtio-gpu: scanouts=1 enabled=1 scanout0=1024x768+0+0 enab
     echo "MISSING output line: virtio-gpu display info for 1024x768" >&2
     FAIL=1
 fi
+# G6a: every 2D command answered OK_NODATA with its fence, bad resource ids
+# refused by the device, the guest pattern hashes to the value computed
+# independently on the host (scripts/virtio_gpu_screendump.sh checks the
+# pixels the device shows), and the teardown gave every frame back.
+for needle in \
+    "[GPU] virtio-gpu 2d: resource=1 1024x768 format=B8G8R8X8 backing_entries=3 create=ok attach=ok scanout=ok transfer=ok flush=ok bad_flush=refused frame_fnv1a=0x14f1ba2d1ec2ee38" \
+    "flush of the dropped resource refused): ok=true idle=true frames_returned=true"
+do
+    if ! grep -qF "$needle" "$LOG"; then
+        echo "MISSING output line: $needle" >&2
+        FAIL=1
+    fi
+done
 
 # Each transport must have been exercised, not just whichever device worked.
 for needle in "virtio-blk: capacity=2048" "[KLOG] PASS" "virtio-net: modern" "virtio-net: legacy"; do
