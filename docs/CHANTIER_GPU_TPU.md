@@ -114,7 +114,11 @@ calcul local sur tous les CPU de l'invité (`smp_rows.rs`, option
 `g4local=`). `scripts/g4b_crossover.sh` : 24 démarrages sur 24 exacts bit à
 bit, empreintes recalculées sur l'hôte. Le déport vers le CPU de l'hôte bat le
 `kcore` local sur un CPU à partir de 256 x 256 x 256 (192 : bruit aussi grand
-que l'écart), et les quatre CPU de l'invité à partir de 448. Le gain vient du
+que l'écart), et les quatre CPU de l'invité à partir de 448, à une charge
+de l'hôte de 1,8 à 3,5. Sous charge 7 à 16, le transport tombe à 16-17 Mo/s
+et le seuil passe vers 512 (256 : 1,55 fois le temps local ; 512 : 0,90,
+plus rapide dans 6 démarrages sur 7) : le seuil dépend de la charge de
+l'hôte. Le gain vient du
 code de l'hôte (AVX2) et de ses cœurs ; le transport UDP (34 à 39 Mo/s,
 36-40 µs par datagramme) coûte à lui seul 46 ms pour 512. Un vrai
 accélérateur supprime le calcul, pas le transport : le seuil dépend d'abord

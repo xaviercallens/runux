@@ -178,8 +178,10 @@ guest at all, and from which size? G4 said no up to 64 x 64 x 64. G4b
 extends the shapes to 512 x 512 x 512, adds a server that uses several host
 CPUs, and measures local compute on every CPU of the guest.
 
-**Answer: yes, from 256 x 256 x 256 (between 192 and 256), against the guest
-computing on one CPU with `kcore`. Against the guest using its four CPUs,
+**Answer: yes, from 256 x 256 x 256 (between 192 and 256) at host load
+1.8-3.5, against the guest computing on one CPU with `kcore`; on a loaded
+host (load 7-16) the crossover moves to about 512 x 512 x 512, so where it
+lies depends on the host's load (see *Loaded host* below). Against the guest using its four CPUs,
 the crossover moves to 448 x 448 x 448 (384 is a tie). Both crossovers come
 from the host's faster code and its extra cores, not from a cheap transport:
 the transport alone of a 192-cube takes 86% of the time of its whole local
@@ -216,7 +218,11 @@ server is still the host CPU, not an accelerator.
   shape on CPU 0 alone and on every CPU, alternated, 7 trials; every result
   is compared with the one-CPU result, and its digest is recomputed on the
   host (`offload-guest --job-digests`). The C47 boot test runs it on 16 and 37
-  (ragged blocks) in every boot.
+  (ragged blocks) in every boot. With two or more CPUs it also posts a row
+  block to AP 1 while that AP is still busy with an earlier job, so CPU 0
+  takes the block back (`POSTED -> EMPTY`) and computes it; the product must
+  equal the one-CPU product (`[SMP] rows withdrawn ... equal=true`). Shapes
+  0 and 513 must be refused.
 
 ### How it was measured
 
@@ -284,7 +290,7 @@ local per boot.
 | 448x448x448 | 87405.4 (87192.1-87671.8) | 53887.9 (47580.4-55747.2) | 43865.1 (41388.7-46172.6) | 19122.5 (18805.0-23008.9) | 8926.1 (8519.0-12285.2) | 0.50 (0.47-0.53) | yes |
 | 512x512x512 | 129466.9 (128949.9-129943.5) | 94740.8 (73461.2-98123.0) | 58682.2 (56225.5-60699.6) | 50290.0 (29866.5-50918.0) | 12394.0 (11997.6-12552.4) | 0.45 (0.43-0.47) | yes |
 
-- **Crossover, MT server: 256 x 256 x 256** (offload faster in all 7 boots,
+- **Crossover at host load 1.8-3.5, MT server: 256 x 256 x 256** (offload faster in all 7 boots,
   0.72-0.80 of local). At 192 the noise is as large as the effect: offload
   won in 2 boots and lost in 5, ratio 0.91 to 1.23. Below, local wins.
 - **Crossover, ST server: also 256** (ST / local per boot 0.81 to 0.98; at
@@ -296,7 +302,28 @@ local per boot.
 - Local timings are stable (ranges within 1%, 2% at 64); the offload ones vary
   by 10 to 25% between boots.
 
-### Transport (MT boots)
+### Loaded host: the crossover moves
+
+A verification rerun on 2026-12-22, `scripts/g4b_crossover.sh --loss-boots 1
+--boots 7 --large 192:256:512 --large-samples 7 --no-ap`, ST and MT boots
+alternated as above, at host load 7 to 16 instead of 1.8 to 3.5. All 15 boots
+were bit-exact, with the host's digests equal. MT offload / local, median of
+the 7 per-boot ratios (range):
+
+| shape | MT / local, load 1.8-3.5 | MT / local, load 7-16 | MT beats local, load 7-16 |
+|---|---|---|---|
+| 192x192x192 | 1.02 (0.91-1.23) | 2.07 (1.42-2.91) | no, slower in all 7 boots |
+| 256x256x256 | 0.76 (0.72-0.80) | 1.55 (1.07-1.82) | no, slower in all 7 boots |
+| 512x512x512 | 0.45 (0.43-0.47) | 0.90 (0.82-1.14) | yes in 6 of 7 boots |
+
+The transport fell to 16-17 MB/s (about 80 µs per datagram) from 34-39 MB/s.
+Under that load the crossover is about 512 x 512 x 512, and at 512 the noise
+(0.82 to 1.14) is nearly as large as the effect. The crossover point is
+therefore not a property of the path alone: it depends on the host's load,
+which slows the transport (QEMU's network thread and the server) much more
+than the pinned guest's local compute.
+
+### Transport (MT boots, host load 1.8-3.5)
 
 Offload time minus the server's compute time, per product; the datagrams
 are those sent and received by the guest.
@@ -356,9 +383,12 @@ any shape up to 512.
 
 ### Verdict
 
-- Offload to the host CPU over this UDP path beats the guest's own
-  single-CPU `kcore` from 256 x 256 x 256 up, by up to 2.2 times at 512; it
-  beats the guest's four CPUs (kernel build, no SSE) from 448 up.
+- At host load 1.8-3.5, offload to the host CPU over this UDP path beats the
+  guest's own single-CPU `kcore` from 256 x 256 x 256 up, by up to 2.2 times
+  at 512; it beats the guest's four CPUs (kernel build, no SSE) from 448 up.
+- At host load 7-16 the transport halves (16-17 MB/s), offload is slower at
+  256 (MT / local 1.55, range 1.07-1.82) and wins only around 512 (0.90,
+  0.82-1.14, faster in 6 of 7 boots). The crossover depends on host load.
 - It does so because the host runs better code on more cores, not because
   the path is cheap: 36-40 µs and 1.4 KB per datagram, 34-39 MB/s. A local
   product as fast as the host's single-threaded one (30 ms at 512) would

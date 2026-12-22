@@ -293,6 +293,47 @@ fn queued_job_is_awaited(cpu: usize) -> bool {
     })
 }
 
+/// `smp_rows::matmul` while AP `cpu` is still busy with an earlier job: the
+/// row block posted to it is not started when CPU 0 has finished its own, so
+/// CPU 0 takes it back (`POSTED -> EMPTY`) and computes it. The product must
+/// equal the one-CPU product. Afterwards the AP has run the stale mailbox
+/// entry (which finds its slot empty and returns), so no job is left behind.
+fn rows_withdrawn(cpu: usize) -> bool {
+    const D: usize = 16;
+    FIRST_RUNNING.store(false, SeqCst);
+    let (mut a, mut b) = (alloc::vec![0i8; D * D], alloc::vec![0i8; D * D]);
+    kcore::job::fill(0x6A4B_1000, &mut a);
+    kcore::job::fill(0x6A4B_2000, &mut b);
+    let mut want = alloc::vec![0i32; D * D];
+    let mut got = alloc::vec![0i32; D * D];
+    if !smp_rows::matmul(&a, &b, &mut want, D, D, D, 1) {
+        return false;
+    }
+    let Some(first) = smp::post(cpu, first_job) else {
+        return false;
+    };
+    while !FIRST_RUNNING.load(SeqCst) {
+        core::hint::spin_loop();
+    }
+    let ok = smp_rows::matmul(&a, &b, &mut got, D, D, D, cpu + 1) && got == want;
+    // The first job, then the stale `run` queued after it (ticket `first + 1`)
+    // if it was delivered, then an empty job: once that one has run, the
+    // mailbox holds nothing from this test.
+    let first_done = (0..8).any(|_| smp::wait(cpu, first));
+    let drained = first_done
+        && (0..8).any(|_| match smp::post(cpu, empty_job) {
+            Some(t) => smp::wait(cpu, t),
+            None => {
+                smp::wait(cpu, first + 1);
+                false
+            }
+        });
+    kprintln!("[SMP] rows withdrawn from cpu={} equal={} drained={}", cpu, ok, drained);
+    ok && drained
+}
+
+fn empty_job(_: usize) {}
+
 /// Run `job` on every online CPU at once.
 fn on_all(job: fn(usize)) -> bool {
     READY.store(0, SeqCst);
@@ -419,7 +460,11 @@ pub fn smp_secondary_cpu() -> bool {
     let printed = on_all(chatter);
     let jobs = smp_job::check(cpus, JOB_ROUNDS)
         && smp_job::bench(JOB_TRIALS, JOB_ROUNDS)
-        && smp_rows::bench(ROWS_SHAPES, 1, "SMP");
+        && smp_rows::bench(ROWS_SHAPES, 1, "SMP")
+        && rows_withdrawn(1)
+        // Shapes outside 1..=512 are refused.
+        && !smp_rows::bench("0", 1, "SMP")
+        && !smp_rows::bench("513", 1, "SMP");
     kprintln!("[INFO] smp: cpus={} count={} handovers={}", cpus, value, handovers);
 
     let ok = ids_ok

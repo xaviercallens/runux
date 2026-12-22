@@ -246,10 +246,15 @@ bit-exact up to 512 x 512 x 512, digests recomputed on the host):
   1.4 KB datagram in the guest, plus about 120 µs per round trip once the
   vCPU and QEMU's I/O thread have a host CPU each (about 1 ms when they share
   one, as in G4).
-- Offload to the host CPU beats the guest's single-CPU `kcore` from
-  256 x 256 x 256 (0.72-0.80 of the local time with 6 server threads; already
-  0.81-0.98 with one), and the guest's four CPUs from 448. At 192 the noise is
-  as large as the difference.
+- At host load 1.8-3.5, offload to the host CPU beats the guest's
+  single-CPU `kcore` from 256 x 256 x 256 (0.72-0.80 of the local time with
+  6 server threads; already 0.81-0.98 with one), and the guest's four CPUs
+  from 448. At 192 the noise is as large as the difference.
+- On a loaded host (load 7-16, 7 alternated boots, all bit-exact) the
+  transport fell to 16-17 MB/s (about 80 µs per datagram): offload with 6
+  threads is slower at 256 x 256 x 256 (1.55 of the local time, range
+  1.07-1.82) and faster at 512 x 512 x 512 in 6 of 7 boots (0.90, range
+  0.82-1.14). The crossover point depends on host load.
 - These wins come from faster host code (AVX2, 30-50 ms for a 512-cube on one
   host thread against 129 ms in the guest) and more host cores. The
   transport of a 512-cube alone is 46 ms; a guest product as fast as the
@@ -273,7 +278,7 @@ paid resource.
 |---|---|---|
 | G1 CPU inference on RunuX | done | stories15M, same text as Linux ([CHANTIER_GPU_TPU.md](CHANTIER_GPU_TPU.md)) |
 | G2/G3 integer kernels and proofs | possible now | CPU only; G2 and part of G3 are in `kcore::int8` and `specs/aeneas` |
-| G4 offload to a **real GPU** through the host | possible now; pays only for large products until the transport changes | replace the CPU server of [G4_OFFLOAD.md](G4_OFFLOAD.md) by a GPU one on a host with a working driver (T4 or RTX, after reservation; on this host NVK/Vulkan, untested). RunuX does not change. G4b: on the UDP path (34-39 MB/s) offload to the host CPU wins from 256 x 256 x 256 against the guest's one-CPU `kcore`; with an infinitely fast GPU the transport alone would set the threshold, between 128 and 192 against that code, about 790 against a local product as fast as the host's |
+| G4 offload to a **real GPU** through the host | possible now; pays only for large products until the transport changes | replace the CPU server of [G4_OFFLOAD.md](G4_OFFLOAD.md) by a GPU one on a host with a working driver (T4 or RTX, after reservation; on this host NVK/Vulkan, untested). RunuX does not change. G4b: on the UDP path (34-39 MB/s at host load 1.8-3.5) offload to the host CPU wins from 256 x 256 x 256 against the guest's one-CPU `kcore`, and only from about 512 at host load 7-16 (16-17 MB/s); with an infinitely fast GPU the transport alone would set the threshold, between 128 and 192 against that code, about 790 against a local product as fast as the host's |
 | G4 offload to a TPU | possible now, paid | same protocol, server on a TPU VM via JAX/PJRT; needs the owner's approval to launch |
 | G4 over virtio-vsock or shared memory instead of UDP | possible with moderate effort; the prerequisite for any accelerator gain on mid-size products | a new virtio device driver in RunuX, on the transport used here |
 | G5 virtio-gpu 2D (resources, transfer, fence, zeroing on release) | done, except zeroing | discovery, fenced GET_DISPLAY_INFO, and the 2D path above with the host screendump equal to the guest pattern (3 of 3 boots); zeroing a released resource is not checked yet |
