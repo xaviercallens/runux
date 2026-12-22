@@ -90,6 +90,8 @@ jobs:
           python3 scripts/proof_debt.py --check scripts/proof_debt_baseline.json
       - name: H3/H4 sweep coordinator (retries, duplicates, dead workers, checkpoint, bit comparison)
         run: python3 scripts/h3/test_coordinator.py
+      - name: Python G4 offload server, protocol and losses (torch tests skip without torch)
+        run: python3 tools/tpu_offload/test_server.py
       - name: Companion launcher image check (X7, X8)
         run: python3 scripts/xavuntu/test_companion.py
       - name: Xavuntu DKMS package
