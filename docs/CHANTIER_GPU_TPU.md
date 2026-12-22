@@ -115,6 +115,21 @@ taille d'écran donnée à QEMU (1024 x 768). Transport virtio du noyau, sans
 code externe. Bilan de faisabilité GPU/TPU, avec l'état de cette machine et
 un verdict par jalon : [G_FEASIBILITY.md](G_FEASIBILITY.md).
 
+### G5, chemin 2D vérifié depuis l'hôte (2026-12-22)
+
+Le noyau remplit un framebuffer 1024 x 768 d'un motif fixe, puis envoie
+`RESOURCE_CREATE_2D`, `RESOURCE_ATTACH_BACKING` (trois entrées),
+`SET_SCANOUT`, `TRANSFER_TO_HOST_2D` et `RESOURCE_FLUSH`, chacun avec sa
+barrière ; un identifiant de ressource inexistant doit être refusé, et le
+démontage (scanout coupé, backing détaché, ressource libérée) rend toutes les
+pages. `scripts/virtio_gpu_screendump.sh` prend une capture QMP (`screendump`)
+de l'écran de QEMU : empreinte de la capture = empreinte imprimée par
+l'invité = motif recalculé sur l'hôte, 3 démarrages sur 3. Calcul via
+virtio-gpu : côté hôte, QEMU avec les modules OpenGL (dépaquetés sans root)
+démarre `venus=on` et annonce le jeu de capacités Venus ; côté invité, il
+manque les commandes 3D/blob, une interface DRM dans la couche Linux de RunuX
+et le pilote Venus de Mesa. Détails : [G_FEASIBILITY.md](G_FEASIBILITY.md).
+
 ## Matériel et coûts
 
 - G1 à G3, G5, G6 : CPU et QEMU, sans coût.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// virtio-gpu (G5, first step): discovery, feature negotiation, the control
-// queue and fenced GET_DISPLAY_INFO, polled. The transport is the kernel's own
+// virtio-gpu (G5): discovery, feature negotiation, the control queue,
+// fenced GET_DISPLAY_INFO and the 2D path (a guest-filled resource put on a
+// scanout, transferred and flushed), polled. The transport is the kernel's own
 // virtio code (`virtio.rs`); request encoding and answer checks live in
 // `kcore::virtio_gpu` (host-tested).
 use crate::virtio::{self, Device, Dma, Error, Queue};
@@ -11,6 +12,11 @@ use kcore::virtio_gpu as logic;
 const CONTROL_QUEUE: u16 = 0;
 /// Offset of the answer in the request frame; the request header is at 0.
 const ANSWER: usize = 512;
+/// Bytes of framebuffer per `virtio_gpu_mem_entry`: the backing is given to
+/// the device as several entries so that the scatter list is exercised.
+const BACKING_CHUNK: usize = 1 << 20;
+/// Most entries that fit between the request and the answer.
+const MAX_ENTRIES: usize = (ANSWER - logic::CTRL_HDR - 8) / logic::MEM_ENTRY;
 
 pub struct Gpu {
     device: Device,
@@ -63,11 +69,62 @@ impl Gpu {
         })
     }
 
+    /// Send `req` followed by `tail` (the memory entries of ATTACH_BACKING)
+    /// and wait for an answer without data, which must be `expect` and carry
+    /// the request's fence.
+    pub fn command(&mut self, req: &logic::Request, tail: &[u8], expect: u32) -> Result<(), Error> {
+        let len = req.len + tail.len();
+        if len > ANSWER {
+            return Err(Error::OutOfRange);
+        }
+        self.frame.fill(0, req.as_slice());
+        self.frame.fill(req.len, tail);
+        self.frame.fill(ANSWER, &[0xAA; logic::CTRL_HDR]);
+        let chain = [
+            (self.frame.addr, len as u32, false),
+            (self.frame.addr + ANSWER as u64, logic::CTRL_HDR as u32, true),
+        ];
+        let head = self.control.submit(&chain).ok_or(Error::NoQueue)?;
+        let (done, used) = self.control.wait()?;
+        if done != head {
+            return Err(Error::BadCompletion);
+        }
+        let mut answer = [0u8; logic::CTRL_HDR];
+        self.frame.copy_to(ANSWER, &mut answer);
+        logic::parse_nodata(&answer, used, req.fence(), expect).map_err(|e| {
+            kprintln!("[INFO] virtio-gpu: answer to command {:#x} refused: {:?}", req.kind(), e);
+            Error::DeviceStatus
+        })
+    }
+
+    /// Give `fb` to the device as the backing of `resource`, in entries of at
+    /// most `BACKING_CHUNK` bytes. Returns the number of entries.
+    pub fn attach_backing(&mut self, fence: u64, resource: u32, fb: &Dma, bytes: usize) -> Result<usize, Error> {
+        let n = bytes.div_ceil(BACKING_CHUNK);
+        if n == 0 || n > MAX_ENTRIES {
+            return Err(Error::OutOfRange);
+        }
+        let mut tail = [0u8; MAX_ENTRIES * logic::MEM_ENTRY];
+        for i in 0..n {
+            let at = i * BACKING_CHUNK;
+            let len = (bytes - at).min(BACKING_CHUNK) as u32;
+            tail[i * logic::MEM_ENTRY..][..logic::MEM_ENTRY].copy_from_slice(&logic::mem_entry(fb.addr + at as u64, len));
+        }
+        let req = logic::attach_backing(fence, resource, n as u32);
+        self.command(&req, &tail[..n * logic::MEM_ENTRY], logic::RESP_OK_NODATA)?;
+        Ok(n)
+    }
+
     pub fn idle(&self) -> bool {
         self.control.idle()
     }
 
-    pub fn close(self) {
-        self.device.close(&[&self.control], &[self.frame]);
+    /// Reset the device, then free its frames and `fb`, a framebuffer it
+    /// may have read.
+    pub fn close(self, fb: Option<Dma>) {
+        match fb {
+            Some(fb) => self.device.close(&[&self.control], &[self.frame, fb]),
+            None => self.device.close(&[&self.control], &[self.frame]),
+        }
     }
 }

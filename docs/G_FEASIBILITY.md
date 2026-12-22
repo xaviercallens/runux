@@ -38,6 +38,58 @@ request and answer layouts follow the virtio 1.2 specification, section 5.7
 has no virtio-gpu driver, only the PCI id constant that RunuX already carries
 in `driver_pci_core`.
 
+## The 2D path, checked from the host (G5, second step)
+
+2026-12-22. After GET_DISPLAY_INFO the kernel puts a frame of its own on the
+display (`tests_gpu::virtio_gpu_2d`), at the size scanout 0 reports:
+
+1. it allocates a 1024 x 768 x 4-byte framebuffer (768 contiguous frames) and
+   fills it with a fixed pattern (`kcore::virtio_gpu::pattern`: each channel
+   depends on both coordinates, so a transposed, shifted or mirrored copy
+   does not match), then hashes it read back as R, G, B (FNV-1a 64);
+2. `RESOURCE_CREATE_2D` (resource 1, `B8G8R8X8_UNORM`),
+   `RESOURCE_ATTACH_BACKING` (three `virtio_gpu_mem_entry` of at most 1 MiB, so
+   the scatter list is used), `SET_SCANOUT` (scanout 0, whole rectangle),
+   `TRANSFER_TO_HOST_2D` and `RESOURCE_FLUSH`, each fenced with its own id;
+   every answer must be `RESP_OK_NODATA` with that fence
+   (`kcore::virtio_gpu::parse_nodata`);
+3. a flush of resource 2, which does not exist, must be refused with
+   `RESP_ERR_INVALID_RESOURCE_ID`, and the driver must report that refusal
+   as an error when it expected OK; an empty scatter list is refused by the
+   driver before anything is sent;
+4. teardown: `SET_SCANOUT` with resource 0, `RESOURCE_DETACH_BACKING`,
+   `RESOURCE_UNREF`, all OK, then a flush of the dropped resource must be
+   refused; every descriptor is back and closing the device returns every
+   frame, framebuffer included.
+
+The request encoders and the answer check are host-tested against the field
+order and sizes of virtio 1.2, section 5.7.6.8 (`command_encodings`,
+`nodata_answers_are_checked`); the 1024 x 768 pattern hash
+`0x14f1ba2d1ec2ee38` was computed by a separate Python implementation and is
+asserted both in a host test and by `scripts/x86_64_boot_test.sh`, which also
+requires every device answer above.
+
+**Host-side check.** `scripts/virtio_gpu_screendump.sh` boots the kernel with
+`gpu_hold` on its command line (it then runs only this test and halts with the
+frame on the scanout), QEMU with `-display none` and a QMP socket. When the
+guest prints its hash, the script asks QMP for a `screendump` (a P6 PPM),
+hashes its pixel bytes, recomputes the pattern itself, and requires the three
+hashes to be equal and zero differing pixels. Result, 2026-12-22, QEMU 10.2.1,
+SeaBIOS, TCG, 2 vCPUs: **3 of 3 boots** with
+`guest_fnv1a = screendump_fnv1a = pattern_fnv1a = 0x14f1ba2d1ec2ee38`,
+`differing_pixels=0`. Negative control: a kernel that transferred only the
+top half of the rectangle (temporary change, not committed) gave
+`screendump_fnv1a=0x34bc9f76fb749b8c` and `differing_pixels=393216`
+(exactly the bottom half), and the script failed; so the screendump shows what
+the device received through TRANSFER_TO_HOST_2D, not the guest's memory.
+
+Cost on the boot test: wall time of `scripts/x86_64_boot_test.sh` (ISO build
+and QEMU, kernel already built), 7 boots each of main and of this change,
+alternated, QEMU pinned to two host CPUs, on a shared and loaded machine:
+main median 36.4 s (range 34.5 to 52.2 s), with the 2D path 34.7 s (33.6 to
+58.7 s). The noise is far larger than the effect; the added test is not
+measurable at this precision and stays well inside the script's 90 s limit.
+
 Note for local runs: Debian/Ubuntu build virtio-gpu as a QEMU module
 (`hw-display-virtio-gpu-pci.so`). A QEMU unpacked outside `/usr` needs
 `QEMU_MODULE_DIR` pointing at its module directory, or the boot fails with
@@ -47,7 +99,65 @@ What this is not: virtio-gpu in 2D mode is a framebuffer device. It has no
 compute. Compute over virtio-gpu exists only with the host-side 3D back ends
 (virglrenderer for OpenGL, Venus for Vulkan) [2], and then the guest must
 run a full Mesa user-space driver (virgl or Venus) over the Linux DRM ioctl
-interface. The QEMU build used here has no `virtio-gpu-gl` module.
+interface.
+
+## Is a compute path (virgl / Venus) within reach? (2026-12-22)
+
+**What the host QEMU supports.** The QEMU used by the scripts (Ubuntu
+`qemu-system-x86` 10.2.1) has no 3D device by itself: `virtio-gpu-gl-pci` and
+the `egl-headless` display are in the separate package
+`qemu-system-modules-opengl`, which needs `libvirglrenderer1` (1.2.0), and
+Venus also needs `virgl_render_server` from `virgl-server`. None is installed
+on this host; all three were fetched with `apt-get download` and unpacked
+outside `/usr`, without root (`QEMU_MODULE_DIR` and `LD_LIBRARY_PATH` pointing
+at them, `RENDER_SERVER_EXEC_PATH` at the render server). The user has
+read-write access to the render nodes (`renderD128`, i915; `renderD129`,
+nouveau). Vulkan drivers installed on the host: Intel (`hasvk` for this
+Haswell GPU), NVK (nouveau), lavapipe (CPU) and others.
+
+Measured with `scripts/virtio_gpu_screendump.sh` and `GPU_DEVICE` /
+`GPU_QEMU_ARGS`, features read from QMP `x-query-virtio-status`, capability
+sets from `VIRTIO_GPU_CMD_GET_CAPSET_INFO` sent by a temporary (not
+committed) probe in the kernel:
+
+| device | QEMU starts | features offered | capability sets | RunuX 2D path | screendump |
+|---|---|---|---|---|---|
+| `virtio-gpu-pci`, `-display none` | yes | EDID | none | all answers OK | equal, 3 of 3 |
+| `virtio-gpu-gl-pci`, `-display egl-headless` | yes | VIRGL, CONTEXT_INIT, EDID | VIRGL v1 (308 bytes), VIRGL2 v2 (1408) | create, attach, scanout, transfer, flush OK; the flush of a missing resource is **accepted** (`RESP_OK_NODATA`), so the strict check fails there | QMP answers "no surface" (the scanout is a GL texture) |
+| `virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M`, memfd guest memory | yes | VIRGL, CONTEXT_INIT, RESOURCE_BLOB, EDID | VIRGL, VIRGL2 and **VENUS** (id 4, 160 bytes) | as above | as above |
+
+So the host side of a Vulkan compute path exists and starts here: QEMU
+counts the Venus capability set only when virglrenderer reports a non-zero
+size for it, which it did (160 bytes). This shows that Venus is configured and
+answers; it does not show that a Vulkan device works behind it: which host
+Vulkan driver the render server would pick was not determined, and no Vulkan
+command was sent.
+
+**What is missing, all on the guest side.** A guest uses Venus by running
+Mesa's Venus Vulkan driver, which talks to the kernel through the Linux
+virtio-gpu DRM interface (`DRM_IOCTL_VIRTGPU_*`: GETPARAM, GET_CAPS,
+CONTEXT_INIT, RESOURCE_CREATE_BLOB, MAP, EXECBUFFER with fences, WAIT) on a
+`/dev/dri/renderD*` node. RunuX would need:
+
+1. in the driver: negotiate `VIRGL`, `CONTEXT_INIT` and `RESOURCE_BLOB`;
+   `GET_CAPSET_INFO`/`GET_CAPSET`; `CTX_CREATE` with the Venus context type,
+   `CTX_ATTACH_RESOURCE`, `SUBMIT_3D` (the Venus command stream is opaque to
+   the kernel), `RESOURCE_CREATE_BLOB` and `RESOURCE_MAP_BLOB` (host memory
+   mapped through the device's shared-memory region, PCI BAR 4 with
+   `hostmem`), and fences per context ring; probably interrupts instead of
+   polling;
+2. in the Linux layer: a DRM render node with those ioctls, `mmap` of blob
+   resources, and sync file descriptors or fence waits;
+3. in user space: Mesa's Venus driver and the Vulkan loader, built for
+   RunuX's Linux ABI (dynamic linking, threads, `dlopen` of the ICD), plus a
+   compute program; then compare its results with `kcore::int8` as G4 does.
+
+Each of the three is larger than the 2D path (the DRM layer and Mesa
+especially); the device commands of step 1 are the smallest part and could
+be host-tested like the 2D encoders. The virgl (OpenGL) route needs the same
+DRM layer and Mesa's virgl Gallium driver and gives only OpenGL compute
+shaders, so Venus is the one worth aiming at. Verdict below: "possible with
+large effort", now with the host side shown to start on this machine.
 
 ## What this host has
 
@@ -133,8 +243,8 @@ TPU VMs are paid; none was started.
 | G4 offload to a **real GPU** through the host | possible now | replace the CPU server of [G4_OFFLOAD.md](G4_OFFLOAD.md) by a GPU one on a host with a working driver (T4 or RTX, after reservation; on this host NVK/Vulkan, untested). RunuX does not change |
 | G4 offload to a TPU | possible now, paid | same protocol, server on a TPU VM via JAX/PJRT; needs the owner's approval to launch |
 | G4 over virtio-vsock or shared memory instead of UDP | possible with moderate effort | a new virtio device driver in RunuX, on the transport used here |
-| G5 virtio-gpu 2D (resources, transfer, fence, zeroing on release) | possible now | first step done above (discovery, negotiation, control queue, fenced GET_DISPLAY_INFO); the rest is more commands on the same queue |
-| G5 compute through virtio-gpu (Venus/virgl) | possible with large effort | needs a QEMU with virglrenderer, a DRM-compatible virtio-gpu interface in RunuX's Linux layer, and Mesa's Venus driver running on RunuX |
+| G5 virtio-gpu 2D (resources, transfer, fence, zeroing on release) | done, except zeroing | discovery, fenced GET_DISPLAY_INFO, and the 2D path above with the host screendump equal to the guest pattern (3 of 3 boots); zeroing a released resource is not checked yet |
+| G5 compute through virtio-gpu (Venus/virgl) | possible with large effort | host side starts here (QEMU with the opengl modules unpacked without root, Venus capability set offered, see above); missing: 3D/blob commands in the driver, a DRM render node in RunuX's Linux layer, and Mesa's Venus driver running on RunuX |
 | G6 DMA isolation (IOMMU in RunuX, emulated VT-d) | possible with large effort | QEMU emulates `intel-iommu`; the mini-kernel's `iommu_vtd` is an in-memory model with known defects (CHANTIER_GPU_TPU.md), so it is to be written |
 | RunuX drives this host's Kepler GPU (VFIO + own driver) | not realistic | possible in principle without NVIDIA firmware, but it is a nouveau+NVK-sized port for a 2014 laptop GPU |
 | RunuX drives a Turing+ GPU (T4, RTX) | not realistic | needs NVIDIA's signed GSP firmware and its versioned RPC; Linux's own Rust driver for it (nova) documents firmware boot, not compute |
