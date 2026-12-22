@@ -5,8 +5,7 @@ Step toward G4 "TPU" of [CHANTIER_GPU_TPU.md](CHANTIER_GPU_TPU.md): run the
 RunuX guest of [G4_OFFLOAD.md](G4_OFFLOAD.md) on a Cloud TPU VM and offload
 its INT8 products to the TPU through TorchTPU, with the CPU server on the same
 VM as baseline. This page describes the scripts and what was checked before
-any money is spent. **No TPU VM has been created yet: there are no TPU
-figures here.**
+any money is spent. **One TPU session was run on 2026-12-22 (see "Results of the first session" below).**
 
 ## Cost
 
@@ -214,3 +213,53 @@ are skipped and the log says so.
 - `tools/tpu_offload/server.py` (another task).
 - No timing comparison was made here: the boots above were run to check
   correctness, once each, on a shared and loaded host.
+
+
+## Results of the first session (2026-12-22)
+
+Capacity first. Spot `v6e-1` creation was refused ("no more capacity" or
+"Insufficient capacity") in us-central1-b, us-east5-b, us-east5-a,
+us-east1-d, us-central1-a, europe-west4-a and us-south1-a; nothing was
+created and `run_session.sh` verified each time that no node was left. The
+eighth zone, **asia-northeast1-b**, accepted the spot request.
+
+Cost: the VM lived about 617 s. At the 3.24 USD/h on-demand price used as the
+cap, that is at most 0.56 USD; the spot price actually charged was not read
+from the bill. The refused attempts add about 1.1 USD at most by the same
+arithmetic (their lifetimes were 76 s to 814 s), assuming a refused create is
+billed at all, which was not checked. The VM was deleted by the host trap and
+a final list showed no node left.
+
+Host: Cloud TPU VM, Ubuntu 22.04.5, AMD EPYC 9B14, 44 vCPUs, no `/dev/kvm`
+(so RunuX could only run under QEMU TCG), QEMU 6.2.0, Python 3.11.18,
+torch 2.15.0+cpu, torch_tpu 0.3.0, libtpu 0.0.55. `import torch_tpu` works and
+`torch.accelerator.current_accelerator()` reports `tpu` ("TPU v6e", 32 GiB
+HBM, 918 TFLOP/s bf16).
+
+**INT8 product on the TPU (self-check, bit for bit against an int64 product,
+8 cases up to 512 x 512 x 512 and the extreme k = 512 cases):**
+
+| Path | Result |
+|---|---|
+| `int32` matmul | not implemented (`mm(): not implemented for int32`) |
+| `torch._int_mm` | not implemented for TPU |
+| float32, precision highest / high / medium | **exact in every case**, median 1.28-1.34 ms per product for the self-check's 7 runs |
+| bfloat16 | not exact (max error 500 to 1021), as expected |
+
+So the exactness argument of `docs/TPU_LITERATURE.md` (int8 inputs, K <= 512,
+float32 accumulate) holds on a real v6e, and the TPU server must use the
+float32 path, not an integer one.
+
+**What did not work, and what that does and does not show:**
+- The RunuX boots all failed, the CPU-server ones as well as the TPU-server
+  ones (7 pairs). Under QEMU 6.2 TCG on this host the guest's Linux-module
+  test `faults` failed (guest signal 11 at vector 13 and 14), giving 12 of 13,
+  and the run stopped before the offload part: no `[OFFLOAD]` line, so **the
+  TPU server has not served a single RunuX request**, and there are no
+  offload timings and no crossover figures. The same default boot passes on the
+  development host (newer QEMU, KVM or TCG), so the cause is probably the
+  older QEMU 6.2 TCG or this CPU, but this was not investigated.
+- A second session would need a newer QEMU on the VM (or a prebuilt one in the
+  bundle) before the experiment can say anything about offload to the TPU.
+- RunuX itself does not run on the TPU: it ran as a QEMU guest on the host
+  CPU, and the TPU was only addressed by Python through TorchTPU.
