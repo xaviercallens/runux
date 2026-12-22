@@ -315,3 +315,60 @@ What this shows: RunuX, as a QEMU guest on a Cloud TPU VM, offloaded INT8
 matrix products to a TorchTPU server and got bit-exact results back, with the
 exactness verified against an int64 reference. It does not show a TPU speed-up,
 and the model work (JEPA-X, GWAYA) was not part of this session.
+
+
+## Results of the fourth session (2026-12-22): where the TPU beats the host CPU
+
+Same zone (asia-northeast1-b), VM lifetime about 633 s (at most 0.57 USD at the
+3.24 USD/h cap price; real spot charge not read from the bill), deleted, no
+node left. QEMU 10.2.1 built again; default boot 50 of 50; 2 pairs of offload
+boots exact (100/100 and 4/4) with both servers; offload timings as in the
+third session (TPU server compute 1.0 ms at 64^3 and 4.2 ms at 512^3, the host
+CPU server 0.05 and 3.3 ms). Research notes: [TPU_RESEARCH2.md](TPU_RESEARCH2.md).
+
+**Compute only, torch_tpu, float32 product of int8-valued inputs, K = 512
+(exact), median of 7 after 3 warm-ups, microseconds:**
+
+| shape | host CPU (torch, all threads) | TPU, inputs on the device | TPU, host in and out | device / CPU | with transfer / CPU |
+|---|---|---|---|---|---|
+| 512 x 512 x 512 | 304 | 208 | 1160 | 0.68 | 3.81 |
+| 1024 x 512 x 1024 | 999 | 197 | 2007 | 0.20 | 2.01 |
+| 2048 x 512 x 2048 | 4128 | 205 | 4940 | 0.05 | 1.20 |
+| 4096 x 512 x 4096 | 17063 | 246 | 25947 | 0.01 | 1.52 |
+| 8192 x 512 x 8192 | 69111 | 482 | 136166 | 0.01 | 1.97 |
+| 64 x (512^3) batch | 10076 | 316 | 31036 | 0.03 | 3.08 |
+
+All cases bit-exact against the CPU product. The device time is flat near
+200 us up to 4096^2: a dispatch floor, not compute. The `torch.accelerator`
+synchronisation call was used and the result is read back in the "with
+transfer" column; whether the "device" column fully waits for completion was
+not cross-checked.
+
+**JAX 0.10.2, `lax.dot_general` int8 x int8 with an int32 result (native INT8
+on the MXU), device-resident, exact against a float64 host product in all 10
+cases:**
+
+| shape (M x K x N) | time (us) | TOPS |
+|---|---|---|
+| 512 x 512 x 512 | 146 | 1.8 |
+| 2048 x 512 x 2048 | 151 | 28.5 |
+| 8192 x 512 x 8192 | 311 | 221 |
+| 1024 x 4096 x 1024 | 140 | 61.6 |
+| 4096 x 4096 x 4096 | 241 | 569 |
+| 8192 x 4096 x 8192 | 513 | 1072 |
+
+So: **JAX int8 is exact for any K tested (4096, beyond the float32 limit of
+512) and reaches about 1 POPS** at 8192 x 4096 x 8192, and the TPU compute
+beats the host CPU from about 1024^2 (5x at 1024, 20x at 2048, 70-140x at
+4096-8192) **when the data already sits on the device**. Moving the operands in
+and the result out over the host link eats the gain: with transfer the TPU is
+slower than the CPU at 512^3 (3.8x) and only roughly 1.2-2x slower at larger
+sizes here, so a remote client sending products one by one over UDP, as RunuX
+does, gains nothing; the gain needs data kept on the device (weights, chains of
+products, batches). Caveats: one VM, one zone, 7 repeats, no confidence
+intervals; the JAX numbers are device-resident times, not end to end; the
+torch_tpu path is float32 (about 2x the data of int8 at the host link).
+
+Next step this suggests: a server that keeps matrices resident on the device
+and chains operations (an INT8 layer stack), driven from RunuX, measured end
+to end; not done.
