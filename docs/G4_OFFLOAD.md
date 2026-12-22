@@ -258,6 +258,12 @@ of each shape each, and the 7 `-smp 4` boots 15 products of each shape
 (one-CPU and all-CPU, against the first). The ST boots polled 15-16 times
 each (the server was still computing after 20 ms), the MT boots 0-1 times.
 
+After this run the kernel's splitting of `offload=PORT,ARG,...` was moved
+into a function that every boot checks (`[LINUX] PASS offload_arguments`);
+nothing else changed. Three more boots with injected losses on that final
+code, all 9 large shapes: 3 of 3 bit-exact, digests equal to the host's
+(16-29 polls, 101-103 request chunks resent per boot).
+
 ### Timing, guest at -smp 1
 
 Median over the 7 boots of the per-boot medians (range of the per-boot

@@ -262,6 +262,8 @@ for name in [f"loss{i}" for i in range(1, nloss + 1)] + st + mt:
     l = load(name)
     print(f"| {name} | {done['large_exact']} | {sum(int(r['polls']) for r in rows)} "
           f"| {sum(int(r['request_chunks_resent']) for r in rows)} | {l[0]:.2f}/{l[-1]:.2f} |")
+if not nboots:
+    sys.exit(0)
 print()
 print("Timing: median over boots of the per-boot medians, (range of the per-boot medians), microseconds.")
 print("Local = kcore in the guest, one vCPU, SSE2. ST/MT = offload to the single-/multi-threaded host server.")

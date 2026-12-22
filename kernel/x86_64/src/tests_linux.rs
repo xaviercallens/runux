@@ -250,7 +250,7 @@ pub fn run_all() -> bool {
         kprintln!("[LINUX] FAIL install");
         return false;
     }
-    let cases: [(&str, fn() -> bool); 12] = [
+    let cases: [(&str, fn() -> bool); 13] = [
         ("msrs", msrs),
         ("address_space", address_space),
         ("program_checks", program_checks),
@@ -263,6 +263,7 @@ pub fn run_all() -> bool {
         ("directories", directories),
         ("filesystem_full", filesystem_full),
         ("page_cache", page_cache),
+        ("offload_arguments", offload_arguments),
     ];
     let mut passed = 0;
     for (name, case) in cases {
@@ -395,29 +396,46 @@ pub fn sweep_worker() -> bool {
     status == Some(exit_status(0))
 }
 
+/// Most words that `offload=PORT,...` passes after the port (G4b).
+const MAX_OFFLOAD_ARGS: usize = 13;
+const OFFLOAD_ARGV: usize = 3 + MAX_OFFLOAD_ARGS;
+
+/// The argument vector of the offload client and its length: the program's
+/// name, the host's address in QEMU's user network, then the comma-separated
+/// words of `spec`, the port first. `None` past `MAX_OFFLOAD_ARGS` words after
+/// the port.
+fn offload_args(spec: &str) -> Option<([&[u8]; OFFLOAD_ARGV], usize)> {
+    let mut args: [&[u8]; OFFLOAD_ARGV] = [b""; OFFLOAD_ARGV];
+    let fixed: [&[u8]; 2] = [b"offload-guest", b"10.0.2.2"];
+    let mut len = 0;
+    for word in fixed.into_iter().chain(spec.split(',').map(str::as_bytes)) {
+        *args.get_mut(len)? = word;
+        len += 1;
+    }
+    Some((args, len))
+}
+
+/// `offload_args`: the port alone, further words, the most words, one too many.
+fn offload_arguments() -> bool {
+    let words = |spec: &str, want: &[&[u8]]| matches!(offload_args(spec), Some((a, n)) if a[..n] == *want);
+    words("17940", &[b"offload-guest", b"10.0.2.2", b"17940"])
+        && words("1,--seed,5", &[b"offload-guest", b"10.0.2.2", b"1", b"--seed", b"5"])
+        && offload_args("1,a,b,c,d,e,f,g,h,i,j,k,l,m").is_some_and(|(a, n)| n == OFFLOAD_ARGV && a[n - 1] == b"m")
+        && offload_args("1,a,b,c,d,e,f,g,h,i,j,k,l,m,n").is_none()
+}
+
 /// Step G4 (docs/CHANTIER_GPU_TPU.md): run the boot module as
 /// `offload-guest 10.0.2.2 PORT` (tools/offload), which sends INT8 matrix
 /// products to a server on the host through QEMU's user network and checks
 /// each result against `kcore::int8`. The status is `None` without a module
 /// or past the ten-minute deadline. `spec` is `PORT` or `PORT,ARG,ARG,...`
-/// (G4b, scripts/g4b_crossover.sh): the further words, at most
-/// `MAX_OFFLOAD_ARGS`, are passed after the port.
+/// (G4b, scripts/g4b_crossover.sh): see `offload_args`.
 pub fn offload_client(spec: &str) -> bool {
-    const MAX_OFFLOAD_ARGS: usize = 13;
     linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
-    let mut words = spec.split(',');
-    let port = words.next().unwrap_or("");
-    let mut args: [&[u8]; 3 + MAX_OFFLOAD_ARGS] = [b""; 3 + MAX_OFFLOAD_ARGS];
-    args[..3].copy_from_slice(&[b"offload-guest", b"10.0.2.2", port.as_bytes()]);
-    let mut len = 3;
-    for w in words {
-        if len == args.len() {
-            kprintln!("[G4] offload: more than {} arguments", MAX_OFFLOAD_ARGS);
-            return false;
-        }
-        args[len] = w.as_bytes();
-        len += 1;
-    }
+    let Some((args, len)) = offload_args(spec) else {
+        kprintln!("[G4] offload: more than {} arguments", MAX_OFFLOAD_ARGS);
+        return false;
+    };
     let status = mb2::module().and_then(|elf| run_module(elf, &args[..len], 60_000));
     kprintln!("[G4] offload client status {:?}", status);
     status == Some(exit_status(0))
