@@ -263,3 +263,55 @@ float32 path, not an integer one.
   bundle) before the experiment can say anything about offload to the TPU.
 - RunuX itself does not run on the TPU: it ran as a QEMU guest on the host
   CPU, and the TPU was only addressed by Python through TorchTPU.
+
+
+## Results of the third session (2026-12-22): the offload ran on a TPU
+
+Session 2 (same zone) lost its QEMU build at the configure step ("found no
+usable tomli", Python 3.10) and fell back to QEMU 6.2, so it added nothing.
+Session 3 installed `python3-tomli`, built **QEMU 10.2.1** on the VM and ran
+the whole experiment: VM lifetime about 629 s in asia-northeast1-b
+(at most 0.57 USD at the 3.24 USD/h cap price; the real spot charge was not
+read from the bill), deleted by the host trap, no node left.
+
+- Default RunuX boot under TCG on the VM: **50 of 50 checks, Linux module 13
+  of 13** (the `faults` failure of session 1 was the QEMU 6.2 TCG).
+- 3 pairs of offload boots (CPU server, then TPU server, alternated; guest
+  `-smp 1` under TCG, no KVM on the VM): every boot **exact, 100 of 100
+  random products and 4 of 4 large products bit-exact**, for both servers. The
+  TPU server's start-up self-check was exact (torch 2.15.0+cpu, device tpu,
+  float32, 0.72 s).
+
+Medians over 3 boots (range), microseconds per product:
+
+| shape | server | local (guest, TCG) | offload round trip | server compute | offload / local |
+|---|---|---|---|---|---|
+| 64^3 | cpu | 2285 | 1140 | 54 | 0.49 |
+| 64^3 | tpu | 2286 | 2209 | 1007 | 0.97 |
+| 128^3 | cpu | 17359 | 4858 | 398 | 0.28 |
+| 128^3 | tpu | 17370 | 6233 | 1489 | 0.36 |
+| 256^3 | cpu | 135260 | 19175 | 1598 | 0.14 |
+| 256^3 | tpu | 135192 | 20397 | 2619 | 0.15 |
+| 512^3 | cpu | 1070054 | 75049 | 3190 | 0.07 |
+| 512^3 | tpu | 1069898 | 92922 | 3758 | 0.09 |
+
+How to read it:
+- **The "local" column is the guest computing in software under TCG
+  emulation**, which is slow; offload therefore beats it at every size, and
+  that says little about the TPU. This is not the native-speed comparison of
+  G4b.
+- **The TPU server was slower than the host CPU server at every size** here
+  (server compute 1.0 to 3.8 ms against 0.05 to 3.2 ms; round trip 1.0 to 1.2
+  times the CPU one). The host has 44 AMD EPYC vCPUs with AVX2; one INT8
+  product of at most 512^3 does not amortise the TPU dispatch and transfer.
+  The TPU's advantage, if any, needs larger or batched products; not measured.
+- The round trip is dominated by the UDP transport through the emulated
+  network (tens of ms at 512^3), not by the compute.
+- Only 3 pairs, one VM, one zone; the ranges above are small but do not
+  amount to a statistical claim. KVM was not available, so no native-speed
+  guest.
+
+What this shows: RunuX, as a QEMU guest on a Cloud TPU VM, offloaded INT8
+matrix products to a TorchTPU server and got bit-exact results back, with the
+exactness verified against an int64 reference. It does not show a TPU speed-up,
+and the model work (JEPA-X, GWAYA) was not part of this session.

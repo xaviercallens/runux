@@ -39,7 +39,7 @@ cp "$TARGET/x86_64-unknown-none/release/x86_64_qemu_harness" "$STAGE/artifacts/"
 cp "$TARGET/tpu-bundle/x86_64-unknown-linux-gnu/release/offload-guest" "$STAGE/artifacts/"
 cp "$TARGET/tpu-bundle/x86_64-unknown-linux-gnu/release/offload-server" "$STAGE/artifacts/"
 cp "$REPO/scripts/x86_64_boot_test.sh" "$STAGE/scripts/"
-for f in bootstrap.sh experiment.sh watchdog.sh tpu_selfcheck.py summarize.py; do
+for f in bootstrap.sh experiment.sh watchdog.sh tpu_selfcheck.py summarize.py build_qemu.sh; do
     cp "$REPO/scripts/tpu/$f" "$STAGE/scripts/tpu/"
 done
 if [ -f "$REPO/tools/tpu_offload/server.py" ]; then
