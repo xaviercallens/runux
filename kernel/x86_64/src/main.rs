@@ -32,6 +32,7 @@ mod sched;
 mod seccomp;
 mod smp;
 mod smp_job;
+mod smp_rows;
 mod sync;
 mod syscall;
 mod testing;
@@ -292,6 +293,14 @@ pub extern "C" fn kmain() -> ! {
     let smpjob = mb2::command_line().and_then(|c| c.split_whitespace().find_map(|w| w.strip_prefix("smpjob=")));
     if let Some(rounds) = smpjob {
         if !smp_job::bench(9, rounds.parse().unwrap_or(0)) {
+            port::qemu_exit(0x11);
+        }
+    }
+    // Only on request: `multiboot2 <kernel> g4local=D:D:...` times INT8
+    // products on CPU 0 alone against every online CPU (G4b, docs/G4_OFFLOAD.md).
+    let g4local = mb2::command_line().and_then(|c| c.split_whitespace().find_map(|w| w.strip_prefix("g4local=")));
+    if let Some(dims) = g4local {
+        if !smp_rows::bench(dims, 7, "G4B") {
             port::qemu_exit(0x11);
         }
     }

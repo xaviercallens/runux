@@ -399,7 +399,12 @@ globals and CR3. Two smaller gaps from H5b itself:
 
 - jobs cannot take input data from memory: passing a buffer needs a rule
   for who owns it while the job runs (a `SpinLock`, or handing over pages
-  that no one else maps) and, for user memory, TLB shootdown;
+  that no one else maps) and, for user memory, TLB shootdown. G4b
+  (`smp_rows.rs`, [G4_OFFLOAD.md](G4_OFFLOAD.md)) does it for kernel buffers
+  only: a second slot carries the addresses of a block of rows, and the
+  `kcore::job::step` states are the ownership rule (the AP alone writes its
+  rows until CPU 0 takes `DONE` back). A user program still cannot hand its
+  own memory to an AP;
 - a job runs with interrupts masked, so a long job delays the AP's timer
   and cannot be preempted; running jobs with interrupts on needs the
   per-CPU state of item 1 for anything the interrupt handler touches.
