@@ -118,7 +118,7 @@ cp "$WORKER" "$WORK/tamper/worker"
 python3 -c 'import sys; f = open(sys.argv[1], "r+b"); f.seek(4096); b = f.read(1); f.seek(4096); f.write(bytes([b[0] ^ 1]))' "$WORK/tamper/worker"
 "$COMPANION" --kernel "$KERNEL" --module "$WORK/tamper/worker" --manifest "$HASHES" >"$WORK/tamper.log" 2>&1
 TAMPER_RC=$?
-if [ "$TAMPER_RC" -eq 3 ] && ! grep -q "VM started" "$WORK/tamper.log"; then
+if [ "$TAMPER_RC" -eq 3 ] && grep -q "REFUSED: worker" "$WORK/tamper.log" && ! grep -q "VM started" "$WORK/tamper.log"; then
     row "changed worker is refused" PASS "exit 3, no VM started"
 else
     row "changed worker is refused" FAIL "exit $TAMPER_RC"

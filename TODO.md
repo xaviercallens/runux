@@ -25,7 +25,8 @@ Prendre une tâche : ouvrir une issue avec son identifiant.
 - [x] Ajouter `cargo-deny` à la CI avec la liste de licences de `docs/REUSE.md` — fait quand une dépendance GPL fait échouer la CI dans un essai. (#7)
 
 ### Preuves honnêtes (X0)
-- [x] Script qui compte `sorry`, `admit` et `axiom` dans RunuX et rusty-SUNDIALS — fait quand il tourne en CI et échoue si un compte augmente. (#8 pour RunuX : 0 `sorry`, 0 `admit`, 0 `axiom` sur 12 fichiers, échec en CI si un compte monte ; SUNDIALS#98 ajoute le script de comptage de rusty-SUNDIALS : 17 `sorry`, 33 `axiom` ; son exécution en CI n'a pas été vérifiée ici)
+- [x] X0a RunuX : script qui compte `sorry`, `admit` et `axiom`, échoue en CI si un compte monte. (#8 : 0 `sorry`, 0 `admit`, 0 `axiom` sur 12 fichiers)
+- [ ] X0b rusty-SUNDIALS : lancer `scripts/proof_debt.py` dans la CI de rusty-SUNDIALS, échec si un compte monte. (script ajouté par SUNDIALS#98 : 17 `sorry`, 33 `axiom` ; aucun workflow ne l'appelle)
 - [x] README de rusty-SUNDIALS : remplacer « formally verified » par le vrai état (mesuré le 2026-12-20 sur `70c1d1c` : 17 `sorry`, 33 `axiom` dans le code) — fait quand la PR est fusionnée. (SUNDIALS#98, SUNDIALS#99)
 
 ### Build reproductible (X1)
