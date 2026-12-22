@@ -40,8 +40,16 @@ for tool in qemu-system-x86_64 grub-mkrescue; do
     fi
 done
 
-echo "[1/3] Building kernel/x86_64 (release, x86_64-unknown-none)..."
-(cd "$REPO_ROOT/kernel/x86_64" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release)
+# RUNUX_KERNEL: a prebuilt kernel image to boot instead of building one (a TPU
+# VM has no Rust toolchain; scripts/tpu/ ships the image with its SHA-256).
+if [ -n "${RUNUX_KERNEL:-}" ]; then
+    echo "[1/3] Using the prebuilt kernel $RUNUX_KERNEL"
+    KERNEL="$RUNUX_KERNEL"
+    [ -f "$KERNEL" ] || { echo "ERROR: RUNUX_KERNEL=$KERNEL is not a file" >&2; exit 1; }
+else
+    echo "[1/3] Building kernel/x86_64 (release, x86_64-unknown-none)..."
+    (cd "$REPO_ROOT/kernel/x86_64" && CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release)
+fi
 
 echo "[2/3] Building Multiboot2 GRUB ISO..."
 mkdir -p "$ISO_ROOT/boot/grub"
@@ -72,6 +80,7 @@ QEMU_L_ARGS=()
 if [ -n "${QEMU_DATA_DIR:-}" ]; then QEMU_L_ARGS=(-L "$QEMU_DATA_DIR"); fi
 # Test disks for C48, rewritten on every run (the kernel writes to them): one
 # each for virtio-blk, modern virtio-scsi and legacy-only virtio-scsi.
+mkdir -p "$TARGET_DIR"
 DATA_DISK="$TARGET_DIR/virtio-test-bios.img"
 python3 - "$DATA_DISK" "$DATA_DISK.scsi" "$DATA_DISK.legacy" <<'PY'
 import sys

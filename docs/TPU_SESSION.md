@@ -1,0 +1,196 @@
+# TPU session: RunuX and TorchTPU on one spot Cloud TPU v6e-1 VM
+
+Step toward G4 "TPU" of [CHANTIER_GPU_TPU.md](CHANTIER_GPU_TPU.md): run the
+RunuX guest of [G4_OFFLOAD.md](G4_OFFLOAD.md) on a Cloud TPU VM and offload
+its INT8 products to the TPU through TorchTPU, with the CPU server on the same
+VM as baseline. This page describes the scripts and what was checked before
+any money is spent. **No TPU VM has been created yet: there are no TPU
+figures here.**
+
+## Cost
+
+One v6e-1 is one Trillium chip. On 2026-12-22 the Cloud TPU pricing page
+lists v6e on demand at 2.70 USD per chip-hour (us-east1, us-east5),
+2.97 (europe-west4); it gives no spot price ("spot prices are dynamic and can
+change up to once every 30 days"). A third-party listing gives 1.40 USD for
+us-east5 spot (not checked against Google). `run_session.sh` therefore takes
+the price as an argument, read by the operator on the day, and refuses to
+start if `price x max-hours + overhead` exceeds the budget (5 USD by
+default). With 1.40 USD/h and the default 1.5 h: 2.35 USD. Even at the
+on-demand price, 1.5 h is 4.30 USD. The VM lives at most `--max-hours`
+(watchdog below).
+
+## Files
+
+| File | Runs on | Does |
+|---|---|---|
+| `scripts/tpu/make_bundle.sh OUT` | build host | builds the kernel, the static G4 client (`offload-guest`, boot module and digest tool) and the static CPU server; packs them with the VM scripts, `SOURCE.txt` and `SHA256SUMS`; prints the tarball and the SHA-256 of `SHA256SUMS` |
+| `scripts/tpu/run_session.sh` | build host | price check, creates ONE spot v6e-1, runs the session, downloads the results, always deletes the VM and checks that none is left |
+| `scripts/tpu/watchdog.sh` | VM, startup-script | deletes the VM at the deadline through the Cloud TPU API, even if the build host is gone |
+| `scripts/tpu/bootstrap.sh` | VM | checks the bundle, installs QEMU/GRUB packages and TorchTPU in a venv, writes `env.json` |
+| `scripts/tpu/experiment.sh` | VM | TorchTPU self-check, RunuX default boot, offload boots CPU/TPU alternated, `results.json` |
+| `scripts/tpu/tpu_selfcheck.py` | VM | TPU present; INT8 product exact on the device, per path |
+| `scripts/tpu/summarize.py` | VM | `results.json` and a Markdown table |
+| `scripts/tpu/test_run_session.sh` | build host | guard-rail tests of `run_session.sh` with a fake `gcloud` |
+| `tools/tpu_offload/server.py` | VM | the TPU server; written separately (interface below) |
+
+`scripts/x86_64_boot_test.sh` takes `RUNUX_KERNEL=FILE` to boot a prebuilt
+kernel instead of building one (the VM has no Rust toolchain); everything
+else in that script, checks included, is the one CI runs.
+
+## Use
+
+```sh
+scripts/tpu/make_bundle.sh /some/dir          # prints BUNDLE=... and SUMS_SHA256=...
+scripts/tpu/test_run_session.sh               # guard rails, no cloud call
+scripts/tpu/run_session.sh --project P --zone us-east5-b --price-per-hour 1.40 \
+    --bundle BUNDLE --sums-sha256 SUMS --dry-run          # prints every gcloud command, runs none
+scripts/tpu/run_session.sh --project P --zone us-east5-b --price-per-hour 1.40 \
+    --bundle BUNDLE --sums-sha256 SUMS [--max-hours 1.5] [--experiment-args "--boots 7"]
+```
+
+v6e-1 is listed (`gcloud compute tpus accelerator-types list`) in
+us-central1-a/b, us-east1-d, us-east5-a/b, europe-west4-a, us-south1-a and
+asia-northeast1-b for the project; the listing does not show spot capacity
+or quota. TPU software version: `v2-alpha-tpuv6e`, the only one Google lists
+for v6e.
+
+Results land in `--results` (default `./tpu-results/NAME`):
+`runux-results/results.json`, every boot's log and serial output, the server
+logs, `selfcheck.json`, `env.json`, `pip-freeze.txt`, `runux-bootstrap.log`,
+and `session.json` (name, zone, price, estimate, times, exit status).
+
+## What a session does
+
+1. **Host, before anything is created.** Price check (exit 4 if over
+   budget). The bundle's `SHA256SUMS` must hash to `--sums-sha256` (exit 4).
+   No TPU node of the name prefix may exist in the zone (exit 4).
+2. **Create.** `gcloud compute tpus tpu-vm create NAME --accelerator-type=v6e-1
+   --version=v2-alpha-tpuv6e --spot --scopes=cloud-platform`, a unique name
+   (`runux-t3-MMDD-HHMMSS-RANDOM`), labels, metadata `runux-deadline`,
+   `runux-node`, `runux-zone`, `runux-project`, and `watchdog.sh` as
+   `startup-script`.
+3. **Watchdog.** Started by the VM itself at boot, before the host connects.
+   At `start + max-hours - 5 min` it sends `DELETE
+   tpu.googleapis.com/v2/projects/P/locations/Z/nodes/NAME` with the VM's
+   service-account token, every minute; ten minutes later, if the node still
+   exists, it powers the VM off. The host waits until `watchdog.sh --check`
+   reports the loop running and a 200 to a GET of the node, or stops (and
+   deletes). A GET proves the token works, not that the service account may
+   delete: that needs `tpu.nodes.delete` (the default compute service
+   account has it through the Editor role, if the project still grants it).
+4. **Run.** Copy the bundle, `bootstrap.sh --sums-sha256 ...`, then
+   `experiment.sh`, under a host-side time limit that ends 5 minutes before
+   the watchdog's deadline.
+5. **Results** are downloaded whatever the experiment's status.
+6. **Always** (trap on exit, error, Ctrl-C, TERM, HUP): kill the running
+   `gcloud` call, delete the node (3 tries), list the zone's nodes, and exit 3
+   with the command to delete by hand if the node or any other of the prefix
+   is still listed. The gcloud calls run in the background and are waited
+   for, so a signal reaches the cleanup at once instead of after the current
+   ssh.
+
+## On the VM
+
+`bootstrap.sh`:
+- packages: `qemu-system-x86 grub-pc-bin grub-common xorriso mtools
+  google-perftools python3-venv` (`ovmf grub-efi-amd64-bin` with `--uefi`;
+  not needed: RunuX boots by BIOS GRUB Multiboot2), waiting up to 15 min for
+  the dpkg lock (unattended upgrades at first boot);
+- Python 3.11 or later (torch_tpu requires it): the newest of 3.13, 3.12,
+  3.11 present, otherwise `python3.11` from the archive (Ubuntu 22.04 ships
+  3.10);
+- `pip install torch_tpu==0.3.0 torch==2.15.0 libtpu==0.0.55 numpy
+  --extra-index-url https://download.pytorch.org/whl/cpu`, the install of the
+  [torch_tpu README](https://github.com/google-pytorch/torch_tpu) with pinned
+  versions. Why torch 2.15.0: torch_tpu 0.3.0 contains glue libraries for
+  torch 2.11 to 2.15 only; with torch 2.16.0 (the newest, which pip picks
+  otherwise) `import torch` fails with an undefined symbol
+  (`c10d::Work::getCompletionKey`). Checked on 2026-12-22 by installing the
+  wheels on an x86-64 host without TPU: with 2.15.0 the import succeeds and
+  `torch.tpu` exists; there is no device to go further. tcmalloc is preloaded
+  (`LD_PRELOAD`) as torch_tpu asks.
+
+`experiment.sh`:
+1. `tpu_selfcheck.py`: `torch.accelerator.current_accelerator()` must be
+   `tpu` with at least one device; then six ways of computing `a b^T` on the
+   device (`int32` matmul, `torch._int_mm`, float32 at precision highest,
+   high and medium, bfloat16), each compared bit for bit with an int64 NumPy
+   product on random shapes up to 512 x 512 x 512 and on the extreme values
+   (k = 512, every entry -128: sum 2^23). A path is exact only if exact on
+   every case. bfloat16 output cannot hold sums above 256 exactly and is
+   expected to fail; it is there to show that the check can fail. On the CPU
+   (`--device cpu`, a test of the script) the first five are exact and
+   bfloat16 is not.
+2. RunuX default boot, `x86_64_boot_test.sh` with the prebuilt kernel, under
+   TCG; again under KVM if `/dev/kvm` is usable (nested virtualisation is not
+   expected on a TPU VM, so TCG is the plan).
+3. `--boots` (7) pairs of offload boots, CPU server then TPU server, guest
+   `-smp 1` pinned to `--guest-cpus` (2,3), server on the other CPUs: 100
+   random products checked bit for bit, `--large` shapes (64:128:256:512)
+   timed local against offload, `--large-samples` (5) each, digests
+   recomputed on the VM. Under TCG the guest's local `kcore` time is that of
+   an emulated CPU, so "offload / local" measures the offload against TCG,
+   not against a real CPU; the CPU-server boots are the reference for what
+   the TPU adds.
+
+The guest reaches the server at 10.0.2.2:PORT, which QEMU's user network
+delivers to 127.0.0.1:PORT on the VM. The guest is the client, so no
+`hostfwd` is needed.
+
+### Interface of `tools/tpu_offload/server.py`
+
+`experiment.sh` calls `python server.py --listen 127.0.0.1:PORT --device tpu`.
+The server must speak the UDP protocol of `tools/offload/src/lib.rs` (the
+guest is unchanged), compute `c = a b^T` exactly in int32 on the device, run
+until SIGTERM, and print one line per product,
+`offload-server: computed shape=MxKxN threads=1 us=T` (T from the complete
+request to the encoded result), as `offload-server` does, so compute and
+transport can be told apart. If the bundle has no `server.py`, the TPU boots
+are skipped and the log says so.
+
+## Checked on the build host (2026-12-22)
+
+- `run_session.sh --dry-run`: prints list, create (with `--spot`,
+  `v6e-1`, watchdog), ssh, scp, delete and the final list; no gcloud call
+  runs.
+- `test_run_session.sh`, fake `gcloud` on `PATH`: 17 of 17 checks. Over
+  budget refused with no gcloud call; dry run makes no call; existing node
+  of the prefix refused; failed experiment, failed (partial) create and
+  SIGTERM during the run all end with the node deleted and the zone listed
+  after the delete; a delete that does nothing is reported as LEFTOVER (exit
+  3); a passing session downloads the results; a bundle hash mismatch is
+  refused.
+- `bash -n` and shellcheck 0.12.0 (`shellcheck -x`) on every script of
+  `scripts/tpu/` and on `x86_64_boot_test.sh`: no finding.
+- `bootstrap.sh --verify-only`: accepts the bundle; refuses a wrong
+  `--sums-sha256` and a bundle with one byte added to `offload-guest`.
+- **RunuX default boot with the Ubuntu 24.04 packages, TCG, no KVM.**
+  `qemu-system-x86 1:8.2.2+ds-0ubuntu1.20` (noble-updates; QEMU 8.2.2),
+  `seabios 1.16.3-2`, and the libraries it needs that the build host lacks,
+  were downloaded from archive.ubuntu.com, checked against the SHA-256 of the
+  archive's `Packages` index, and unpacked without root (`dpkg -x`); the ISO
+  was built with the same release's `grub-pc-bin`/`grub-common`
+  2.12-1ubuntu7.3, `xorriso` 1:1.5.6-1.1ubuntu3 and `mtools` 4.0.43-1build1
+  (`grub-mkrescue -d` pointing at the unpacked modules). The boot script with
+  the prebuilt kernel and `-accel tcg`: PASS, 50/50 capabilities, 87 s on the
+  loaded build host (one boot, not a timing). CI already boots under TCG on
+  GitHub's ubuntu-24.04 runners with the apt packages. QEMU
+  unpacked outside `/usr` needs `QEMU_MODULE_DIR` (TCG is a loadable module
+  in Ubuntu's build: without it, "could not load module for type
+  'tcg-accel-ops'") and `-L` for its firmware; an apt install needs neither.
+- The whole VM side (`bootstrap.sh --verify-only`, then `experiment.sh` on
+  the unpacked bundle with that QEMU, TCG, 2 boot pairs, shapes 64 and 128,
+  and a stand-in for `server.py` that runs the CPU server): self-check
+  reports no TPU (expected here) and the run goes on; default boots pass
+  under TCG and KVM; every offload boot bit-exact; `results.json` written.
+
+## Not verified
+
+- Anything on a real TPU VM: whether `v2-alpha-tpuv6e` is Ubuntu 22.04 or
+  24.04 (bootstrap handles both), whether `/dev/kvm` exists there, the
+  TorchTPU device and exactness, the watchdog's DELETE permission, spot
+  availability and quota in the zone, and the time and cost of a session.
+- `tools/tpu_offload/server.py` (another task).
+- No timing comparison was made here: the boots above were run to check
+  correctness, once each, on a shared and loaded host.
