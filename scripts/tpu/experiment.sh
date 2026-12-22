@@ -25,7 +25,14 @@
 # only calls it):
 #   python server.py --listen 127.0.0.1:PORT --device tpu|cpu
 #   - speaks the UDP protocol of tools/offload/src/lib.rs (the guest is
-#     unchanged), computes c = a b^T exactly in int32 on the device;
+#     unchanged), computes c = a b^T on the device, in float32 by default
+#     (exact for these shapes, checked by its start-up self-check) or in
+#     int32 with --arith int32;
+#   - runs its self-check before binding the socket, prints
+#     "offload-server: self-check exact (...)" then "... listening on UDP ..."
+#     (the guest is only booted once "listening" is printed, at most
+#     --listen-timeout s, default 600: on a TPU the self-check compiles
+#     several shapes), or exits 3 after "SELF-CHECK FAILED";
 #   - runs until SIGTERM;
 #   - prints, like offload-server, one line per product:
 #     "offload-server: computed shape=MxKxN threads=1 us=T" (T: from the
@@ -35,6 +42,7 @@
 # Usage: experiment.sh --out DIR [--boots N] [--large D:D:...] [--large-samples S]
 #          [--requests N] [--port P] [--accel auto|kvm|tcg] [--venv DIR]
 #          [--server PATH] [--device tpu|cpu] [--guest-cpus LIST] [--timeout S]
+#          [--listen-timeout S]
 #          [--skip-selfcheck] [--skip-default-boot]
 set -uo pipefail
 BUNDLE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -50,6 +58,7 @@ SERVER_PY="$BUNDLE/tools/tpu_offload/server.py"
 DEVICE=tpu
 GUEST_CPUS=2,3
 TIMEOUT=1800
+LISTEN_TIMEOUT=600
 SELFCHECK=1
 DEFAULT_BOOT=1
 while [ $# -gt 0 ]; do
@@ -66,6 +75,7 @@ while [ $# -gt 0 ]; do
         --device) DEVICE="$2"; shift 2 ;;
         --guest-cpus) GUEST_CPUS="$2"; shift 2 ;;
         --timeout) TIMEOUT="$2"; shift 2 ;;
+        --listen-timeout) LISTEN_TIMEOUT="$2"; shift 2 ;;
         --skip-selfcheck) SELFCHECK=0; shift ;;
         --skip-default-boot) DEFAULT_BOOT=0; shift ;;
         *) echo "experiment: unknown argument $1" >&2; exit 2 ;;
@@ -149,6 +159,27 @@ offload_boot() {
     shift 2
     taskset -c "$SERVER_CPUS" "$@" > "$OUT/$name.server" 2>&1 &
     spid=$!
+    # The server self-checks before it binds: boot the guest only once it listens.
+    local waited=0
+    until grep -aq listening "$OUT/$name.server"; do
+        if ! kill -0 "$spid" 2> /dev/null; then
+            wait "$spid" 2> /dev/null
+            log "$name: FAIL (server exited before listening): $(tail -3 "$OUT/$name.server" | tr '\n' ' ')"
+            echo "FAIL (server exited before listening)" > "$OUT/$name.verdict"
+            FAILED=1
+            return
+        fi
+        if [ "$waited" -ge $((LISTEN_TIMEOUT * 2)) ]; then
+            kill "$spid" 2> /dev/null; wait "$spid" 2> /dev/null
+            log "$name: FAIL (server not listening after $LISTEN_TIMEOUT s): $(tail -3 "$OUT/$name.server" | tr '\n' ' ')"
+            echo "FAIL (server not listening after $LISTEN_TIMEOUT s)" > "$OUT/$name.verdict"
+            FAILED=1
+            return
+        fi
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    log "$name: server up after ~$((waited / 2)) s: $(grep -a -m1 'self-check' "$OUT/$name.server" || echo 'no self-check line') | $(grep -a -m1 listening "$OUT/$name.server")"
     cut -d' ' -f1-3 /proc/loadavg > "$OUT/$name.load"
     RUNUX_KERNEL="$KERNEL" RUNUX_SMP=1 RUNUX_MODULE="$GUEST" SERIAL_OUT="$OUT/$name.serial" \
         RUNUX_CMDLINE="offload=$PORT,--seed,$seed,--window,32,--requests,$REQUESTS,--samples,3,--large,$LARGE,--large-samples,$LARGE_SAMPLES" \

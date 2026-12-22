@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
 # TPU session: RunuX and TorchTPU on one spot Cloud TPU v6e-1 VM
 
 Step toward G4 "TPU" of [CHANTIER_GPU_TPU.md](CHANTIER_GPU_TPU.md): run the
@@ -17,8 +18,9 @@ us-east5 spot (not checked against Google). `run_session.sh` therefore takes
 the price as an argument, read by the operator on the day, and refuses to
 start if `price x max-hours + overhead` exceeds the budget (5 USD by
 default). With 1.40 USD/h and the default 1.5 h: 2.35 USD. Even at the
-on-demand price, 1.5 h is 4.30 USD. The VM lives at most `--max-hours`
-(watchdog below).
+on-demand price, 1.5 h is 4.30 USD. The host trap deletes the VM; the
+watchdog deletes it at the deadline if the host is gone (permission checked
+at start); powering off does not stop TPU billing.
 
 ## Files
 
@@ -73,12 +75,17 @@ and `session.json` (name, zone, price, estimate, times, exit status).
 3. **Watchdog.** Started by the VM itself at boot, before the host connects.
    At `start + max-hours - 5 min` it sends `DELETE
    tpu.googleapis.com/v2/projects/P/locations/Z/nodes/NAME` with the VM's
-   service-account token, every minute; ten minutes later, if the node still
-   exists, it powers the VM off. The host waits until `watchdog.sh --check`
-   reports the loop running and a 200 to a GET of the node, or stops (and
-   deletes). A GET proves the token works, not that the service account may
-   delete: that needs `tpu.nodes.delete` (the default compute service
-   account has it through the Editor role, if the project still grants it).
+   service-account token, then again every minute until a GET of the node
+   answers 404. It never powers the VM off: that would stop the watchdog
+   itself, and powering off the guest of a TPU VM neither deletes the node
+   nor reliably stops TPU billing. The host waits until `watchdog.sh --check`
+   reports the loop running, a 200 to a GET of the node, and
+   `delete_perm=granted` from `POST
+   cloudresourcemanager.googleapis.com/v1/projects/P:testIamPermissions`
+   with `{"permissions":["tpu.nodes.delete"]}`. Otherwise it exits 1 before
+   copying anything, and the trap deletes the VM (the default compute
+   service account has `tpu.nodes.delete` through the Editor role, if the
+   project still grants it).
 4. **Run.** Copy the bundle, `bootstrap.sh --sums-sha256 ...`, then
    `experiment.sh`, under a host-side time limit that ends 5 minutes before
    the watchdog's deadline.
@@ -142,8 +149,13 @@ delivers to 127.0.0.1:PORT on the VM. The guest is the client, so no
 
 `experiment.sh` calls `python server.py --listen 127.0.0.1:PORT --device tpu`.
 The server must speak the UDP protocol of `tools/offload/src/lib.rs` (the
-guest is unchanged), compute `c = a b^T` exactly in int32 on the device, run
-until SIGTERM, and print one line per product,
+guest is unchanged), compute `c = a b^T` on the device (float32 by default,
+exact for these shapes as its self-check verifies; `--arith int32`
+optional), run its self-check and then print a line containing `listening`
+once the socket is bound (experiment.sh boots the guest only after that
+line, waiting at most `--listen-timeout`, default 600 s, and logs the
+self-check line; if the server exits first, the boot fails with the
+server's last lines), run until SIGTERM, and print one line per product,
 `offload-server: computed shape=MxKxN threads=1 us=T` (T from the complete
 request to the encoded result), as `offload-server` does, so compute and
 transport can be told apart. If the bundle has no `server.py`, the TPU boots
@@ -189,7 +201,8 @@ are skipped and the log says so.
 
 - Anything on a real TPU VM: whether `v2-alpha-tpuv6e` is Ubuntu 22.04 or
   24.04 (bootstrap handles both), whether `/dev/kvm` exists there, the
-  TorchTPU device and exactness, the watchdog's DELETE permission, spot
+  TorchTPU device and exactness, the watchdog's actual DELETE (the
+  permission is checked at start, the call itself only at the deadline), spot
   availability and quota in the zone, and the time and cost of a session.
 - `tools/tpu_offload/server.py` (another task).
 - No timing comparison was made here: the boots above were run to check

@@ -69,7 +69,8 @@ def main() -> int:
         for s in servers:
             name = f"{s}{i}"
             log = read(os.path.join(out, f"{name}.log"))
-            if not log:
+            verdict = read(os.path.join(out, f"{name}.verdict")).strip()
+            if not log and not verdict:
                 continue
             bench = [fields(l) for l in log.splitlines() if l.startswith("G4B BENCH")]
             computed = [fields(l) for l in read(os.path.join(out, f"{name}.server")).splitlines()
@@ -77,7 +78,7 @@ def main() -> int:
             loads = [float(l.split()[0]) for l in read(os.path.join(out, f"{name}.load")).splitlines() if l.strip()]
             res["offload_boots"].append({
                 "name": name, "server": s, "order": len(res["offload_boots"]),
-                "verdict": read(os.path.join(out, f"{name}.verdict")).strip(),
+                "verdict": verdict,
                 "done": next((l for l in log.splitlines() if l.startswith("G4 DONE")), None),
                 "ping": next((fields(l) for l in log.splitlines() if l.startswith("G4 PING")), None),
                 "bench": bench, "server_computed": computed, "load_1min": loads,

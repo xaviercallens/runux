@@ -46,7 +46,8 @@ case "$1 $2 $3 $4" in
         cmd=""
         for a in "${args[@]}"; do case "$a" in --command=*) cmd="${a#--command=}" ;; esac; done
         case "$cmd" in
-            *"watchdog.sh --check"*) echo "deadline=1 now=0 node=$name"; echo "loop=running"; echo "get_http=200" ;;
+            *"watchdog.sh --check"*) echo "deadline=1 now=0 node=$name"; echo "loop=running"; echo "get_http=200"
+                if [ "${FAKE_NO_DELETE_PERM:-0}" = 1 ]; then echo "delete_perm=missing"; else echo "delete_perm=granted"; fi ;;
             *experiment.sh*)
                 [ "${FAKE_EXPERIMENT_SLOW:-0}" = 1 ] && sleep 30
                 [ "${FAKE_EXPERIMENT_FAIL:-0}" = 1 ] && { echo "experiment failed" >&2; exit 1; }
@@ -136,6 +137,11 @@ SUMS="$(printf '%064d' 0)"
 run --price-per-hour 1.4; st=$?
 SUMS="$SUMS_SAVED"
 check "9 bundle hash mismatch refused (exit 4), nothing created" '[ $st -eq 4 ] && [ "$(calls create)" -eq 0 ]'
+
+: > "$WORK/state"
+FAKE_NO_DELETE_PERM=1 run --price-per-hour 1.4; st=$?
+check "10 no tpu.nodes.delete: exit 1, no scp, deleted, nothing left" \
+    '[ $st -eq 1 ] && [ "$(calls scp)" -eq 0 ] && [ "$(calls delete)" -ge 1 ] && [ ! -s "$WORK/state" ] && grep -q "lacks tpu.nodes.delete" "$WORK/out"'
 
 echo "test_run_session: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

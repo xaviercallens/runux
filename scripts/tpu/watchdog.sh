@@ -6,8 +6,10 @@
 #
 # At the deadline it deletes the TPU node through the Cloud TPU REST API with
 # the VM's own service-account token (the VM is created with the
-# cloud-platform scope), retrying every minute; if the node still exists ten
-# minutes after the deadline it also powers the VM off.
+# cloud-platform scope), retrying every minute until a GET of the node
+# answers 404. It never powers the VM off: that would stop the watchdog, and
+# powering off the guest of a TPU VM neither deletes the node nor reliably
+# stops TPU billing.
 #
 # Instance metadata it reads (set by run_session.sh at creation):
 #   runux-deadline  Unix time (UTC) at which the node must be gone
@@ -19,11 +21,12 @@
 #   watchdog.sh            install: copy to /var/lib/runux/ and start the
 #                          loop detached (systemd-run, else setsid nohup)
 #   watchdog.sh --run      the loop itself
-#   watchdog.sh --check    print the deadline, whether the loop runs, and the
-#                          HTTP status of a read-only GET of the node (200
-#                          means the token may read it; deletion needs the
-#                          tpu.nodes.delete permission too, which a GET cannot
-#                          show)
+#   watchdog.sh --check    print the deadline, whether the loop runs, the
+#                          HTTP status of a read-only GET of the node, and
+#                          whether the service account holds
+#                          tpu.nodes.delete on the project
+#                          (cloudresourcemanager testIamPermissions):
+#                          delete_perm=granted or delete_perm=missing
 set -uo pipefail
 MD=http://metadata.google.internal/computeMetadata/v1
 LOG=/var/log/runux-watchdog.log
@@ -37,14 +40,18 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$LOG"; }
 case "${1:-}" in
     --run)
         DEADLINE="$(attr runux-deadline)"
-        case "$DEADLINE" in ''|*[!0-9]*) log "no valid runux-deadline in the metadata; powering off in 60 s"; sleep 60; poweroff; exit 1 ;; esac
+        case "$DEADLINE" in ''|*[!0-9]*) log "no valid runux-deadline in the metadata; deleting the node now"; DEADLINE=0 ;; esac
         log "watchdog: node $(attr runux-node) deleted at $(date -u -d "@$DEADLINE" +%FT%TZ)"
         while [ "$(date +%s)" -lt "$DEADLINE" ]; do sleep 30; done
-        for attempt in $(seq 1 30); do
+        attempt=0
+        while :; do
+            attempt=$((attempt + 1))
             code="$(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: Bearer $(token)" "$(node_url)")"
             log "watchdog: DELETE attempt $attempt: HTTP $code"
-            if [ "$attempt" -ge 10 ]; then log "watchdog: node still here 10 min after the deadline; powering off"; poweroff; fi
             sleep 60
+            code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(token)" "$(node_url)")"
+            if [ "$code" = 404 ]; then log "watchdog: node gone (GET HTTP 404)"; break; fi
+            log "watchdog: node still present (GET HTTP $code); retrying"
         done
         ;;
     --check)
@@ -55,6 +62,15 @@ case "${1:-}" in
             echo "loop=absent"
         fi
         echo "get_http=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(token)" "$(node_url)")"
+        perms="$(curl -s -X POST -H "Authorization: Bearer $(token)" -H "Content-Type: application/json" \
+            -d '{"permissions":["tpu.nodes.delete"]}' -w '\n%{http_code}' \
+            "https://cloudresourcemanager.googleapis.com/v1/projects/$(attr runux-project):testIamPermissions")"
+        echo "perm_http=$(tail -n 1 <<< "$perms")"
+        if head -n -1 <<< "$perms" | python3 -c 'import json,sys; sys.exit(0 if "tpu.nodes.delete" in json.load(sys.stdin).get("permissions", []) else 1)' 2> /dev/null; then
+            echo "delete_perm=granted"
+        else
+            echo "delete_perm=missing"
+        fi
         ;;
     "")
         mkdir -p /var/lib/runux

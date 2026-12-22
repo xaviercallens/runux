@@ -10,7 +10,8 @@
 #   3. Creates the VM: --spot, v6e-1, a unique name, the cloud-platform scope,
 #      and watchdog.sh as startup-script with a deadline in the metadata: the
 #      VM deletes itself at the deadline even if this host dies.
-#   4. Checks that the watchdog runs and may read its node, copies the
+#   4. Checks that the watchdog runs, may read its node and holds
+#      tpu.nodes.delete (else exit 1, and the trap deletes the VM), copies the
 #      bundle (make_bundle.sh), runs bootstrap.sh then experiment.sh, and
 #      downloads the results to --results.
 #   5. ALWAYS (trap on exit, error, Ctrl-C, TERM) deletes the VM, then lists
@@ -196,8 +197,13 @@ if [ "$DRY" -eq 0 ]; then
     # The startup-script may still be starting.
     for ((i = 0; ; i++)); do
         CHECK="$(ssh_vm 120 "sudo /var/lib/runux/watchdog.sh --check" || true)"
-        grep -q "loop=running" <<< "$CHECK" && grep -q "get_http=200" <<< "$CHECK" && break
-        [ "$i" -lt 8 ] || die "watchdog not running or cannot read its node: $(tr '\n' ' ' <<< "$CHECK")" 1
+        grep -q "loop=running" <<< "$CHECK" && grep -q "get_http=200" <<< "$CHECK" \
+            && grep -q "delete_perm=granted" <<< "$CHECK" && break
+        # A definite "missing" will not change by waiting: stop now (the trap deletes).
+        grep -q "loop=running" <<< "$CHECK" && grep -q "get_http=200" <<< "$CHECK" \
+            && grep -q "delete_perm=missing" <<< "$CHECK" \
+            && die "the VM's service account lacks tpu.nodes.delete, so the watchdog could not delete it: $(tr '\n' ' ' <<< "$CHECK")" 1
+        [ "$i" -lt 8 ] || die "watchdog not running, cannot read its node, or lacks tpu.nodes.delete: $(tr '\n' ' ' <<< "$CHECK")" 1
         sleep 15
     done
     echo "run_session: watchdog: $(tr '\n' ' ' <<< "$CHECK")"
