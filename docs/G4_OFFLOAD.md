@@ -162,7 +162,9 @@ What would change:
 3. **Accelerator inside the guest.** Passing the GPU itself to RunuX (VFIO)
    is out of scope (CHANTIER_GPU_TPU.md): the host keeps the vendor driver.
    virtio-gpu (G5) is the standard device for the other direction.
-4. **TPU.** Same protocol, server on a TPU VM through JAX/PJRT. Paid: not run.
+4. **TPU.** Same protocol, server on a TPU VM. Prepared but not run: a
+   Python server with the same protocol computing with torch, CPU or
+   TorchTPU ([below](#tpu-preparation-a-python-server-with-the-same-protocol)).
 5. **Security.** This server trusts the guest and the local network; a real
    service would bound memory per client (the server here remembers at most
    1024 requests) and authenticate the channel.
@@ -436,3 +438,127 @@ local code. What would move it:
    bit-exact check (INT8 products with `i32` sums are exact on GPU tensor
    cores too). A TPU through JAX/PJRT on a TPU VM adds a network hop, so it
    needs larger products still. No GPU, TPU or paid resource was used here.
+
+## TPU preparation: a Python server with the same protocol
+
+2026-12-22. `tools/tpu_offload/server.py` answers the guest exactly as
+`offload-server` does, and computes the product with torch: on the host CPU
+by default, on a Cloud TPU through TorchTPU (`--device tpu`) when that is
+installed. RunuX and `offload-guest` do not change. **The TPU path has not
+run**: no TPU, no cloud resource and no paid service was used; everything
+below was measured with CPU torch on this host.
+
+| Part | File |
+|---|---|
+| Protocol and server logic, a port of `lib.rs` (no third-party package) | `tools/tpu_offload/g4_protocol.py` |
+| The product with torch, the exactness proof, the start-up self-check | `tools/tpu_offload/g4_compute.py` |
+| The server (`--device cpu\|tpu`, `--arith float32\|int32`, same flags and output lines as `offload-server`) | `tools/tpu_offload/server.py` |
+| Tests | `tools/tpu_offload/test_server.py` |
+| Driver: `scripts/g4_offload.sh --server python --python PY` (`--guest-args --large,512,...` for G4b shapes) | `scripts/g4_offload.sh` |
+
+### Exactness
+
+The default arithmetic is `float32`: `a.float() @ b.float().T`, then
+`int32`. It is exact for int8 inputs and `k <= 512`, whatever the order or
+blocking of the additions: inputs in [-128, 127] are exact in float32 and in
+bfloat16; every product is at most 2^14 in magnitude; every partial sum is an
+integer of magnitude at most `512 * 2^14 = 2^23 < 2^24`, so no float32
+addition rounds (full proof in `g4_compute.py`). It needs float32 (or wider)
+accumulation and output; bfloat16 inputs are fine, a bfloat16 output is not.
+The bound is real: a test shows a wrong float32 sum at `k = 1026` (`2^24 + 1`).
+The protocol refuses `k > 512` and the product checks it again. `--arith
+int32` computes in integers (on this CPU about 5 times slower at 512 in one
+informal timing, 58 against 12 ms).
+
+The server will not serve until a start-up self-check passes: products that
+reach the bound (`8 x 512 x 8` of all -128 times all -128, `2^23` in every
+entry; mixed extremes; random `64 x 512 x 64`, `37 x 511 x 19`, `130 x 77 x
+257`, `1 x 1 x 1`) computed on the chosen device and arithmetic are compared
+with an `int64` product on the CPU, which is itself compared with the plain
+Python loop of `kcore::int8::matmul_i8`. One differing value and the server
+exits with status 3. A test shows the check catches a device that returns a
+bfloat16 output.
+
+### Tests
+
+`python3 tools/tpu_offload/test_server.py` (in CI, without torch: the
+protocol tests run, the torch tests are skipped). With torch, and with
+`OFFLOAD_SERVER` and `OFFLOAD_GUEST` pointing to the Rust binaries, all 27
+ran and passed:
+
+- the Rust unit tests of the server, ported with the same expected counts
+  (windows, lost request and result chunks, evictions by count and by bytes,
+  the entry kept over the byte bound, refusals, junk), plus the 5 ms repeat
+  rule and a reused id with another shape;
+- loopback over real UDP sockets with every 5th datagram lost on the way in
+  and every 7th on the way out, a Python port of the Rust client, up to
+  512 x 512 x 512 with torch;
+- the same scripted datagrams (with losses; more than 50 replies) sent to the Rust server
+  and to the Python one: every reply equal byte for byte;
+- the Rust `offload-guest` on Linux against the Python server with every
+  13th datagram lost in and every 17th out: 30 random products and one
+  512-cube exact, and the 512 digest equal to the one recomputed on the host.
+
+End to end in RunuX (`scripts/g4_offload.sh --server python --loss-boots 3
+--boots 0 --guest-args --large,128:512,--large-samples,1`, KVM, Python
+server with CPU torch dropping every 13th datagram in and 17th out): 3 of 3
+boots, 100/100 random products and 2/2 large products (128 and 512 cubes)
+bit-exact against `kcore` in the guest in each, host load 5.7-7.4. An earlier
+attempt of the same run passed its first boot and failed its second on the
+kernel's own capability test `C25 software_timers` (tick-exact timer order,
+host load 7.0) while that boot's offload results were all exact
+(`G4 DONE exact=100/100 large_exact=2/2`); the run above was the retry.
+
+### Python server against Rust server, CPU
+
+14 boots under KVM, alternated Rust, Python, Rust, ... (7 each), one
+`scripts/g4_offload.sh --server rust|python --loss-boots 0 --boots 1
+--guest-args --large,512,--large-samples,7` per boot, guest on host CPU 2,
+server on host CPU 3, one thread each (Rust: `server_matmul_threads` with 1
+thread; Python: torch 2.16.0+cpu, `float32`, 1 thread). Host load 5.1-8.2
+(one Python boot at 19.2). The machine was shared: other agents' QEMU runs,
+some pinned to CPUs 2-3, ran between and possibly during these boots.
+Medians over boots of the per-boot medians (31 samples at 64, 7 at 512),
+range of the per-boot medians in brackets.
+
+| | Rust server | Python server |
+|---|---|---|
+| server compute, 64 x 64 x 64 (request complete to result encoded) | 214 µs (183-283) | 360 µs (317-602) |
+| server compute, 512 x 512 x 512 | 75.2 ms (69.1-216.8) | 13.5 ms (13.1-15.5) |
+| guest offload round trip, 64 x 64 x 64 | 3.70 ms (3.57-8.07) | 4.12 ms (3.63-5.49) |
+| guest offload round trip, 512 x 512 x 512 | 307 ms (297-768) | 292 ms (267-305) |
+| guest local `kcore`, 512 x 512 x 512 (same in both, control) | 138 ms (134-263) | 141 ms (136-142) |
+| empty round trip (Hello) | 1.96 ms (1.21-3.66) | 1.95 ms (1.79-1.99) |
+
+- At 512 the Python server computes 5.6 times faster than the Rust one:
+  torch's float32 matrix product (an optimised BLAS kernel) against the
+  Rust server's portable integer loop, here 75 ms on a loaded CPU (30 ms in
+  the G4b runs above). Ranges do not overlap.
+- At 64 it is slower (+146 µs median): per-datagram Python and torch call
+  overhead dominate a product of 262 144 multiply-adds.
+- Neither shows in the guest's round trip beyond the noise: at 64 the
+  difference (+0.4 ms) is smaller than the spread of either side, at 512
+  (-15 ms, 5 %) the ranges overlap. The round trip is the transport: the
+  512-cube took about 280 ms over UDP in these boots, against 46 ms in the
+  G4b runs at host load 1.8-3.5, so on this loaded host the transport was
+  six times slower and the server's compute a small part of it.
+
+### What was not tested
+
+- **Any TPU.** `--device tpu` has never run. It imports `torch_tpu` if
+  present (the package name is not verified: the public announcements show
+  `torch.device("tpu")` but not the import line), then needs
+  `torch.device("tpu")` to work, and fails otherwise (tested: without
+  TorchTPU it fails before serving). Whether TorchTPU's float32 matrix
+  product accumulates in float32 on the TPU's matrix units is not known
+  here; the start-up self-check is what would show it, on the TPU, before
+  the first request. If it fails, `--arith int32` is the fallback, at unknown
+  speed on a TPU.
+- Transfers between host and TPU, compilation (each new shape may compile
+  once), batching, and the network hop from this host to a TPU VM: not
+  measured. A TPU VM is in a cloud region, not on this host, so the guest's
+  UDP would have to cross the internet or a tunnel; this protocol has no
+  authentication and must not be exposed. The likely layout is the RunuX VM
+  and this server on the same TPU VM, the server bound to 127.0.0.1.
+- Python 3.12 without torch (CI's interpreter) runs the protocol tests;
+  torch was tested with Python 3.14 and torch 2.16.0+cpu only.
