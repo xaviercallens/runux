@@ -124,6 +124,14 @@ code de l'hôte (AVX2) et de ses cœurs ; le transport UDP (34 à 39 Mo/s,
 accélérateur supprime le calcul, pas le transport : le seuil dépend d'abord
 d'un transport par mémoire partagée ou vsock.
 
+### G4 TPU : session préparée, non lancée (2026-12-22)
+
+Scripts d'une session payante sur une seule VM TPU v6e-1 spot (plafond de
+coût, suppression garantie, chien de garde sur la VM), TorchTPU 0.3.0 avec
+torch 2.15.0, démarrage de RunuX sous TCG vérifié avec les paquets
+d'Ubuntu 24.04 : [TPU_SESSION.md](TPU_SESSION.md). Aucune VM TPU créée,
+aucun chiffre TPU.
+
 ### G5, premier pas, et faisabilité (2026-12-21)
 
 RunuX trouve le périphérique virtio-gpu de QEMU par l'énumération PCI, négocie
