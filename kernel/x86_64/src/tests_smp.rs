@@ -5,6 +5,7 @@
 // at once, and the frame accounting must come out exact (H6a).
 use crate::smp::{self, MAX_CPUS, STACKS};
 use crate::smp_job;
+use crate::smp_rows;
 use crate::sync::{Global, SpinLock};
 use crate::{acpi, cpu, frames, idt, serial};
 use alloc::vec::Vec;
@@ -23,6 +24,9 @@ const LINES: usize = 6;
 /// short enough for the coverage boot. `smpjob=ROUNDS` times longer ones.
 const JOB_ROUNDS: u32 = 32;
 const JOB_TRIALS: usize = 3;
+/// G4b's row-split product (`smp_rows`), on shapes small enough for every
+/// boot: one with as many rows as CPUs could split evenly, one ragged.
+const ROWS_SHAPES: &str = "16:37";
 
 static SEEN_ID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(u64::MAX) }; MAX_CPUS];
 static SEEN_RSP: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -369,6 +373,7 @@ fn single_cpu(cpus: usize) -> bool {
     let ok = cpus == 1
         && smp::post(1, identify).is_none()
         && smp_job::check(cpus, JOB_ROUNDS)
+        && smp_rows::bench(ROWS_SHAPES, 1, "SMP")
         && frame_stress_all(1)
         && SEEN_ID[0].load(SeqCst) == u64::from(smp::current_apic_id())
         && stacks_ok(1);
@@ -412,7 +417,9 @@ pub fn smp_secondary_cpu() -> bool {
     let frames_after = frames::free_count();
     let stressed = frame_stress_all(cpus);
     let printed = on_all(chatter);
-    let jobs = smp_job::check(cpus, JOB_ROUNDS) && smp_job::bench(JOB_TRIALS, JOB_ROUNDS);
+    let jobs = smp_job::check(cpus, JOB_ROUNDS)
+        && smp_job::bench(JOB_TRIALS, JOB_ROUNDS)
+        && smp_rows::bench(ROWS_SHAPES, 1, "SMP");
     kprintln!("[INFO] smp: cpus={} count={} handovers={}", cpus, value, handovers);
 
     let ok = ids_ok

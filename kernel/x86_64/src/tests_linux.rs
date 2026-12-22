@@ -399,11 +399,26 @@ pub fn sweep_worker() -> bool {
 /// `offload-guest 10.0.2.2 PORT` (tools/offload), which sends INT8 matrix
 /// products to a server on the host through QEMU's user network and checks
 /// each result against `kcore::int8`. The status is `None` without a module
-/// or past the ten-minute deadline.
-pub fn offload_client(port: &str) -> bool {
+/// or past the ten-minute deadline. `spec` is `PORT` or `PORT,ARG,ARG,...`
+/// (G4b, scripts/g4b_crossover.sh): the further words, at most
+/// `MAX_OFFLOAD_ARGS`, are passed after the port.
+pub fn offload_client(spec: &str) -> bool {
+    const MAX_OFFLOAD_ARGS: usize = 13;
     linux::TRACE_UNKNOWN.store(true, core::sync::atomic::Ordering::Relaxed);
-    let args: [&[u8]; 3] = [b"offload-guest", b"10.0.2.2", port.as_bytes()];
-    let status = mb2::module().and_then(|elf| run_module(elf, &args, 60_000));
+    let mut words = spec.split(',');
+    let port = words.next().unwrap_or("");
+    let mut args: [&[u8]; 3 + MAX_OFFLOAD_ARGS] = [b""; 3 + MAX_OFFLOAD_ARGS];
+    args[..3].copy_from_slice(&[b"offload-guest", b"10.0.2.2", port.as_bytes()]);
+    let mut len = 3;
+    for w in words {
+        if len == args.len() {
+            kprintln!("[G4] offload: more than {} arguments", MAX_OFFLOAD_ARGS);
+            return false;
+        }
+        args[len] = w.as_bytes();
+        len += 1;
+    }
+    let status = mb2::module().and_then(|elf| run_module(elf, &args[..len], 60_000));
     kprintln!("[G4] offload client status {:?}", status);
     status == Some(exit_status(0))
 }

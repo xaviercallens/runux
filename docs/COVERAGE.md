@@ -84,7 +84,7 @@ A failure in `[LINUX]` or `[ERRORS]` fails the boot. The virtio cases report `SK
 | lines | why |
 |---|---|
 | `idt.rs` `fatal`, `main.rs` `panic`, `qemu_exit(0x11)` calls, unexpected-vector and NMI/double-fault/machine-check arms | They end the whole boot, so a passing run cannot execute them |
-| `main.rs` and `tests_linux.rs` `lmbench`, `offload_client` | Run only with the `lmbench` or `offload=PORT` kernel argument, which the traced boots do not pass |
+| `main.rs` and `tests_linux.rs` `lmbench`, `offload_client`, `g4local` | Run only with the `lmbench`, `offload=PORT` or `g4local=` kernel argument, which the traced boots do not pass |
 | `acpi.rs` (both) error returns | Need malformed firmware tables; the parser itself is host-tested |
 | `irq.rs` slave-PIC end of interrupt, `serial.rs` receive drain | QEMU as configured raises no such interrupt and sends no input |
 | `smp.rs` start-up failure, `virtio.rs` time-out | Need a CPU or device that does not answer |
