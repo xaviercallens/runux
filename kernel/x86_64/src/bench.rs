@@ -2,8 +2,13 @@
 // in the same boot, on the same CPU, with interrupts off. See
 // docs/PERFORMANCE.md. Output, one line per operation (milli-cycles per op):
 //   [BENCH] name c=MED c_lo=.. c_hi=.. rust=MED rust_lo=.. rust_hi=..
+// plus one line that prices the kernel heap's lock (H6b), the same operations
+// on an unlocked `kcore::heap::Heap` and through the global allocator:
+//   [LOCKCOST] name raw=MED raw_lo=.. raw_hi=.. global=MED global_lo=.. global_hi=..
 use crate::sync::{Global, SpinLock};
 use crate::{cpu, frames, paging};
+use alloc::alloc::{alloc, dealloc};
+use core::alloc::Layout;
 use core::hint::black_box;
 use kcore::{bitmap::Bitmap, heap::Heap, queue::Queue};
 
@@ -90,6 +95,33 @@ fn r_heap(n: u64) -> u64 {
     acc
 }
 
+fn heap_layout(i: usize) -> Layout {
+    // SAFETY: the size is non-zero and 16 is a power of two.
+    unsafe { Layout::from_size_align_unchecked(32 + 48 * i, 16) }
+}
+
+/// `r_heap` through the global allocator (`heap.rs`): the same sizes and
+/// order, plus the lock and the `GlobalAlloc` call.
+#[inline(never)]
+fn g_heap(n: u64) -> u64 {
+    let mut p = [core::ptr::null_mut(); 8];
+    let mut acc = 0;
+    for _ in 0..n {
+        for (i, slot) in p.iter_mut().enumerate() {
+            // SAFETY: the layout has a non-zero size.
+            *slot = unsafe { alloc(heap_layout(i)) };
+        }
+        for i in (1..8).step_by(2).chain((0..8).step_by(2)) {
+            if !p[i].is_null() {
+                // SAFETY: allocated above with this layout, freed once.
+                unsafe { dealloc(p[i], heap_layout(i)) };
+            }
+        }
+        acc += p[7] as u64;
+    }
+    acc
+}
+
 #[inline(never)]
 fn r_push(q: &mut Queue<4>, v: u64) -> bool {
     q.push(v)
@@ -164,8 +196,10 @@ fn time(iters: u64, f: &mut dyn FnMut() -> u64) -> u64 {
     (cpu::rdtsc() - start) * 1000 / iters
 }
 
+type Summary = (u64, u64, u64);
+
 /// `iters` is the number of operations one call of `c` or `r` performs.
-fn compare(name: &str, iters: u64, c: &mut dyn FnMut() -> u64, r: &mut dyn FnMut() -> u64) {
+fn sample_pair(iters: u64, c: &mut dyn FnMut() -> u64, r: &mut dyn FnMut() -> u64) -> (Summary, Summary) {
     let (mut cs, mut rs) = ([0; SAMPLES], [0; SAMPLES]);
     for _ in 0..20 {
         black_box(c());
@@ -181,7 +215,11 @@ fn compare(name: &str, iters: u64, c: &mut dyn FnMut() -> u64, r: &mut dyn FnMut
             cs[i] = time(iters, c);
         }
     }
-    let ((cm, cl, ch), (rm, rl, rh)) = (summary(&mut cs), summary(&mut rs));
+    (summary(&mut cs), summary(&mut rs))
+}
+
+fn compare(name: &str, iters: u64, c: &mut dyn FnMut() -> u64, r: &mut dyn FnMut() -> u64) {
+    let ((cm, cl, ch), (rm, rl, rh)) = sample_pair(iters, c, r);
     kprintln!(
         "[BENCH] {} c={} c_lo={} c_hi={} rust={} rust_lo={} rust_hi={}",
         name, cm, cl, ch, rm, rl, rh
@@ -228,6 +266,12 @@ pub fn run() {
     compare("heap_8alloc_8free", HEAP_N, &mut || unsafe { c_heap_round(black_box(HEAP_N)) }, &mut || {
         r_heap(black_box(HEAP_N))
     });
+    let ((am, al, ah), (gm, gl, gh)) =
+        sample_pair(HEAP_N, &mut || r_heap(black_box(HEAP_N)), &mut || g_heap(black_box(HEAP_N)));
+    kprintln!(
+        "[LOCKCOST] heap_8alloc_8free raw={} raw_lo={} raw_hi={} global={} global_lo={} global_hi={}",
+        am, al, ah, gm, gl, gh
+    );
     compare("queue_2push_2pop", QUEUE_N, &mut || unsafe { c_queue_round(black_box(QUEUE_N)) }, &mut || {
         r_queue(black_box(QUEUE_N))
     });
