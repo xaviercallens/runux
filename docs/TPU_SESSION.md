@@ -200,8 +200,15 @@ boots are skipped and the log says so. The TPU server owns the TPU alone:
 the benchmarks have exited before, and each server is stopped before the next
 boot. Budget: 8 boots by default (2 shapes x 2 servers x 2); the JAX server's
 load at `16:8192:256` generates 1 GiB of weights on the host and uploads them,
-and the CPU server's chain at that shape is several seconds per chain; under
-TCG the stage is expected to take a few minutes (not measured on a TPU VM).
+and the CPU server's chain at that shape is several seconds per chain. Each
+boot is a full default boot (every kernel test) followed by the guest, and
+the kernel gives the guest program 600 s (60 000 ticks at 100 Hz) for the
+load, the chains and the naive comparison together. On the build host under
+TCG (6 server CPUs, loaded) one boot at `2:8192:256` took about 1.5 min with
+either server (CPU server 9.6 s per chain, JAX CPU simulator load 16 s), so
+the default 8 boots plus the references should take some 15 to 30 minutes
+on the VM (not measured there); the stage runs before the default boot and
+the offload boots, so leave time for it in `--max-hours`.
 
 JAX CPU simulator: `server.py --resident --device jax-cpu` runs this JAX code
 unchanged on JAX's CPU backend (`JAX_PLATFORMS=cpu` forced), so the digests
