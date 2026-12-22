@@ -43,7 +43,7 @@
 #          [--requests N] [--port P] [--accel auto|kvm|tcg] [--venv DIR]
 #          [--server PATH] [--device tpu|cpu] [--guest-cpus LIST] [--timeout S]
 #          [--listen-timeout S]
-#          [--skip-selfcheck] [--skip-default-boot]
+#          [--skip-selfcheck] [--skip-bench] [--skip-default-boot]
 set -uo pipefail
 BUNDLE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT=""
@@ -60,6 +60,7 @@ GUEST_CPUS=2,3
 TIMEOUT=1800
 LISTEN_TIMEOUT=600
 SELFCHECK=1
+BENCH=1
 DEFAULT_BOOT=1
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -77,6 +78,7 @@ while [ $# -gt 0 ]; do
         --timeout) TIMEOUT="$2"; shift 2 ;;
         --listen-timeout) LISTEN_TIMEOUT="$2"; shift 2 ;;
         --skip-selfcheck) SELFCHECK=0; shift ;;
+        --skip-bench) BENCH=0; shift ;;
         --skip-default-boot) DEFAULT_BOOT=0; shift ;;
         *) echo "experiment: unknown argument $1" >&2; exit 2 ;;
     esac
@@ -127,6 +129,23 @@ if [ "$SELFCHECK" -eq 1 ]; then
         FAILED=1
     fi
     grep "^selfcheck:" "$OUT/selfcheck.log" | tee -a "$OUT/experiment.log"
+fi
+
+# 1b. Compute-only crossover (tpu_bench.py, torch_tpu) then JAX int8
+# (tpu_bench_jax.py, own venv), one after the other: one process owns the TPU.
+if [ "$BENCH" -eq 1 ]; then
+    log "compute benchmark (torch_tpu)"
+    timeout 1500 "${PRELOAD[@]}" "$PYTHON" "$BUNDLE/scripts/tpu/tpu_bench.py" --device "$DEVICE" \
+        --out "$OUT/bench.json" > "$OUT/bench.log" 2>&1 || { log "bench FAILED or inexact (bench.log)"; FAILED=1; }
+    tail -2 "$OUT/bench.log" | cut -c1-200 | tee -a "$OUT/experiment.log"
+    if [ -x "${VENV}-jax/bin/python" ]; then
+        log "compute benchmark (JAX int8)"
+        timeout 1500 "${VENV}-jax/bin/python" "$BUNDLE/scripts/tpu/tpu_bench_jax.py" --out "$OUT/bench_jax.json" \
+            > "$OUT/bench_jax.log" 2>&1 || log "bench_jax FAILED or inexact (bench_jax.log)"
+        tail -2 "$OUT/bench_jax.log" | cut -c1-200 | tee -a "$OUT/experiment.log"
+    else
+        log "no JAX venv: bench_jax skipped"
+    fi
 fi
 
 # 2. Default boot(s).

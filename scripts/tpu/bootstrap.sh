@@ -104,6 +104,17 @@ if [ "$PIP" -eq 1 ]; then
         "torch_tpu==$TORCH_TPU_VERSION" "torch==$TORCH_VERSION" "libtpu==$LIBTPU_VERSION" numpy \
         --extra-index-url https://download.pytorch.org/whl/cpu
     "$VENV/bin/python" -m pip freeze > "$BUNDLE/pip-freeze.txt"
+    # A second venv with JAX for tpu_bench_jax.py (one process owns the TPU at
+    # a time, so the two stacks are never used together). Best effort.
+    JVENV="${VENV}-jax"
+    if [ ! -x "$JVENV/bin/python" ]; then "$PY" -m venv "$JVENV" || true; fi
+    if "$JVENV/bin/python" -m pip install -q --upgrade pip && "$JVENV/bin/python" -m pip install -q "jax[tpu]" numpy \
+        -f https://storage.googleapis.com/jax-releases/libtpu_releases.html; then
+        "$JVENV/bin/python" -m pip freeze > "$BUNDLE/pip-freeze-jax.txt"
+        log "JAX venv ready: $JVENV"
+    else
+        log "JAX venv FAILED (bench_jax will be skipped)"
+    fi
 fi
 
 # 4. What this VM is.
