@@ -17,7 +17,7 @@ gives the exact result.
 What the proofs rest on:
 
 - **Standard axioms only.** `specs/aeneas/AXIOMS.txt` is the `#print axioms`
-  output for every theorem (127). Each one depends on `propext`,
+  output for every theorem (111). Each one depends on `propext`,
   `Classical.choice` and `Quot.sound` at most. There is no `sorry`, `admit`,
   `native_decide` or `bv_decide`. `scripts/aeneas/check_axioms.sh` checks
   this.
@@ -106,48 +106,95 @@ new Rust state and the new model state.
 | `Bitmap::alloc` | `alloc_refines` | When `Frames.alloc m = some (i, m')` (`i` is `Frames.lowest m`, the lowest free frame, and `m'` marks it in use): returns `Some(i)` with a new bitmap `b'` and `R b' m'`. When it is `none` (no free frame): returns `None` and the same bitmap. |
 | `Bitmap::free_count` | `free_count_refines` | The result is `Frames.freeCount m`. The state does not change. Needs only `R b m`. |
 
-The proofs are layered, so that the next module reuses most of them:
+The proofs are in three files; the first two do not depend on the bitmap:
 
-- `KcoreProofs/Word64.lean` (namespace `kcore.word64.proof`): facts about
-  `u64` words, proved once, bit by bit with `BitVec` lemmas, without
-  `bv_decide` or `native_decide`. Test, set and clear a bit (`test_bit`,
-  `set_bit_getLsbD`, `clear_bit_getLsbD`, and the bit of an array of words
-  `bitOf` with `bitOf_set_bit`, `bitOf_clear_bit`, `test_bitOf`); the lowest
-  clear or set bit of a word (`exists_lowest_clear`, `exists_lowest_set`,
-  `lowest_clear_mask`, `lowest_set_mask`); `leading_zeros` and
-  `trailing_zeros` (`leadingZeros_twoPow`; `trailingZeros`, the meaning of
-  `u64::trailing_zeros` written by hand; `trailingZeros_eq_clz`,
-  `trailingZeros_not_eq_clz` and `alloc_index_eq_trailing_zeros`, which prove
-  that the `leading_zeros` expression of `alloc` computes it). Two tactics:
-  `word_ext` and `bit_cases`.
 - `KcoreProofs/Refinement.lean` (namespace `kcore.refinement`): the template.
-  A simulation step has three obligations: the call returns (that is what
-  `f x ⦃ r => … ⦄` says), its result is the model's result, and the new state
-  is related to the model's new state by `R`. `Rel`, `Transition` (the
-  postcondition of the last two for a model step that may be refused),
-  `transition_spec` (one goal per case of the model) and the tactic
-  `as_transition`, which turns the `match` of a `*_refines` statement into
-  `Transition`.
-- `KcoreProofs/Bitmap.lean`: what is specific to the bitmap: `R`, `word_lt`,
-  the free-count bounds (`free_pos`, `free_succ_le`), and the lemmas that say
-  what a write does to `R` (`R_write`, `R_set_bit`, `R_clear_bit`).
+  A concrete state `C`, a model state `A`, a relation `R : Rel C A`, and per
+  operation the translated function `f` and the model's step `g`. Three
+  generic statements: `Initial R f a₀` (a constructor returns a state that
+  represents `a₀`), `Observes R Q f g` (a `&self` method returns a value
+  related by `Q` to the model's value) and `Refines R Q refused f g` (a
+  `&mut self` method). `Refines` holds the three obligations: under `R c a`,
+  `f c` returns (no overflow, no index out of bounds, no panic); when
+  `g a = some (v, a')`, its result `u` satisfies `Q u v` and its new state
+  represents `a'`; when `g a = none`, its result satisfies `refused` and the
+  state is unchanged. `Sim` is that postcondition; `accepts` turns a model
+  step without a value (`Option A`, like `Frames.reserve`) into one that
+  returns `()`. Helpers: `sim_accept`, `sim_refuse`, and the tactics `as_sim`
+  (from a postcondition written with a `match` on the model's step, as in the
+  `*_refines` statements, to `Sim`) and `sim_of_match` (back).
+- `KcoreProofs/Word64.lean` (namespace `kcore.word64.proof`): facts about
+  `u64` words, from Lean's `BitVec` library, without `bv_decide` or
+  `native_decide`. `test_bit_spec`, `set_bit_spec` and `clear_bit_spec` take
+  the hypotheses that `step*` leaves for Rust `x & (1 << (n % 64)) != 0`,
+  `x | (1 << (n % 64))` and `x & !(1 << (n % 64))` and give the bits of the
+  result; `word_at` and `bitOf_set` relate an array of words to its bits;
+  `exists_lowest_clear`, `lowest_clear_mask` and `leadingZeros_twoPow` give the
+  lowest clear bit as `alloc` computes it. `trailingZeros` is the meaning of
+  `u64::trailing_zeros`, written by hand; `trailingZeros_eq_ctz` proves it
+  equal to Lean's `BitVec.ctz` (an independent definition), and
+  `trailingZeros_not_eq_clz` proves that the rewrite of `alloc`,
+  `63 - (!x & (x + 1)).leading_zeros()`, equals `(!x).trailing_zeros()` for
+  every word other than `u64::MAX`. No refinement theorem uses the
+  `trailingZeros` lemmas, and none is about the code of Rust's `core`. One
+  tactic, `word_ext`, used in this file only so far.
+- `KcoreProofs/Bitmap.lean`: what is specific to the bitmap: `R`, `word_lt`
+  (a frame index gives a word index in range), `free_write` (the counter when
+  one frame changes, and its bound) and `R_write_bit` (what writing one bit
+  does to `R`, the same lemma for `reserve` and `release`).
+  `implements_frames` states the six results in the generic forms: `Initial`
+  for `new`; `Observes` for `is_used` and `free_count`; `Refines` for
+  `reserve` and `release` (model step without a value) and for `alloc` (the
+  model step returns the frame, related to Rust's `Option<usize>` by
+  `Some(i)`), the form that `alloc_from` and `alloc_contiguous` would take.
 
-To prove another function of a module: (1) state the `*_refines` theorem with
-the `match` on the model's step, as for `reserve_refines`; (2) start with
-`as_transition R ok refused b (model step)`, unfold the function, `step` the
-calls to the functions already refined, then `apply transition_spec`; (3) in
-the refusal case show that the Rust guard fired and the result is
-`refused` with the same state; (4) in the accepting case give the bounds
-that `step*` needs (index in range, no overflow), run `step*`, and finish
-with the module's write lemma, passing it the `*_post` hypotheses that `step*`
-produced. The nine lemmas that `Bitmap.lean` had are kept under their names
-(each is now the generic lemma of `Word64.lean`), so that no line of
-`AXIOMS.txt` disappeared. In `Bitmap.lean`, the proofs of `is_used_refines`,
-`reserve_refines` and `release_refines` went from 16, 50 and 58 lines to 11,
-25 and 34 (statement included, blank lines excluded). The lemmas they now
-share cost about 90 lines in `Bitmap.lean`, and `Word64.lean` (343 lines) and
-`Refinement.lean` (87 lines) are new, so the saving is per function, not in
-the total: it shows from the next function on.
+`reserve_refines`, `release_refines` and the loop of `alloc`
+(`alloc_loop_spec`) are proved through `Sim` (`as_sim`, `sim_accept`,
+`sim_refuse`); `is_used_refines` uses the word lemmas only (it changes no
+state). The `*_refines` statements of lot R1 did not change: their fully
+elaborated types (`set_option pp.all true`) are identical to those of R1, and
+so are those of `R` and `bitOf` (`bitOf` stays a definition of `Bitmap.lean`,
+the same as `kcore.word64.proof.bitOf`). The five mask lemmas of R1
+(`one_shl_getLsbD`, `and_mask_ne_zero`, `test_bit`, `or_mask_getLsbD`,
+`andn_mask_getLsbD`) are kept with their proofs, and three lemmas of `alloc`
+(`exists_lowest_clear`, `lowest_clear_mask`, `leadingZeros_twoPow`) under
+their names, so that every line of `AXIOMS.txt` of R1 is still there; the
+proofs no longer use them.
+
+To prove another `&mut self` function: (1) state `Refines R Q refused f g`, or
+the `match` form as `reserve_refines` does and start with
+`as_sim (Sim R Q refused c (g a))`; (2) unfold the function and `step` the
+calls to functions already refined (`step with is_used_refines … as ⟨u, hu⟩`);
+(3) where the model refuses, close with `sim_refuse`; (4) where it accepts,
+give `step*` the bounds it needs (an index in range: `word_lt`; the counter: a
+lemma like `free_write`), run `step*`, and close with `sim_accept` and the
+module's write lemma, passing it the `*_post` hypotheses that `step*` produced
+(for the bitmap, `R_write_bit` with `set_bit_spec` or `clear_bit_spec`).
+
+Size, measured by `scripts/aeneas/proof_size.py` (lines of code: blank lines,
+comments and docstrings excluded; `--rev 524db6f` measures lot R1 the same
+way):
+
+| Function | R1: theorem and the lemmas only it uses | Now, lemmas of `Word64.lean` included | Closure, R1 → now |
+|---|---|---|---|
+| `is_used` | 44 | 19 | 62 → 41 |
+| `reserve` | 54 | 25 | 130 → 133 |
+| `release` | 62 | 30 | 138 → 138 |
+| `alloc` | 240 | 240 | 376 → 379 |
+| `new`, `free_count` | 12, 4 | 12, 4 | 23, 9 (same) |
+
+The closure of a theorem is everything it uses, shared lemmas and the
+`*_refines` theorems it calls included, so it does not drop when a lemma is
+moved or shared. `reserve` and `release` are shorter because the write and the
+counter are now shared lemmas; the closure of each is the same as in R1, but
+the three functions together use 163 lines instead of 192 (`--group
+is_used,reserve,release`), and the six 425 instead of 454. `alloc` has the
+same length: its proof only switched to `Sim`. The three files hold 557 lines
+of code against 454 in R1; the other 132 serve no refinement theorem (the R1
+lemmas kept for `AXIOMS.txt`, 55; the `trailingZeros` lemmas, 54;
+`implements_frames` and the generic statements it uses, 23). Not measured:
+whether the template makes the next function cheaper to prove; no new
+function has been proved with it yet (`docs/INDUSTRIALISATION_PLAN.md`).
 
 Other helper lemmas of the bitmap: `max_getLsbD` says that every bit of
 `u64::MAX` is set; `lowest_clear_index` shows that the index `alloc` computes
@@ -202,9 +249,13 @@ No theorem covers the following, although they are in the four modules:
 - `bitmap.rs`: `alloc_from`, `alloc_contiguous`, `scan_free` and the
   `Default` impl are not translated. `alloc_from` calls
   `u64::trailing_zeros`, which the Aeneas library does not model (its
-  translation would contain an `axiom`), and uses a closure and `find`;
-  `alloc_contiguous` uses `Range` iterators, and `scan_free` an iterator and
-  `count_zeros`. The refinement is sequential. It assumes that nothing else
+  translation would contain an `axiom`), and uses a closure and `find`: it
+  has to be rewritten in Rust (as `alloc` was), with a host test that
+  compares and the performance gate, before it can be translated; the lemmas
+  of `Word64.lean` do not change that. `alloc_contiguous` uses `Range`
+  iterators; `scan_free` uses an iterator and `u64::count_zeros`, which the
+  Aeneas library does not model either and about which `Word64.lean` has no
+  lemma. The refinement is sequential. It assumes that nothing else
   changes the bitmap during a call: an unlocked concurrent access (a lost
   update) breaks the `free` part of `R`. The kernel's wrapper in
   `kernel/x86_64/src/frames.rs` (the ticket lock, `with_state`, the
@@ -236,7 +287,11 @@ has a host test that compares it with the old version:
   modelled). `alloc_matches_trailing_zeros` compares the two on the 64 words
   with one clear bit, the 64 words `2^k - 1` and 10 000 pseudo-random words,
   as the first and as the second word of a map. `alloc_refines` proves that
-  the new expression gives the lowest free frame.
+  the new expression gives the lowest free frame, and
+  `trailingZeros_not_eq_clz` that it equals the old one for every word, with
+  `trailing_zeros` given its documented meaning (Lean's `BitVec.ctz`). The
+  performance gate `frame_alloc_free` (`scripts/bench/perf_gate.sh`, KVM) has
+  not been run on this change yet.
 
 ## Reproduce
 

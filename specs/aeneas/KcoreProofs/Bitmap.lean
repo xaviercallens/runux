@@ -34,13 +34,13 @@ instantiation that compiles (the kernel uses `W = 4096`); the translation
 computes it at run time, as a `Result`, hence the hypothesis.
 
 How the proofs are built (the template for the next module): the 64-bit word
-facts are in `KcoreProofs/Word64.lean`; the shape of a simulation step
-(`Transition`, `transition_spec`, `as_transition`) is in
-`KcoreProofs/Refinement.lean`; what is specific to the bitmap is here: `R`,
-`word_lt` and the free-count bounds, and `R_write`, `R_set_bit` and
-`R_clear_bit`, which say what the writes of `reserve` and `release` do to `R`.
-`reserve_refines` and `release_refines` are then one case split on the model
-(`as_transition`, `transition_spec`), the bounds, `step*`, and one `R_*` lemma.
+facts are in `KcoreProofs/Word64.lean`; the generic statements and the shape
+of a simulation step (`Sim`, `Refines`, `Observes`, `Initial`) are in
+`KcoreProofs/Refinement.lean`. What is specific to the bitmap is here: `R`,
+`word_lt`, `free_write` (the counter after one frame changes) and
+`R_write_bit` (what writing one bit does to `R`), each used by at least two
+proofs. `implements_frames`, at the end, restates the six statements in the
+generic forms.
 
 Not covered: `alloc_from`, `alloc_contiguous`, `scan_free` and the
 `Default` impl (not translated); the kernel's lock around the bitmap and any
@@ -50,34 +50,69 @@ compiler.
 
 namespace kcore.bitmap.proof
 open RunuxSpec kcore.refinement
-open kcore.word64.proof (bitOf bitOf_set_bit bitOf_clear_bit test_bitOf word_at mod64_lt)
+open kcore.word64.proof (word_at test_bit_spec set_bit_spec clear_bit_spec)
 
-/-! ## Word lemmas
+/-! ## Word lemmas of lot R1
 
-The bit-vector lemmas about `u64` words are proved once, in
-`KcoreProofs/Word64.lean` (namespace `kcore.word64.proof`). The nine below keep
-their names (and so their line in `AXIOMS.txt`); each is the generic lemma. -/
+Kept with their statements and proofs (and so their lines in `AXIOMS.txt`). The
+proofs below use the lemmas of `KcoreProofs/Word64.lean` instead
+(`test_bit_spec`, `set_bit_spec`, `clear_bit_spec`), which are shorter because
+they rest on `BitVec.and_twoPow` and `BitVec.getLsbD_twoPow` of Lean's library. -/
 
 theorem one_shl_getLsbD (k j : Nat) (hk : k < 64) :
-    ((1#64) <<< k).getLsbD j = decide (j = k) :=
-  kcore.word64.proof.one_shl_getLsbD k j hk
+    ((1#64) <<< k).getLsbD j = decide (j = k) := by
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_one]
+  by_cases h : j = k
+  · subst h; simp [hk]
+  · by_cases h2 : j < k
+    · simp [h, h2]
+    · have : j - k ≠ 0 := by omega
+      simp [h, h2, this]
 
 theorem and_mask_ne_zero (x : BitVec 64) (k : Nat) (hk : k < 64) :
-    (x &&& ((1#64) <<< k) ≠ 0#64) ↔ x.getLsbD k = true :=
-  kcore.word64.proof.and_mask_ne_zero x k hk
+    (x &&& ((1#64) <<< k) ≠ 0#64) ↔ x.getLsbD k = true := by
+  constructor
+  · intro h
+    by_contra hb
+    apply h
+    apply BitVec.eq_of_getLsbD_eq
+    intro j hj
+    simp only [BitVec.getLsbD_and, one_shl_getLsbD k j hk, BitVec.getLsbD_zero]
+    by_cases hjk : j = k
+    · subst hjk; simp_all
+    · simp [hjk]
+  · intro hb h
+    have := congrArg (fun v => v.getLsbD k) h
+    simp only [BitVec.getLsbD_and, one_shl_getLsbD k k hk, BitVec.getLsbD_zero] at this
+    simp_all
 
 /-- The Rust test `x & y != 0` with `y = 1 << k` reads bit `k` of `x`. -/
 theorem test_bit (x y : U64) (k : Nat) (hk : k < 64) (hy : UScalar.bv y = 1#64 <<< k) :
-    ((x &&& y) != 0#u64) = x.bv.getLsbD k :=
-  kcore.word64.proof.test_bit x y k hk hy
+    ((x &&& y) != 0#u64) = x.bv.getLsbD k := by
+  by_cases h : (x &&& y) = 0#u64
+  · have hb : (x &&& y).bv = 0#64 := by rw [h]; simp
+    simp only [UScalar.bv_and, hy] at hb
+    have := (and_mask_ne_zero x.bv k hk).not.mp (by simpa using hb)
+    simp [h, this]
+  · have hb : (x &&& y).bv ≠ 0#64 := by
+      intro hb; apply h; rw [UScalar.eq_equiv_bv_eq]; simpa using hb
+    simp only [UScalar.bv_and, hy] at hb
+    have := (and_mask_ne_zero x.bv k hk).mp hb
+    simp [h, this]
 
 theorem or_mask_getLsbD (x : BitVec 64) (k j : Nat) (hk : k < 64) :
-    (x ||| ((1#64) <<< k)).getLsbD j = if j = k then true else x.getLsbD j :=
-  kcore.word64.proof.or_mask_getLsbD x k j hk
+    (x ||| ((1#64) <<< k)).getLsbD j = if j = k then true else x.getLsbD j := by
+  simp only [BitVec.getLsbD_or, one_shl_getLsbD k j hk]
+  by_cases h : j = k <;> simp [h]
 
 theorem andn_mask_getLsbD (x : BitVec 64) (k j : Nat) (hk : k < 64) (hj : j < 64) :
-    (x &&& ~~~((1#64) <<< k)).getLsbD j = if j = k then false else x.getLsbD j :=
-  kcore.word64.proof.andn_mask_getLsbD x k j hk hj
+    (x &&& ~~~((1#64) <<< k)).getLsbD j = if j = k then false else x.getLsbD j := by
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_not, one_shl_getLsbD k j hk]
+  by_cases h : j = k <;> simp [h, hj]
+
+/-- Bit `i` of the bitmap: bit `i % 64` of word `i / 64` (the same definition as
+`kcore.word64.proof.bitOf`, kept here so that `R` is stated as in lot R1). -/
+def bitOf (ws : List U64) (i : Nat) : Bool := (ws[i / 64]!).bv.getLsbD (i % 64)
 
 /-- Writing word `i / 64` changes only the bits of that word. -/
 theorem bitOf_set (ws : List U64) (x : U64) (i : Nat) (hw : i / 64 < ws.length) (v : Bool)
@@ -99,8 +134,8 @@ theorem isUsed_of_lt (m : Frames.Map) (i : Nat) (h : i < m.length) : Frames.isUs
 
 /-! ## What `R` gives, and what a write does to it
 
-Specific to the bitmap; the same four facts are needed by every function that
-reads or writes one frame. -/
+Specific to the bitmap, and shared: each lemma below serves at least two of the
+proofs that follow. -/
 
 /-- A frame of the model is a bit of a word of the array. -/
 theorem word_lt {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hR : R b m) {i : Nat}
@@ -109,48 +144,43 @@ theorem word_lt {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hR : R
   simp
   omega
 
-/-- A free frame of the model is in range. -/
-theorem lt_of_free {m : Frames.Map} {i : Nat} (h : Frames.isUsed m i = false) : i < m.length := by
-  by_contra hc
-  rw [isUsed_of_ge m i (by omega)] at h
-  simp at h
+/-- The counter when frame `i` goes from `!v` to `v` (`v = true`: `reserve` takes one free
+frame; `v = false`: `release` gives one back). The new count is at most `Usize.max`. -/
+theorem free_write {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map}
+    (hW : W.val * 64 ≤ Usize.max) (hR : R b m) {i : Nat} (hlt : i < m.length) {v : Bool}
+    (hmi : Frames.isUsed m i = !v) :
+    Frames.freeCount (m.set i v) + v.toNat = b.free.val + (!v).toNat ∧
+      Frames.freeCount (m.set i v) ≤ Usize.max := by
+  rw [isUsed_of_lt m i hlt] at hmi
+  have hle : Frames.freeCount (m.set i v) ≤ m.length := by
+    simpa [Frames.freeCount] using List.count_le_length (a := false) (l := m.set i v)
+  refine ⟨?_, by have := hR.len; omega⟩
+  simp only [hR.free, Frames.freeCount, List.count_set hlt, hmi]
+  cases v
+  · simp
+  · have := List.count_pos_iff.mpr (by simpa [hmi] using List.getElem_mem hlt)
+    simp; omega
 
-/-- The model's `isUsed` is the bit of the word, inside the map. -/
-theorem isUsed_eq_bitOf {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hR : R b m)
-    {i : Nat} (hi : i < m.length) : Frames.isUsed m i = bitOf b.words.val i := by
-  rw [isUsed_of_lt m i hi, hR.bits i hi]
-
-/-- Writing bit `i` of the words (`a`) and the counter (`f`) keeps `R`, when the bits and the
-counter are those of the model's `m.set i v`. -/
-theorem R_write {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hR : R b m) {i : Nat}
-    (hi : i < m.length) (v : Bool) (a : Array U64 W) (f : Usize)
-    (ha : ∀ j, bitOf a.val j = if j = i then v else bitOf b.words.val j)
-    (hf : f.val = Frames.freeCount (m.set i v)) : R { words := a, free := f } (m.set i v) where
+/-- `R` after a write of bit `i` to `v` (`reserve`: `v = true`, `release`: `v = false`). The
+translated code reads `cur = words[w]` with `w = i / 64`, computes `new`, whose bits are those
+of `cur` except bit `i % 64`, which is `v` (`hnew`, from `set_bit_spec` or `clear_bit_spec`),
+writes it back, and sets the counter to `f`. -/
+theorem R_write_bit {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hR : R b m)
+    {i : Usize} (hlt : i.val < m.length) {v : Bool} {w : Usize} {cur new : U64}
+    {a : Array U64 W} {f : Usize} (hw : w.val = i.val / 64)
+    (hcur : cur = b.words.val[w.val]'(by have := word_lt hR hlt; omega))
+    (hnew : ∀ j < 64, new.bv.getLsbD j = if j = i.val % 64 then v else cur.bv.getLsbD j)
+    (ha : a = b.words.set w new) (hf : f.val = Frames.freeCount (m.set i.val v)) :
+    R { words := a, free := f } (m.set i.val v) where
   len := by simp [hR.len]
   bits := fun j hj => by
-    have hj' : j < m.length := by simpa using hj
-    rw [List.getElem_set, ha j]
-    by_cases hji : j = i
+    have hx := word_at _ _ (word_lt hR hlt) w hw cur hcur
+    rw [List.getElem_set, ha, Array.set_val_eq, hw,
+      bitOf_set _ new _ (word_lt hR hlt) v (by rw [hx]; exact hnew) j]
+    by_cases hji : j = i.val
     · subst hji; simp
-    · simp [hji, Ne.symm hji, hR.bits j hj']
+    · simp [hji, Ne.symm hji, hR.bits j (by simpa using hj)]
   free := hf
-
-/-- Reserving a free frame takes one from the free count. -/
-theorem freeCount_set_true {m : Frames.Map} {i : Nat} (hi : i < m.length) (h : m[i] = false) :
-    Frames.freeCount (m.set i true) + 1 = Frames.freeCount m := by
-  simp only [Frames.freeCount, List.count_set hi, h]
-  have : 0 < List.count false m := List.count_pos_iff.mpr (h ▸ List.getElem_mem hi)
-  simp
-  omega
-
-/-- Releasing a used frame adds one to the free count. -/
-theorem freeCount_set_false {m : Frames.Map} {i : Nat} (hi : i < m.length) (h : m[i] = true) :
-    Frames.freeCount (m.set i false) = Frames.freeCount m + 1 := by
-  simp [Frames.freeCount, List.count_set hi, h]
-
-/-- There are no more free frames than frames. -/
-theorem freeCount_le (m : Frames.Map) : Frames.freeCount m ≤ m.length := by
-  simpa [Frames.freeCount] using List.count_le_length (a := false) (l := m)
 
 /-- `Bitmap::is_used` is `Frames.isUsed`, for every `i` (also `i ≥ BITS`, where
 both say "in use"). The state does not change. -/
@@ -161,63 +191,8 @@ theorem is_used_refines {W : Usize} (hW : W.val * 64 ≤ Usize.max)
   step*
   · rw [isUsed_of_ge m i.val (by have := hR.len; scalar_tac)]
   · have hlt : i.val < m.length := by have := hR.len; scalar_tac
-    rw [isUsed_eq_bitOf hR hlt]
-    have hi6 : i6 = i3 &&& i5 := by rw [UScalar.eq_equiv_bv_eq]; simpa using i6_post1
-    exact test_bitOf _ i.val i3 i5 i6 (word_at _ i.val (word_lt hR hlt) i2 i2_post i3 i3_post)
-      (by simpa [i4_post] using i5_post1) hi6
-
-/-- `R` after the write that `reserve` performs: `words[i / 64] |= 1 << (i % 64)` and
-`free -= 1`. The hypotheses are the postconditions that `step` gives for each line of the
-translated function (`i1 = i % 64`, `i2 = 1 << i1`, `i3 = i / 64`, `i4 = words[i3]`,
-`i5 = i4 | i2`, `a = words.set i3 i5`, `f = free - 1`). -/
-theorem R_set_bit {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hR : R b m)
-    {i : Usize} (hlt : i.val < m.length) (hmi : m[i.val] = false) {i1 i3 : Usize}
-    {i2 i4 i5 : U64} {a : Array U64 W} {f : Usize}
-    (hi1 : i1.val = i.val % 64) (hi2 : i2.bv = U64.bv 1#u64 <<< i1.val)
-    (hi3 : i3.val = i.val / 64) (hi4 : i4 = b.words.val[i3.val]'(by have := word_lt hR hlt; omega))
-    (hi5 : i5.bv = i4.bv ||| i2.bv) (ha : a = b.words.set i3 i5) (hf : f.val = b.free.val - 1) :
-    R { words := a, free := f } (m.set i.val true) := by
-  have hw := word_lt hR hlt
-  have hmask : i2.bv = 1#64 <<< (i.val % 64) := by simpa [hi1] using hi2
-  have hcount := freeCount_set_true hlt hmi
-  refine R_write hR hlt true a f (fun j => ?_) (by rw [hf, hR.free]; omega)
-  rw [show a.val = b.words.val.set (i.val / 64) i5 by rw [ha, Array.set_val_eq, hi3]]
-  exact bitOf_set_bit _ i.val hw i4 i2 i5 (word_at _ i.val hw i3 hi3 i4 hi4) hmask hi5 j
-
-/-- `R` after the write that `release` performs: `words[i / 64] &= !(1 << (i % 64))` and
-`free += 1` (`i2 = i % 64`, `i3 = 1 << i2`, `i4 = !i3`, `i5 = i / 64`, `i6 = words[i5]`,
-`i7 = i6 & i4`, `a = words.set i5 i7`, `f = free + 1`). -/
-theorem R_clear_bit {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hR : R b m)
-    {i : Usize} (hlt : i.val < m.length) (hmi : m[i.val] = true) {i2 i5 : Usize}
-    {i3 i4 i6 i7 : U64} {a : Array U64 W} {f : Usize}
-    (hi2 : i2.val = i.val % 64) (hi3 : i3.bv = U64.bv 1#u64 <<< i2.val) (hi4 : i4 = ~~~i3)
-    (hi5 : i5.val = i.val / 64) (hi6 : i6 = b.words.val[i5.val]'(by have := word_lt hR hlt; omega))
-    (hi7 : i7.bv = i6.bv &&& i4.bv) (ha : a = b.words.set i5 i7) (hf : f.val = b.free.val + 1) :
-    R { words := a, free := f } (m.set i.val false) := by
-  have hw := word_lt hR hlt
-  have hmask : i3.bv = 1#64 <<< (i.val % 64) := by simpa [hi2] using hi3
-  have hn : i4.bv = ~~~i3.bv := by rw [hi4]; rfl
-  have hcount := freeCount_set_false hlt hmi
-  refine R_write hR hlt false a f (fun j => ?_) (by rw [hf, hR.free]; omega)
-  rw [show a.val = b.words.val.set (i.val / 64) i7 by rw [ha, Array.set_val_eq, hi5]]
-  exact bitOf_clear_bit _ i.val hw i6 i3 i4 i7 (word_at _ i.val hw i5 hi5 i6 hi6) hmask hn hi7 j
-
-/-- Reserving a free frame cannot take the free count below zero. -/
-theorem free_pos {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hR : R b m) {i : Nat}
-    (hlt : i < m.length) (hmi : m[i] = false) : 1 ≤ b.free.val := by
-  have := freeCount_set_true hlt hmi
-  rw [hR.free]
-  omega
-
-/-- Releasing a used frame cannot overflow the free count. -/
-theorem free_succ_le {W : Usize} {b : kcore.bitmap.Bitmap W} {m : Frames.Map} (hW : W.val * 64 ≤ Usize.max)
-    (hR : R b m) {i : Nat} (hlt : i < m.length) (hmi : m[i] = true) : b.free.val + 1 ≤ Usize.max := by
-  have h1 := freeCount_le (m.set i false)
-  have := freeCount_set_false hlt hmi
-  have := hR.len
-  rw [hR.free]
-  simp at h1
-  omega
+    rw [isUsed_of_lt m i.val hlt, hR.bits i.val hlt, test_bit_spec i4_post i5_post1 i6_post1, bitOf,
+      word_at _ _ (word_lt hR hlt) i2 i2_post i3 i3_post]
 
 /-- `Bitmap::reserve` is `Frames.reserve`: `true` and `R` with the new map when
 the model reserves the frame; `false` and the same bitmap when it refuses. -/
@@ -227,25 +202,20 @@ theorem reserve_refines {W : Usize} (hW : W.val * 64 ≤ Usize.max)
       match Frames.reserve m i.val with
       | some m' => r.1 = true ∧ R r.2 m'
       | none => r.1 = false ∧ r.2 = b ⦄ := by
-  as_transition R true false b (Frames.reserve m i.val)
+  as_sim (Sim R (fun u _ => u = true) (· = false) b (accepts (Frames.reserve m i.val)))
   unfold kcore.bitmap.Bitmap.reserve
   step with is_used_refines hW b m hR i as ⟨u, hu⟩
-  apply transition_spec
-  · intro hres  -- the model refuses: the frame is in use
-    have hU : u = true := by simp_all [Frames.reserve]
-    simp [hU]
-  · intro m' hres  -- the model reserves the frame
-    have hfree : Frames.isUsed m i.val = false := by by_contra h; simp_all [Frames.reserve]
-    have hlt := lt_of_free hfree
-    have hmi : m[i.val] = false := by rw [← isUsed_of_lt m i.val hlt]; exact hfree
-    have hU : ¬ u = true := by simp_all
-    simp only [hU]
+  split
+  · exact (WP.spec_ok _).mpr (sim_refuse (by simp_all [accepts, Frames.reserve]) rfl)
+  · have hfree : Frames.isUsed m i.val = false := by simp_all
+    have hlt : i.val < m.length := by
+      by_contra h; rw [isUsed_of_ge m _ (by omega)] at hfree; simp at hfree
+    have hc := free_write hW hR hlt (v := true) hfree
     have hw := word_lt hR hlt
-    have hpos := free_pos hR hlt hmi
+    simp at hc
     step*
-    have : m' = m.set i.val true := by simp_all [Frames.reserve]
-    subst this
-    exact R_set_bit hR hlt hmi i1_post i2_post1 i3_post i4_post i5_post1 a_post i6_post
+    exact sim_accept (v := ()) (by simp [accepts, Frames.reserve, hfree]) rfl
+      (R_write_bit hR hlt i3_post i4_post (set_bit_spec i1_post i2_post1 i5_post1) a_post (by omega))
 
 /-- `Bitmap::release` is `Frames.release`, with the same two outcomes as
 `reserve_refines`. -/
@@ -255,34 +225,24 @@ theorem release_refines {W : Usize} (hW : W.val * 64 ≤ Usize.max)
       match Frames.release m i.val with
       | some m' => r.1 = true ∧ R r.2 m'
       | none => r.1 = false ∧ r.2 = b ⦄ := by
-  as_transition R true false b (Frames.release m i.val)
+  as_sim (Sim R (fun u _ => u = true) (· = false) b (accepts (Frames.release m i.val)))
   unfold kcore.bitmap.Bitmap.release kcore.bitmap.Bitmap.BITS
   step as ⟨n, hn⟩
-  apply transition_spec
-  · intro hres  -- the model refuses: out of range, or the frame is free
-    by_cases hge : i ≥ n
-    · simp [hge]
-    · simp only [hge, ↓reduceIte]
-      step with is_used_refines hW b m hR i as ⟨u, hu⟩
-      have hU : u = false := by
-        have hlt : i.val < m.length := by have := hR.len; scalar_tac
-        simp_all [Frames.release]
-      simp [hU]
-  · intro m' hres  -- the model releases the frame
-    have hlt : i.val < m.length ∧ Frames.isUsed m i.val = true := by
-      by_contra h; simp_all [Frames.release]
-    have hge : ¬ i ≥ n := by have := hR.len; scalar_tac
-    have hmi : m[i.val] = true := by rw [← isUsed_of_lt m i.val hlt.1]; exact hlt.2
-    simp only [hge, ↓reduceIte]
+  split
+  · have hge : ¬ i.val < m.length := by have := hR.len; scalar_tac
+    exact (WP.spec_ok _).mpr (sim_refuse (by simp [accepts, Frames.release, hge]) rfl)
+  · have hlt : i.val < m.length := by have := hR.len; scalar_tac
     step with is_used_refines hW b m hR i as ⟨u, hu⟩
-    have hU : u = true := by simp_all
-    have hbound := free_succ_le hW hR hlt.1 hmi
-    have hw := word_lt hR hlt.1
-    simp only [hU, ↓reduceIte]
-    step*
-    have : m' = m.set i.val false := by simp_all [Frames.release]
-    subst this
-    exact R_clear_bit hR hlt.1 hmi i2_post i3_post1 i4_post i5_post i6_post i7_post1 a_post i8_post
+    split
+    · have hused : Frames.isUsed m i.val = true := by simp_all
+      have hc := free_write hW hR hlt (v := false) hused
+      have hw := word_lt hR hlt
+      simp at hc
+      step*
+      exact sim_accept (v := ()) (by simp [accepts, Frames.release, hlt, hused]) rfl
+        (R_write_bit hR hlt i5_post i6_post (clear_bit_spec i2_post i3_post1 i4_post i7_post1)
+          a_post (by omega))
+    · exact (WP.spec_ok _).mpr (sim_refuse (by simp_all [accepts, Frames.release]) rfl)
 
 /-- `Bitmap::free_count` is `Frames.freeCount`. The state does not change. -/
 theorem free_count_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m) :
@@ -319,7 +279,9 @@ theorem new_refines (W : Usize) :
 not `u64::MAX`, takes the lowest clear bit `r`, computed as
 `63 - (!word & (word + 1)).leading_zeros()`. The lemmas below show that this
 expression is `r` (`lowest_clear_index`), then that the frame `64 * w + r` is
-the model's `Frames.lowest` (`model_alloc_some`). -/
+the model's `Frames.lowest` (`model_alloc_some`). The three bit-vector lemmas
+just below keep their lot R1 names; each is the lemma of `Word64.lean`, which
+the proofs use directly. -/
 
 /-- A word other than `u64::MAX` has a lowest clear bit `r`. -/
 theorem exists_lowest_clear (x : BitVec 64) (hx : x ≠ BitVec.allOnes 64) :
@@ -345,11 +307,19 @@ theorem lowest_clear_index (word i1 i2 i3 : U64) (i4 : U32) (r : Nat) (hr : r < 
     (h0 : word.bv.getLsbD r = false) (h1 : ∀ j < r, word.bv.getLsbD j = true)
     (hi1 : i1 = ~~~word) (hi2 : i2.val = word.val + 1) (hi3 : i3.bv = i1.bv &&& i2.bv)
     (hi4 : i4 = core.num.U64.leading_zeros i3) : i4.val = 63 - r := by
+  have e1 : i1.bv = ~~~word.bv := by rw [hi1]; rfl
+  have e2 : i2.bv = word.bv + 1#64 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add, UScalar.bv_toNat, UScalar.bv_toNat, hi2]
+    have := i2.hBounds
+    have hb : word.val + 1 < 2 ^ 64 := by rw [← hi2]; simpa [UScalarTy.numBits] using this
+    simp only [BitVec.toNat_ofNat]
+    rw [(by decide : (1 : Nat) % 2 ^ 64 = 1), Nat.mod_eq_of_lt hb]
   have e3 : i3.bv = BitVec.twoPow 64 r := by
-    rw [kcore.word64.proof.clear_mask_bv word i1 i2 i3 hi1 hi2 hi3]
-    exact lowest_clear_mask word.bv r hr h0 h1
+    rw [hi3, e1, e2]
+    exact kcore.word64.proof.lowest_clear_mask word.bv r hr h0 h1
   rw [hi4]
-  simp only [core.num.U64.leading_zeros, e3, leadingZeros_twoPow r hr]
+  simp only [core.num.U64.leading_zeros, e3, kcore.word64.proof.leadingZeros_twoPow r hr]
   show (BitVec.ofNat 32 (63 - r)).toNat = 63 - r
   rw [BitVec.toNat_ofNat]
   omega
@@ -412,6 +382,7 @@ theorem alloc_loop_spec {W : Usize} (hW : W.val * 64 ≤ Usize.max)
       match Frames.alloc m with
       | some (i, m') => (∃ u : Usize, r.1 = some u ∧ u.val = i) ∧ R r.2 m'
       | none => r.1 = none ∧ r.2 = b ⦄ := by
+  as_sim (Sim R (fun u i => ∃ x : Usize, u = some x ∧ x.val = i) (· = none) b (Frames.alloc m))
   unfold kcore.bitmap.Bitmap.alloc_loop
   apply loop.spec_decr_nat (fun w => W.val - w.val)
     (fun w => w.val ≤ W.val ∧ ∀ j (h : j < m.length), j < 64 * w.val → m[j] = true)
@@ -430,7 +401,7 @@ theorem alloc_loop_spec {W : Usize} (hW : W.val * 64 ≤ Usize.max)
       · -- `word != u64::MAX`: frame `64 * w + r` is the lowest free one.
         rename_i hne
         obtain ⟨hne', hwv⟩ := word_ne_max word hne
-        obtain ⟨r, hr, h0, h1⟩ := exists_lowest_clear word.bv hne'
+        obtain ⟨r, hr, h0, h1⟩ := kcore.word64.proof.exists_lowest_clear word.bv hne'
         step as ⟨i, hi⟩
         step as ⟨i1, hi1⟩
         step as ⟨i2, hi2⟩
@@ -471,8 +442,7 @@ theorem alloc_loop_spec {W : Usize} (hW : W.val * 64 ≤ Usize.max)
           simp [Frames.reserve, this]
         step with reserve_refines hW b m hR i7 as ⟨ok', b', hpost⟩
         rw [hres] at hpost
-        rw [model_alloc_some m i7.val hlt7 hfree hbelow]
-        exact ⟨⟨i7, rfl, rfl⟩, hpost.2⟩
+        exact sim_accept (model_alloc_some m i7.val hlt7 hfree hbelow) ⟨i7, rfl, rfl⟩ hpost.2
       · -- `word == u64::MAX`: the 64 frames of word `w` are in use.
         rename_i heq
         have hmax : word = core.num.U64.MAX := by
@@ -493,7 +463,7 @@ theorem alloc_loop_spec {W : Usize} (hW : W.val * 64 ≤ Usize.max)
         intro j h
         exact hused j h (by have : W.val ≤ w.val := by scalar_tac
                             omega)
-      simp [WP.spec_ok, model_alloc_none m hall]
+      exact (WP.spec_ok _).mpr (sim_refuse (model_alloc_none m hall) rfl)
   · exact ⟨hw, hused⟩
 
 /-- `Bitmap::alloc` is `Frames.alloc`. When the model allocates frame `i` (the
@@ -509,5 +479,32 @@ theorem alloc_refines {W : Usize} (hW : W.val * 64 ≤ Usize.max)
       | none => r.1 = none ∧ r.2 = b ⦄ := by
   unfold kcore.bitmap.Bitmap.alloc
   exact alloc_loop_spec hW b m hR 0#usize (by simp) (fun j _ hj => by simp at hj)
+
+/-! ## The six statements in the generic forms
+
+The `*_refines` statements above are written out with a `match` (they are those
+of lot R1). The theorem below states the same six facts with the generic
+statements of `KcoreProofs/Refinement.lean`: `Bitmap<W>`, related by `R`, refines
+the interface of `Frames`. -/
+
+/-- With `R`, `Bitmap<W>` refines the interface of `Frames`: `new` (`Initial`), `is_used` and
+`free_count` (`Observes`), `reserve` and `release` (`Refines`, the model step returns no value)
+and `alloc` (`Refines`, the model step returns the frame, related to the `Option<usize>` of
+Rust by `Some(i)`). -/
+theorem implements_frames {W : Usize} (hW : W.val * 64 ≤ Usize.max) :
+    Initial (@R W) (kcore.bitmap.Bitmap.new W) (Frames.init (64 * W.val)) ∧
+    (∀ i : Usize,
+      Observes (@R W) (· = ·) (kcore.bitmap.Bitmap.is_used · i) (Frames.isUsed · i.val)) ∧
+    Observes (@R W) (fun u n => u.val = n) kcore.bitmap.Bitmap.free_count Frames.freeCount ∧
+    (∀ i : Usize, Refines (@R W) (fun u _ => u = true) (· = false)
+      (kcore.bitmap.Bitmap.reserve · i) (fun m => accepts (Frames.reserve m i.val))) ∧
+    (∀ i : Usize, Refines (@R W) (fun u _ => u = true) (· = false)
+      (kcore.bitmap.Bitmap.release · i) (fun m => accepts (Frames.release m i.val))) ∧
+    Refines (@R W) (fun u i => ∃ x : Usize, u = some x ∧ x.val = i) (· = none)
+      kcore.bitmap.Bitmap.alloc Frames.alloc :=
+  ⟨new_refines W, fun i b m hR => is_used_refines hW b m hR i, free_count_refines,
+    fun i b m hR => WP.spec_mono (reserve_refines hW b m hR i) (fun _ h => by sim_of_match h),
+    fun i b m hR => WP.spec_mono (release_refines hW b m hR i) (fun _ h => by sim_of_match h),
+    fun b m hR => WP.spec_mono (alloc_refines hW b m hR) (fun _ h => by sim_of_match h)⟩
 
 end kcore.bitmap.proof
