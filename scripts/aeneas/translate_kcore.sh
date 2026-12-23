@@ -56,6 +56,7 @@ items=(
   kcore::bitmap::Bitmap::is_used
   kcore::bitmap::Bitmap::release
   kcore::bitmap::Bitmap::reserve
+  kcore::bitmap::Bitmap::alloc
   kcore::bitmap::Bitmap::free_count
 )
 args=()

@@ -104,8 +104,57 @@ def bitmap.Bitmap.reserve
     let i6 ← self.free - 1#usize
     ok (true, { words := a, free := i6 })
 
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::alloc]: loop body 0:
+    Source: 'crates/kcore/src/bitmap.rs', lines 49:8-65:5
+    Visibility: public -/
+@[rust_loop_body]
+def bitmap.Bitmap.alloc_loop.body
+  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) (w : Std.Usize) :
+  Result (ControlFlow Std.Usize ((Option Std.Usize) × (bitmap.Bitmap WORDS)))
+  := do
+  if w < WORDS
+  then
+    let word ← Array.index_usize self.words w
+    if word != core.num.U64.MAX
+    then
+      let i ← w * 64#usize
+      let i1 ← lift (~~~ word)
+      let i2 ← word + 1#u64
+      let i3 ← lift (i1 &&& i2)
+      let i4 ← lift (core.num.U64.leading_zeros i3)
+      let i5 ← 63#u32 - i4
+      let i6 ← lift (UScalar.cast .Usize i5)
+      let i7 ← i + i6
+      let (_, self1) ← bitmap.Bitmap.reserve self i7
+      ok (done (some i7, self1))
+    else let w1 ← w + 1#usize
+         ok (cont w1)
+  else ok (done (none, self))
+
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::alloc]: loop 0:
+    Source: 'crates/kcore/src/bitmap.rs', lines 49:8-65:5
+    Visibility: public -/
+@[rust_loop]
+def bitmap.Bitmap.alloc_loop
+  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) (w : Std.Usize) :
+  Result ((Option Std.Usize) × (bitmap.Bitmap WORDS))
+  := do
+  loop
+    (fun w1 => bitmap.Bitmap.alloc_loop.body self w1)
+    w
+
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::alloc]:
+    Source: 'crates/kcore/src/bitmap.rs', lines 47:4-65:5
+    Visibility: public -/
+@[reducible]
+def bitmap.Bitmap.alloc
+  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) :
+  Result ((Option Std.Usize) × (bitmap.Bitmap WORDS))
+  := do
+  bitmap.Bitmap.alloc_loop self 0#usize
+
 /-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::free_count]:
-    Source: 'crates/kcore/src/bitmap.rs', lines 89:4-91:5
+    Source: 'crates/kcore/src/bitmap.rs', lines 95:4-97:5
     Visibility: public -/
 def bitmap.Bitmap.free_count
   {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) : Result Std.Usize := do

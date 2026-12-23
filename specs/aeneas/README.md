@@ -17,7 +17,7 @@ gives the exact result.
 What the proofs rest on:
 
 - **Standard axioms only.** `specs/aeneas/AXIOMS.txt` is the `#print axioms`
-  output for every theorem (78). Each one depends on `propext`,
+  output for every theorem (88). Each one depends on `propext`,
   `Classical.choice` and `Quot.sound` at most. There is no `sorry`, `admit`,
   `native_decide` or `bv_decide`. `scripts/aeneas/check_axioms.sh` checks
   this.
@@ -103,31 +103,42 @@ new Rust state and the new model state.
 | `Bitmap::is_used` | `is_used_refines` | The result is `Frames.isUsed m i` for every `i`, including `i ≥ BITS`, where both say "in use". The state does not change. |
 | `Bitmap::reserve` | `reserve_refines` | When `Frames.reserve m i = some m'`: returns `true` with a new bitmap `b'` and `R b' m'` (so `free - 1` cannot underflow). When it is `none`: returns `false` and the same bitmap. |
 | `Bitmap::release` | `release_refines` | The same with `Frames.release` (so `free + 1` cannot overflow). |
+| `Bitmap::alloc` | `alloc_refines` | When `Frames.alloc m = some (i, m')` (`i` is `Frames.lowest m`, the lowest free frame, and `m'` marks it in use): returns `Some(i)` with a new bitmap `b'` and `R b' m'`. When it is `none` (no free frame): returns `None` and the same bitmap. |
 | `Bitmap::free_count` | `free_count_refines` | The result is `Frames.freeCount m`. The state does not change. Needs only `R b m`. |
 
 The helper lemmas say that the `u64` masks read or write one flag:
 `one_shl_getLsbD`, `and_mask_ne_zero`, `test_bit`, `or_mask_getLsbD`,
 `andn_mask_getLsbD` and `bitOf_set`. They are proved bit by bit with
 `BitVec` lemmas, without `bv_decide`. `max_getLsbD` says that every bit of
-`u64::MAX` is set. The hypothesis `W * 64 ≤ Usize.max` says that
-`Bitmap::<W>::BITS` does not overflow. Rust evaluates `BITS` at compile time,
-so the hypothesis holds for every instantiation that compiles (the kernel uses
-`W = 4096`).
+`u64::MAX` is set. For `alloc`: `exists_lowest_clear` (a word other than
+`u64::MAX` has a lowest clear bit `r`), `lowest_clear_mask` (`!w & (w + 1)`
+is `2^r`, proved through `Nat.testBit`), `leadingZeros_twoPow` (the Aeneas
+model of `leading_zeros` gives `63 - r` on `2^r`, through `Nat.log_pow`) and
+`lowest_clear_index` (so the index `alloc` computes is `r`);
+`model_alloc_some` and `model_alloc_none` characterise `Frames.alloc` through
+`List.findIdx`; `alloc_loop_spec` is the loop, with the invariant "every
+frame of the words already scanned is in use". The hypothesis
+`W * 64 ≤ Usize.max` says that `Bitmap::<W>::BITS` does not overflow. Rust
+evaluates `BITS` at compile time, so the hypothesis holds for every
+instantiation that compiles (the kernel uses `W = 4096`).
 
 **The model is a checked copy.** This project uses Lean v4.36.0, the version
 of the Aeneas library, while `specs/lean4` uses v4.29.1, and the model's proofs
 do not compile under v4.36.0. So `KcoreProofs/FramesModel.lean` restates the
-six definitions that the proofs use (`Map`, `isUsed`, `release`, `reserve`,
-`freeCount`, `init`), word for word and, like the original, without any
-import. `scripts/aeneas/check_model_copy.py` runs in the CI job `aeneas` and
-fails when a definition differs from the model or is missing from it, or when
-the copy contains anything else (an `open`, an attribute, a theorem).
+eight definitions that the proofs use (`Map`, `isUsed`, `release`,
+`reserve`, `lowest`, `alloc`, `freeCount`, `init`), word for word and, like
+the original, without any import. `scripts/aeneas/check_model_copy.py` runs
+in the CI job `aeneas` and fails when a definition differs from the model or
+is missing from it, or when the copy contains anything else (an `open`, an
+attribute, a theorem).
 The theorems proved about the model in `specs/lean4` (`double_release`,
-`reserve_release`, `out_of_range_refused`, `init_all_used`, `freeCount_init`)
-therefore reach the Rust code through this textual identity, not through a
-Lean proof. Unifying the two toolchains would remove that gap. This step
-added `init` (with `init_all_used` and `freeCount_init`) to the model; no
-other model definition changed.
+`reserve_release`, `out_of_range_refused`, `init_all_used`, `freeCount_init`,
+`alloc_returns_free`, `alloc_marks_used`, `alloc_lowest`,
+`alloc_none_all_used`) therefore reach the Rust code through this textual
+identity, not through a Lean proof. Unifying the two toolchains would remove
+that gap. The first refinement step added `init` (with `init_all_used` and
+`freeCount_init`) to the model; `lowest` and `alloc` were already in it and
+are copied unchanged. No other model definition changed.
 
 ## What is not covered
 
@@ -156,16 +167,16 @@ No theorem covers the following, although they are in the four modules:
   `ignores` outside `1..=64` (`action 0` underflows; Aeneas reports it as a
   failure and the theorem excludes it).
 - The constants (except `HEADERS`) and the `Debug`/`Clone`/`PartialEq` impls.
-- `bitmap.rs`: `alloc`, `alloc_from`, `alloc_contiguous`, `scan_free` and
-  the `Default` impl are not translated. `alloc` calls `u64::trailing_zeros`,
-  which the Aeneas library does not model, so its translation would contain
-  an `axiom`. `alloc_from` and `alloc_contiguous` use a closure, `find` and
-  `Range` iterators, and `scan_free` an iterator and `count_zeros`. The
-  refinement is sequential. It assumes that nothing else changes the bitmap
-  during a call: an unlocked concurrent access (a lost update) breaks the
-  `free` part of `R`. The kernel's wrapper in `kernel/x86_64/src/frames.rs`
-  (the ticket lock, `with_state`, the copy-on-write `Shares`) and its
-  callers are outside the proofs.
+- `bitmap.rs`: `alloc_from`, `alloc_contiguous`, `scan_free` and the
+  `Default` impl are not translated. `alloc_from` calls
+  `u64::trailing_zeros`, which the Aeneas library does not model (its
+  translation would contain an `axiom`), and uses a closure and `find`;
+  `alloc_contiguous` uses `Range` iterators, and `scan_free` an iterator and
+  `count_zeros`. The refinement is sequential. It assumes that nothing else
+  changes the bitmap during a call: an unlocked concurrent access (a lost
+  update) breaks the `free` part of `R`. The kernel's wrapper in
+  `kernel/x86_64/src/frames.rs` (the ticket lock, `with_state`, the
+  copy-on-write `Shares`) and its callers are outside the proofs.
 
 ## Rust changes this needed, and the tests that pin them
 
@@ -187,6 +198,13 @@ has a host test that compares it with the old version:
   `valid`, `ignored_by_default`, `ignores`, and `FdTable`
   insert/get/remove over all 65 536 occupancy patterns), and
   `rewritten_pipe_matches_the_enumerate_version` (2 000 random operations).
+- `bitmap`: `Bitmap::alloc` computed the lowest clear bit of a word with
+  `(!word).trailing_zeros()`, which the Aeneas library does not model; it now
+  computes `63 - (!word & (word + 1)).leading_zeros()` (`leading_zeros` is
+  modelled). `alloc_matches_trailing_zeros` compares the two on the 64 words
+  with one clear bit, the 64 words `2^k - 1` and 10 000 pseudo-random words,
+  as the first and as the second word of a map. `alloc_refines` proves that
+  the new expression gives the lowest free frame.
 
 ## Reproduce
 

@@ -22,13 +22,17 @@ and the new model state. When the model refuses (`none`), the Rust function
 returns `false` and leaves its state unchanged. `is_used` and `free_count` do
 not change the state, so `R` still holds after them. `new_refines` relates
 `Bitmap::new` to the model's initial state `Frames.init (64 * W)`.
+`alloc_refines` relates `Bitmap::alloc` to `Frames.alloc`: the Rust function
+returns the model's frame (the lowest free one) and the new states are
+related; when the model has no free frame, it returns `None` and the same
+bitmap.
 
 The hypothesis `W * 64 ≤ Usize.max` says that `Bitmap::<W>::BITS` does not
 overflow. Rust evaluates `BITS` at compile time, so it holds for every
 instantiation that compiles (the kernel uses `W = 4096`); the translation
 computes it at run time, as a `Result`, hence the hypothesis.
 
-Not covered: `alloc`, `alloc_from`, `alloc_contiguous`, `scan_free` and the
+Not covered: `alloc_from`, `alloc_contiguous`, `scan_free` and the
 `Default` impl (not translated); the kernel's lock around the bitmap and any
 concurrent access (a lost update breaks the `free` part of `R`); the
 compiler.
@@ -280,5 +284,286 @@ theorem new_refines (W : Usize) :
   rw [List.getElem!_eq_getElem?_getD, List.getElem?_replicate]
   simp only [hw, ↓reduceIte, Option.getD_some]
   exact (max_getLsbD (j % 64) (Nat.mod_lt _ (by decide))).symm
+
+/-! ## `alloc`
+
+`Bitmap::alloc` scans the words in order and, in the first word `word` that is
+not `u64::MAX`, takes the lowest clear bit `r`, computed as
+`63 - (!word & (word + 1)).leading_zeros()`. The lemmas below show that this
+expression is `r` (`lowest_clear_index`), then that the frame `64 * w + r` is
+the model's `Frames.lowest` (`model_alloc_some`). -/
+
+/-- A word other than `u64::MAX` has a lowest clear bit `r`. -/
+theorem exists_lowest_clear (x : BitVec 64) (hx : x ≠ BitVec.allOnes 64) :
+    ∃ r < 64, x.getLsbD r = false ∧ ∀ j < r, x.getLsbD j = true := by
+  have h : ∃ j, x.getLsbD j = false := ⟨64, by simp⟩
+  refine ⟨Nat.find h, ?_, Nat.find_spec h, fun j hj => ?_⟩
+  · by_contra hc
+    apply hx
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    rw [BitVec.getLsbD_allOnes]
+    have := Nat.find_min h (show i < Nat.find h by omega)
+    simp [hi] at this ⊢
+    exact this
+  · have := Nat.find_min h hj
+    simpa using this
+
+/-- `!x & (x + 1)` keeps only the lowest clear bit `r` of `x`: the bits below
+`r` are set, so adding one clears them and sets bit `r`, leaving the bits
+above `r` as they were. -/
+theorem lowest_clear_mask (x : BitVec 64) (r : Nat) (hr : r < 64)
+    (h0 : x.getLsbD r = false) (h1 : ∀ j < r, x.getLsbD j = true) :
+    ~~~x &&& (x + 1#64) = BitVec.twoPow 64 r := by
+  -- `x = 2^(r+1) * q + (2^r - 1)`, so `x + 1 = 2^(r+1) * q + 2^r`.
+  have hmod : x.toNat % 2 ^ (r + 1) = 2 ^ r - 1 := by
+    apply Nat.eq_of_testBit_eq
+    intro j
+    rw [Nat.testBit_mod_two_pow, Nat.testBit_two_pow_sub_one]
+    by_cases hj : j < r
+    · have := h1 j hj
+      simp only [BitVec.getLsbD] at this
+      simp [hj, Nat.lt_succ_of_lt hj, this]
+    · by_cases hjr : j = r
+      · subst hjr
+        simp only [BitVec.getLsbD] at h0
+        simp [h0]
+      · have : ¬ j < r + 1 := by omega
+        simp [this, hj]
+  have hpos : 1 ≤ 2 ^ r := Nat.one_le_two_pow
+  have hq := Nat.div_add_mod x.toNat (2 ^ (r + 1))
+  rw [hmod] at hq
+  have hlt : x.toNat + 1 < 2 ^ 64 := by
+    have hx := x.isLt
+    by_contra hc
+    have he : x.toNat = 2 ^ 64 - 1 := by omega
+    have : x.getLsbD r = true := by
+      simp only [BitVec.getLsbD, he, Nat.testBit_two_pow_sub_one]
+      simp [hr]
+    rw [h0] at this
+    exact Bool.false_ne_true this
+  have hsum : (x + 1#64).toNat = x.toNat + 1 := by
+    rw [BitVec.toNat_add]
+    simp only [BitVec.toNat_ofNat]
+    rw [Nat.mod_eq_of_lt (by decide : 1 < 2 ^ 64)]
+    exact Nat.mod_eq_of_lt hlt
+  have hr1 : 2 ^ r - 1 < 2 ^ (r + 1) := by
+    have : 2 ^ (r + 1) = 2 * 2 ^ r := by rw [Nat.pow_succ]; ring
+    omega
+  have hr2 : 2 ^ r < 2 ^ (r + 1) := Nat.pow_lt_pow_right (by decide) (by omega)
+  apply BitVec.eq_of_getLsbD_eq
+  intro j hj
+  rw [BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_twoPow]
+  simp only [BitVec.getLsbD, hsum]
+  have ex : x.toNat = 2 ^ (r + 1) * (x.toNat / 2 ^ (r + 1)) + (2 ^ r - 1) := hq.symm
+  have ex1 : x.toNat + 1 = 2 ^ (r + 1) * (x.toNat / 2 ^ (r + 1)) + 2 ^ r := by omega
+  rw [ex1, Nat.testBit_two_pow_mul_add _ hr2]
+  conv => lhs; arg 1; arg 2; rw [ex, Nat.testBit_two_pow_mul_add _ hr1]
+  rw [Nat.testBit_two_pow_sub_one, Nat.testBit_two_pow]
+  by_cases hjr : j < r + 1
+  · simp only [hjr, ↓reduceIte, hj, decide_true, Bool.true_and, hr]
+    by_cases hje : j = r
+    · subst hje; simp
+    · have : ¬ r = j := fun h => hje h.symm
+      simp [this]
+  · simp only [hjr, ↓reduceIte, hj, decide_true, Bool.true_and, hr]
+    have : ¬ r = j := by omega
+    simp [this]
+
+/-- `leading_zeros` (Aeneas's model, `BitVec.leadingZeros`) of the word whose
+only set bit is `r` is `63 - r`. -/
+theorem leadingZeros_twoPow (r : Nat) (hr : r < 64) :
+    Aeneas.Std.BitVec.leadingZeros (BitVec.twoPow 64 r) = 63 - r := by
+  unfold Aeneas.Std.BitVec.leadingZeros
+  have hval : (BitVec.twoPow 64 r).toNat = 2 ^ r := by
+    rw [BitVec.toNat_twoPow]
+    exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) hr)
+  have hne : BitVec.twoPow 64 r ≠ 0 := by
+    intro h
+    have := congrArg BitVec.toNat h
+    rw [hval] at this
+    simp at this
+  simp only [hne, ↓reduceIte, hval, Nat.log_pow (by decide : 1 < 2)]
+  omega
+
+/-- The values `alloc` computes from a word whose lowest clear bit is `r`
+(`i1 = !word`, `i2 = word + 1`, `i3 = i1 & i2`, `i4 = i3.leading_zeros()`):
+`i4 = 63 - r`, so `63 - i4 = r`. -/
+theorem lowest_clear_index (word i1 i2 i3 : U64) (i4 : U32) (r : Nat) (hr : r < 64)
+    (h0 : word.bv.getLsbD r = false) (h1 : ∀ j < r, word.bv.getLsbD j = true)
+    (hi1 : i1 = ~~~word) (hi2 : i2.val = word.val + 1) (hi3 : i3.bv = i1.bv &&& i2.bv)
+    (hi4 : i4 = core.num.U64.leading_zeros i3) : i4.val = 63 - r := by
+  have e1 : i1.bv = ~~~word.bv := by rw [hi1]; rfl
+  have e2 : i2.bv = word.bv + 1#64 := by
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_add, UScalar.bv_toNat, UScalar.bv_toNat, hi2]
+    have := i2.hBounds
+    have hb : word.val + 1 < 2 ^ 64 := by rw [← hi2]; simpa [UScalarTy.numBits] using this
+    simp only [BitVec.toNat_ofNat]
+    rw [(by decide : (1 : Nat) % 2 ^ 64 = 1), Nat.mod_eq_of_lt hb]
+  have e3 : i3.bv = BitVec.twoPow 64 r := by
+    rw [hi3, e1, e2]
+    exact lowest_clear_mask word.bv r hr h0 h1
+  rw [hi4]
+  simp only [core.num.U64.leading_zeros, e3, leadingZeros_twoPow r hr]
+  show (BitVec.ofNat 32 (63 - r)).toNat = 63 - r
+  rw [BitVec.toNat_ofNat]
+  omega
+
+/-- The Rust test `word != u64::MAX`: some bit of `word` is clear, and
+`word + 1` does not overflow. -/
+theorem word_ne_max (word : U64) (h : (word != core.num.U64.MAX) = true) :
+    word.bv ≠ BitVec.allOnes 64 ∧ word.val + 1 ≤ U64.max := by
+  have hv : word.val ≠ 2 ^ 64 - 1 := by
+    intro hv
+    have : word = core.num.U64.MAX := by
+      apply UScalar.eq_of_val_eq
+      rw [hv, max_val]
+    simp [this] at h
+  refine ⟨fun hb => hv ?_, ?_⟩
+  · have := congrArg BitVec.toNat hb
+    simpa using this
+  · have := word.hBounds
+    simp [UScalarTy.numBits] at this
+    simp [U64.max, U64.numBits]
+    omega
+
+/-- Under `R`, flag `64 * w + k` of the model is bit `k` of word `w`. -/
+theorem flag_of_word {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m)
+    (w k : Nat) (hk : k < 64) (h : 64 * w + k < m.length) :
+    m[64 * w + k] = (b.words.val[w]!).bv.getLsbD k := by
+  rw [hR.bits _ h, bitOf]
+  have e1 : (64 * w + k) / 64 = w := by omega
+  have e2 : (64 * w + k) % 64 = k := by omega
+  rw [e1, e2]
+
+/-- The model allocates frame `i` when it is free and every frame below it is
+in use. -/
+theorem model_alloc_some (m : Frames.Map) (i : Nat) (hi : i < m.length) (hfree : m[i] = false)
+    (hbelow : ∀ j (h : j < m.length), j < i → m[j] = true) :
+    Frames.alloc m = some (i, m.set i true) := by
+  have hlow : Frames.lowest m = i := by
+    unfold Frames.lowest
+    rw [List.findIdx_eq hi]
+    exact ⟨by simp [hfree], fun j hj => by simp [hbelow j (by omega) hj]⟩
+  simp [Frames.alloc, hlow, hi]
+
+/-- The model allocates nothing when every frame is in use. -/
+theorem model_alloc_none (m : Frames.Map) (hall : ∀ j (h : j < m.length), m[j] = true) :
+    Frames.alloc m = none := by
+  have hlow : Frames.lowest m = m.length := by
+    unfold Frames.lowest
+    rw [List.findIdx_eq_length]
+    intro x hx
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hx
+    simp [hall j hj]
+  simp [Frames.alloc, hlow]
+
+/-- The loop of `Bitmap::alloc`, started at word `w` when every frame of the
+words before `w` is in use: it gives the result `alloc_refines` states. -/
+theorem alloc_loop_spec {W : Usize} (hW : W.val * 64 ≤ Usize.max)
+    (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m) (w : Usize)
+    (hw : w.val ≤ W.val) (hused : ∀ j (h : j < m.length), j < 64 * w.val → m[j] = true) :
+    kcore.bitmap.Bitmap.alloc_loop b w ⦃ r =>
+      match Frames.alloc m with
+      | some (i, m') => (∃ u : Usize, r.1 = some u ∧ u.val = i) ∧ R r.2 m'
+      | none => r.1 = none ∧ r.2 = b ⦄ := by
+  unfold kcore.bitmap.Bitmap.alloc_loop
+  apply loop.spec_decr_nat (fun w => W.val - w.val)
+    (fun w => w.val ≤ W.val ∧ ∀ j (h : j < m.length), j < 64 * w.val → m[j] = true)
+  · rintro w ⟨-, hused⟩
+    have hlen := hR.len
+    unfold kcore.bitmap.Bitmap.alloc_loop.body
+    split
+    · rename_i hlt
+      have hwl : w.val < W.val := by scalar_tac
+      have hwlen : w.val < b.words.val.length := by simp; omega
+      step as ⟨word, hword⟩
+      have hwb : b.words.val[w.val]! = word := by
+        rw [hword, List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hwlen]
+        rfl
+      split
+      · -- `word != u64::MAX`: frame `64 * w + r` is the lowest free one.
+        rename_i hne
+        obtain ⟨hne', hwv⟩ := word_ne_max word hne
+        obtain ⟨r, hr, h0, h1⟩ := exists_lowest_clear word.bv hne'
+        step as ⟨i, hi⟩
+        step as ⟨i1, hi1⟩
+        step as ⟨i2, hi2⟩
+        step as ⟨i3, hi3, hi3'⟩
+        step as ⟨i4, hi4⟩
+        have hv4 : i4.val = 63 - r :=
+          lowest_clear_index word i1 i2 i3 i4 r hr h0 h1 hi1 hi2 hi3' hi4
+        step as ⟨i5, hi5, _⟩
+        step as ⟨i6, hi6⟩
+        have hv6 : i6.val = r := by
+          rw [hi6, UScalar.cast_val_eq, hi5, hv4]
+          have : 63 - (63 - r) = r := by omega
+          rw [this]
+          apply Nat.mod_eq_of_lt
+          have : 2 ^ 32 ≤ 2 ^ UScalarTy.Usize.numBits := by
+            rcases System.Platform.numBits_eq with h | h <;> simp [h]
+          omega
+        have hmax7 : i.val + i6.val ≤ Usize.max := by rw [hi, hv6]; omega
+        step as ⟨i7, hi7⟩
+        have hv7 : i7.val = 64 * w.val + r := by rw [hi7, hi, hv6]; ring
+        have hlt7 : i7.val < m.length := by rw [hv7, hlen]; omega
+        have hfree : m[i7.val] = false := by
+          have := flag_of_word b m hR w.val r hr (by rw [← hv7]; exact hlt7)
+          simp only [← hv7, hwb] at this
+          rw [this, h0]
+        have hbelow : ∀ j (h : j < m.length), j < i7.val → m[j] = true := by
+          intro j h hj
+          by_cases hjw : j < 64 * w.val
+          · exact hused j h hjw
+          · have hk : j - 64 * w.val < r := by omega
+            have := flag_of_word b m hR w.val (j - 64 * w.val) (by omega)
+              (by rw [show 64 * w.val + (j - 64 * w.val) = j by omega]; exact h)
+            simp only [show 64 * w.val + (j - 64 * w.val) = j by omega, hwb] at this
+            rw [this, h1 _ hk]
+        have hres : Frames.reserve m i7.val = some (m.set i7.val true) := by
+          have : Frames.isUsed m i7.val = false := by
+            rw [isUsed_of_lt m i7.val hlt7, hfree]
+          simp [Frames.reserve, this]
+        step with reserve_refines hW b m hR i7 as ⟨ok', b', hpost⟩
+        rw [hres] at hpost
+        rw [model_alloc_some m i7.val hlt7 hfree hbelow]
+        exact ⟨⟨i7, rfl, rfl⟩, hpost.2⟩
+      · -- `word == u64::MAX`: the 64 frames of word `w` are in use.
+        rename_i heq
+        have hmax : word = core.num.U64.MAX := by
+          by_contra hc
+          exact heq (bne_iff_ne.mpr hc)
+        step as ⟨w1, hw1⟩
+        refine ⟨by omega, ?_, by omega⟩
+        intro j h hj
+        by_cases hjw : j < 64 * w.val
+        · exact hused j h hjw
+        · have hk : j - 64 * w.val < 64 := by omega
+          have := flag_of_word b m hR w.val (j - 64 * w.val) hk
+            (by rw [show 64 * w.val + (j - 64 * w.val) = j by omega]; exact h)
+          simp only [show 64 * w.val + (j - 64 * w.val) = j by omega, hwb, hmax] at this
+          rw [this, max_getLsbD _ hk]
+    · -- `w == W`: every frame is in use.
+      have hall : ∀ j (h : j < m.length), m[j] = true := by
+        intro j h
+        exact hused j h (by have : W.val ≤ w.val := by scalar_tac
+                            omega)
+      simp [WP.spec_ok, model_alloc_none m hall]
+  · exact ⟨hw, hused⟩
+
+/-- `Bitmap::alloc` is `Frames.alloc`. When the model allocates frame `i` (the
+lowest free frame) with new map `m'`, the Rust function returns `Some(i)` and a
+bitmap `b'` with `R b' m'` (so no overflow, no index out of bounds, and the
+`free - 1` of `reserve` cannot underflow). When the model finds no free frame,
+it returns `None` and the same bitmap. -/
+theorem alloc_refines {W : Usize} (hW : W.val * 64 ≤ Usize.max)
+    (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m) :
+    kcore.bitmap.Bitmap.alloc b ⦃ r =>
+      match Frames.alloc m with
+      | some (i, m') => (∃ u : Usize, r.1 = some u ∧ u.val = i) ∧ R r.2 m'
+      | none => r.1 = none ∧ r.2 = b ⦄ := by
+  unfold kcore.bitmap.Bitmap.alloc
+  exact alloc_loop_spec hW b m hR 0#usize (by simp) (fun j _ hj => by simp at hj)
 
 end kcore.bitmap.proof

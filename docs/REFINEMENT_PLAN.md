@@ -2,7 +2,7 @@
 # Relier les preuves au noyau : plan par raffinement (N3)
 
 2026-12-23. État mesuré aujourd'hui, méthode reprise de CertiKOS et de Hyperkernel,
-ce qui manque, et un ordre de travail. **Le lot R1 est fait en partie : cinq
+ce qui manque, et un ordre de travail. **Le lot R1 est fait en partie : six
 fonctions de `bitmap.rs` raffinent le modèle `Frames`** (section 4). Aucune autre
 fonction du noyau n'est reliée à un modèle par une preuve.
 
@@ -17,12 +17,12 @@ fonction `<fn>` de `<module>.rs`. Un tel nom n'est donné qu'à un énoncé de s
 
 | Ensemble | Fonctions | N2 ou mieux | N3 |
 |---|---|---|---|
-| `kcore`, modules critiques (liste `CRITICAL` du script) | 194 | 40, soit 20,6 % | **5/194, soit 2,57 %** |
-| `kcore` + crate noyau | 1093 | n/d | **5/1093, soit 0,45 %** |
+| `kcore`, modules critiques (liste `CRITICAL` du script) | 194 | 41, soit 21,1 % | **6/194, soit 3,09 %** |
+| `kcore` + crate noyau | 1093 | n/d | **6/1093, soit 0,54 %** |
 
-Avant le lot R1 : 35 fonctions (18,0 %) en N2 ou mieux, 0 en N3. Les cinq fonctions
-N3 sont `bitmap::{new, is_used, reserve, release, free_count}`. Le script imprime la
-fraction et arrondit le pourcentage à la baisse (il affiche « 5/194 (2.5%, rounded down) ») ; les
+Avant le lot R1 : 35 fonctions (18,0 %) en N2 ou mieux, 0 en N3. Les six fonctions
+N3 sont `bitmap::{new, is_used, reserve, release, free_count, alloc}`. Le script imprime la
+fraction et arrondit le pourcentage à la baisse (il affiche « 6/194 (3.0%, rounded down) ») ; les
 pourcentages de ce document sont aussi arrondis à la baisse.
 
 Limites de la mesure : unité = fonction (ni lignes, ni risque) ; N2 se reconnaît au
@@ -41,9 +41,10 @@ dénominateur est une décision du propriétaire**, pas un détail ; la changer 
 atteindre la cible serait de la comptabilité, pas de la vérification.
 
 Paliers intermédiaires sur ce dénominateur (194 fonctions) : 1 % = 2 fonctions,
-2 % = 4, 3 % = 6, 5 % = 10. Atteints : 1 % et 2 % (5 fonctions). Le palier 3 % demande
-une fonction de plus (`alloc`, section 4) ; 5 % demande les 10 fonctions de
-`bitmap.rs`, ou d'autres modules (lots R2 et R3).
+2 % = 4, 3 % = 6, 5 % = 10. Atteints : 1 %, 2 % et 3 % (6 fonctions ; `alloc`, la
+sixième, section 4). Le palier 5 % demande 4 fonctions de plus : les 4 restantes de
+`bitmap.rs` (`alloc_from`, `alloc_contiguous`, `scan_free`, `default`), ou d'autres
+modules (lots R2 et R3).
 
 ## 2. Ce que font CertiKOS et Hyperkernel (de mémoire, à relire avant citation précise)
 
@@ -75,12 +76,12 @@ une fonction de plus (`alloc`, section 4) ; 5 % demande les 10 fonctions de
 ## 4. Premier essai (fait) et ce qu'il a montré
 
 Charon et Aeneas (nightly 2026-12-20, comme la CI) traduisent `Bitmap::{new, is_used,
-release, reserve, free_count}` en Lean sans axiome. Obstacles trouvés :
+release, reserve, free_count, alloc}` en Lean sans axiome. Obstacles trouvés :
 
-- `Bitmap::alloc` appelle `u64::trailing_zeros`, que la bibliothèque Lean d'Aeneas ne
-  modélise pas : la traduction contient un `axiom`, ce que la CI interdit. Choix :
-  ajouter un lemme de modèle prouvé pour `trailing_zeros`, ou reformuler en boucle sur
-  les bits (au risque du coût mesuré par la porte de performance de `frame_alloc_free`).
+- `Bitmap::alloc` appelait `u64::trailing_zeros`, que la bibliothèque Lean d'Aeneas ne
+  modélise pas : la traduction contenait un `axiom`, ce que la CI interdit. Choix fait
+  (palier 3 %) : réécrire l'expression avec `leading_zeros`, que la bibliothèque
+  modélise (voir « Lot R1 » ci-dessous) ; `alloc_from` garde `trailing_zeros`.
 - `alloc_from` (fermeture et `find`) et `alloc_contiguous` (itérateur `Range`) ne se
   traduisent pas sans axiomes : à réécrire avec des `while` et des index.
 - Les opérations sur `u64` (`<<<`, `&&&`, `|||`, `~~~`) doivent être reliées à
@@ -102,16 +103,18 @@ bornes, ni panique) et ce résultat vérifie l'énoncé.
 | `reserve` | `reserve_refines` | `Frames.reserve m i = some m'` : `true` et `R b' m'` ; `none` : `false`, état inchangé |
 | `release` | `release_refines` | de même avec `Frames.release` |
 | `free_count` | `free_count_refines` | résultat = `Frames.freeCount m` ; état inchangé |
+| `alloc` | `alloc_refines` | `Frames.alloc m = some (i, m')` (`i` = `Frames.lowest m`, le plus bas libre) : rend `Some(i)` et `R b' m'` ; `none` : rend `None`, état inchangé |
 
-Quinze théorèmes en tout (avec les lemmes sur les masques de bits, prouvés bit à bit,
-sans `bv_decide`), axiomes standard seulement (`AXIOMS.txt`, 78 théorèmes),
+Vingt-cinq théorèmes en tout (avec les lemmes sur les masques de bits, prouvés bit à
+bit, sans `bv_decide`), axiomes standard seulement (`AXIOMS.txt`, 88 théorèmes),
 `lake build --wfail` vert, traduction sans `axiom`.
 
 Choix faits, à connaître :
 
 - **Le modèle est une copie vérifiée.** `specs/aeneas/KcoreProofs/FramesModel.lean`
-  reprend mot pour mot, sans import, les six définitions utiles de
-  `specs/lean4/RunuxSpec/Frames.lean` ; `scripts/aeneas/check_model_copy.py` (CI,
+  reprend mot pour mot, sans import, les huit définitions utiles de
+  `specs/lean4/RunuxSpec/Frames.lean` (dont `lowest` et `alloc`, copiées telles
+  quelles pour `alloc_refines`) ; `scripts/aeneas/check_model_copy.py` (CI,
   job `aeneas`) échoue si une définition diffère, manque au modèle, ou si la copie
   contient autre chose. Raison : deux chaînes d'outils (Lean 4.29.1 pour
   `specs/lean4`, 4.36.0 pour Aeneas), et `Frames.lean` ne compile pas sous 4.36.0
@@ -124,24 +127,36 @@ Choix faits, à connaître :
 - **Hypothèse `W * 64 ≤ Usize.max`** : `BITS` ne déborde pas. Rust l'évalue à la
   compilation : elle vaut pour toute instanciation qui compile (noyau : `W = 4096`).
 
-Hors de R1 : `alloc`, `alloc_from`, `alloc_contiguous`, `scan_free` et l'impl
+Hors de R1 : `alloc_from`, `alloc_contiguous`, `scan_free` et l'impl
 `Default` (non traduits) ; la concurrence (une mise à jour perdue, sans verrou, casse
 la partie `free` de `R`) ; l'enveloppe du noyau (`kernel/x86_64/src/frames.rs` :
 verrou à tickets, `with_state`, `Shares`) ; `unsafe`, assembleur, compilateur.
 
-Suite prévue pour `alloc`, sans axiome : remplacer `(!word).trailing_zeros()` par
-`63 - (!word & (word + 1)).leading_zeros()` ; `leading_zeros` est modélisé par la
-bibliothèque d'Aeneas (`BitVec.leadingZeros`), `trailing_zeros` ne l'est pas ;
-`word + 1` ne déborde pas car `word != u64::MAX`. À accompagner d'un test hôte contre
-`trailing_zeros` (les 64 mots à un seul zéro et des mots aléatoires) et de la porte de
-performance de `frame_alloc_free`. Preuve : `!w & (w + 1) = 2^r` où `r` est le plus
-bas bit nul, et `Nat.log 2 (2^r) = r`.
+Fait pour `alloc` (palier 3 %), sans axiome : `(!word).trailing_zeros()` est
+remplacé par `63 - (!word & (word + 1)).leading_zeros()` dans `bitmap.rs` ;
+`leading_zeros` est modélisé par la bibliothèque d'Aeneas (`BitVec.leadingZeros`),
+`trailing_zeros` ne l'est pas ; `word + 1` ne déborde pas car `word != u64::MAX`.
+Test hôte `alloc_matches_trailing_zeros` : comparaison avec `trailing_zeros` sur les
+64 mots à un seul zéro, les 64 mots `2^k - 1` et 10 000 mots pseudo-aléatoires, en
+premier et en second mot de la carte. Preuve : `!w & (w + 1) = 2^r` où `r` est le
+plus bas bit nul (`lowest_clear_mask`, par `Nat.testBit`), et `Nat.log 2 (2^r) = r`
+(`leadingZeros_twoPow`) ; la boucle a pour invariant « toutes les frames des mots
+déjà lus sont occupées » (`alloc_loop_spec`). **Porte de performance
+`frame_alloc_free` (`scripts/bench/perf_gate.sh`, KVM) : pas encore passée sur ce
+changement**, à lancer avant fusion (QEMU manquait sur la machine de ce lot). Ce que
+change le code machine, en `release` : environ dix instructions de plus par appel
+réussi, une fois, après le parcours des mots (calcul de l'indice par `bsr` au lieu de
+`tzcnt`, et le test `i >= BITS` de `reserve`, que le compilateur ne retire plus car il
+ne sait plus que l'indice est dans le mot `w`) ; le banc parcourt 1024 mots par
+appel, et la marge actuelle est grande (Rust 23,7 % plus rapide que son jumeau C
+sur KVM local, limite +5 %). Le jumeau C (`kernel/x86_64/c/twins.c`) garde
+`__builtin_ctzll` : la comparaison ne favorise pas Rust.
 
 ## 5. Ordre de travail proposé
 
 | Lot | Contenu | Résultat attendu |
 |---|---|---|
-| R1 | `bitmap.rs` : relation `words ↔ List Bool`, `is_used`, `reserve`, `release`, `new`, `free_count` raffinent `Frames` ; `alloc` après le choix sur `trailing_zeros` | **fait pour 5 fonctions** (5/194, soit 2,57 % N3) ; reste `alloc`, puis `alloc_from`, `alloc_contiguous`, `scan_free`, `default` |
+| R1 | `bitmap.rs` : relation `words ↔ List Bool`, `is_used`, `reserve`, `release`, `new`, `free_count`, `alloc` raffinent `Frames` | **fait pour 6 fonctions** (6/194, soit 3,09 % N3) ; reste `alloc_from`, `alloc_contiguous`, `scan_free`, `default` |
 | R2 | `ticket.rs`, `queue.rs`, `timer.rs`, `workq.rs` contre `Deferred` et `Smp` | N3 sur les structures de contrôle |
 | R3 | `elf.rs`, `linux.rs` (descripteurs, tubes, signaux) contre `ElfLoader`, `LinuxAbi`, `Process` | N3 sur la frontière appel système |
 | R4 | `heap.rs`, `cow.rs`, `usermem.rs` : spécification neuve, puis raffinement | mémoire et isolation |
