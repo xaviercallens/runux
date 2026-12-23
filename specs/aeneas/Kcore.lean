@@ -20,6 +20,97 @@ set_option maxRecDepth 2048
 
 namespace kcore
 
+/-- [kcore::bitmap::Bitmap]
+    Source: 'crates/kcore/src/bitmap.rs', lines 3:0-6:1
+    Visibility: public -/
+structure bitmap.Bitmap (WORDS : Std.Usize) where
+  words : Array Std.U64 WORDS
+  free : Std.Usize
+
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::BITS]
+    Source: 'crates/kcore/src/bitmap.rs', lines 15:4-15:39
+    Visibility: public -/
+@[global_simps, irreducible]
+def bitmap.Bitmap.BITS (WORDS : Std.Usize) : Result Std.Usize :=
+  WORDS * 64#usize
+
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::new]:
+    Source: 'crates/kcore/src/bitmap.rs', lines 18:4-20:5
+    Visibility: public -/
+def bitmap.Bitmap.new (WORDS : Std.Usize) : Result (bitmap.Bitmap WORDS) := do
+  let a := Array.repeat WORDS core.num.U64.MAX
+  ok { words := a, free := 0#usize }
+
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::is_used]:
+    Source: 'crates/kcore/src/bitmap.rs', lines 22:4-24:5
+    Visibility: public -/
+def bitmap.Bitmap.is_used
+  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) (i : Std.Usize) :
+  Result Bool
+  := do
+  let i1 ← bitmap.Bitmap.BITS WORDS
+  if i >= i1
+  then ok true
+  else
+    let i2 ← i / 64#usize
+    let i3 ← Array.index_usize self.words i2
+    let i4 ← i % 64#usize
+    let i5 ← 1#u64 <<< i4
+    let i6 ← lift (i3 &&& i5)
+    ok (i6 != 0#u64)
+
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::release]:
+    Source: 'crates/kcore/src/bitmap.rs', lines 27:4-34:5
+    Visibility: public -/
+def bitmap.Bitmap.release
+  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) (i : Std.Usize) :
+  Result (Bool × (bitmap.Bitmap WORDS))
+  := do
+  let i1 ← bitmap.Bitmap.BITS WORDS
+  if i >= i1
+  then ok (false, self)
+  else
+    let b ← bitmap.Bitmap.is_used self i
+    if b
+    then
+      let i2 ← i % 64#usize
+      let i3 ← 1#u64 <<< i2
+      let i4 ← lift (~~~ i3)
+      let i5 ← i / 64#usize
+      let i6 ← Array.index_usize self.words i5
+      let i7 ← lift (i6 &&& i4)
+      let a ← Array.update self.words i5 i7
+      let i8 ← self.free + 1#usize
+      ok (true, { words := a, free := i8 })
+    else ok (false, self)
+
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::reserve]:
+    Source: 'crates/kcore/src/bitmap.rs', lines 37:4-44:5
+    Visibility: public -/
+def bitmap.Bitmap.reserve
+  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) (i : Std.Usize) :
+  Result (Bool × (bitmap.Bitmap WORDS))
+  := do
+  let b ← bitmap.Bitmap.is_used self i
+  if b
+  then ok (false, self)
+  else
+    let i1 ← i % 64#usize
+    let i2 ← 1#u64 <<< i1
+    let i3 ← i / 64#usize
+    let i4 ← Array.index_usize self.words i3
+    let i5 ← lift (i4 ||| i2)
+    let a ← Array.update self.words i3 i5
+    let i6 ← self.free - 1#usize
+    ok (true, { words := a, free := i6 })
+
+/-- [kcore::bitmap::{kcore::bitmap::Bitmap<WORDS>}::free_count]:
+    Source: 'crates/kcore/src/bitmap.rs', lines 89:4-91:5
+    Visibility: public -/
+def bitmap.Bitmap.free_count
+  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) : Result Std.Usize := do
+  ok self.free
+
 /-- [kcore::elf::MAX_SEGMENTS]
     Source: 'crates/kcore/src/elf.rs', lines 5:0-5:34
     Visibility: public -/

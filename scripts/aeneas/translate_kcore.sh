@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Translate the kcore functions listed below (ABI, ELF and UDP modules) to
-# Lean 4 with Charon and Aeneas, into specs/aeneas/Kcore.lean.
+# Translate the kcore functions listed below (ABI, ELF, UDP and frame bitmap
+# modules) to Lean 4 with Charon and Aeneas, into specs/aeneas/Kcore.lean.
 #
 #   AENEAS_DIR=<unpacked aeneas-linux-x86_64.tar.gz> scripts/aeneas/translate_kcore.sh [--check]
 #
@@ -52,6 +52,11 @@ items=(
   kcore::linux::SigState::send
   kcore::linux::SigState::kill_pending
   kcore::linux::unix_seconds
+  kcore::bitmap::Bitmap::new
+  kcore::bitmap::Bitmap::is_used
+  kcore::bitmap::Bitmap::release
+  kcore::bitmap::Bitmap::reserve
+  kcore::bitmap::Bitmap::free_count
 )
 args=()
 for item in "${items[@]}"; do

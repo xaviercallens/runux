@@ -1,11 +1,13 @@
-# Aeneas translation of `kcore` code (level N2)
+# Aeneas translation of `kcore` code (levels N2 and N3)
 
 `Kcore.lean` is generated: Charon and Aeneas translate Rust functions of
-`crates/kcore` (the UDP stack `udp.rs`, the ELF loader `elf.rs` and the Linux
-ABI helpers `linux.rs`) to Lean 4. Nobody edits it by hand. The files
-`KcoreProofs.lean` and `KcoreProofs/*.lean` prove theorems about that
-generated code. That is level N2 of `docs/CHANTIER_XAVUNTU.md`: "this Rust
-function has property P", proved on its translation.
+`crates/kcore` (the UDP stack `udp.rs`, the ELF loader `elf.rs`, the Linux
+ABI helpers `linux.rs` and the frame bitmap `bitmap.rs`) to Lean 4. Nobody
+edits it by hand. The files `KcoreProofs.lean` and `KcoreProofs/*.lean` prove
+theorems about that generated code. Most are level N2 of
+`docs/CHANTIER_XAVUNTU.md`: "this Rust function has property P", proved on its
+translation. The `bitmap.rs` theorems are level N3 (`docs/REFINEMENT_PLAN.md`):
+they prove that the translated functions refine a Lean model, `RunuxSpec.Frames`.
 
 A statement `f x ⦃ r => P r ⦄` means that the translated `f x` returns a value
 (no arithmetic overflow, no out-of-bounds index or slice: Aeneas turns each
@@ -15,7 +17,7 @@ gives the exact result.
 What the proofs rest on:
 
 - **Standard axioms only.** `specs/aeneas/AXIOMS.txt` is the `#print axioms`
-  output for every theorem (63). Each one depends on `propext`,
+  output for every theorem (78). Each one depends on `propext`,
   `Classical.choice` and `Quot.sound` at most. There is no `sorry`, `admit`,
   `native_decide` or `bv_decide`. `scripts/aeneas/check_axioms.sh` checks
   this.
@@ -79,9 +81,57 @@ What the proofs rest on:
 | `ignored_by_default`, `SigState::ignores` (helpers) | `ignored_by_default_spec`, `ignores_spec` | No panic (for `ignores`, when `1 ≤ sig ≤ 64`). |
 | `unix_seconds` | `unix_seconds_spec` | For `1970 ≤ year < 2^32` and a valid month, day, hour, minute and second: no overflow, and the value is `daysFromCivil(year, month, day) * 86400 + h * 3600 + m * 60 + s`. |
 
+### `bitmap.rs` (`KcoreProofs/Bitmap.lean`, namespace `kcore.bitmap.proof`): refinement of `Frames` (N3)
+
+These theorems link the translated Rust code to the model of the frame
+allocator in `specs/lean4/RunuxSpec/Frames.lean`, where a map is a
+`List Bool` (`true` = in use). The relation `R b m` between a `Bitmap<W>`
+`b` and a map `m` has three parts:
+
+- `len`: `m` has `64 * W` flags;
+- `bits`: flag `i` of `m` is bit `i % 64` of `b.words[i / 64]`;
+- `free`: the counter `b.free` is `Frames.freeCount m`, the number of free flags.
+
+Each `*_refines` theorem is a simulation step. If `R b m` holds before the
+call, the Rust function returns (no panic: no overflow or underflow, no
+index out of bounds), its result is the model's, and `R` holds between the
+new Rust state and the new model state.
+
+| Rust function | Theorem | Statement (given `R b m` and `W * 64 ≤ Usize.max`) |
+|---|---|---|
+| `Bitmap::new` | `new_refines` | `R (new W) (Frames.init (64 * W))`: every frame is in use and `free = 0`. Needs neither hypothesis. |
+| `Bitmap::is_used` | `is_used_refines` | The result is `Frames.isUsed m i` for every `i`, including `i ≥ BITS`, where both say "in use". The state does not change. |
+| `Bitmap::reserve` | `reserve_refines` | When `Frames.reserve m i = some m'`: returns `true` with a new bitmap `b'` and `R b' m'` (so `free - 1` cannot underflow). When it is `none`: returns `false` and the same bitmap. |
+| `Bitmap::release` | `release_refines` | The same with `Frames.release` (so `free + 1` cannot overflow). |
+| `Bitmap::free_count` | `free_count_refines` | The result is `Frames.freeCount m`. The state does not change. Needs only `R b m`. |
+
+The helper lemmas say that the `u64` masks read or write one flag:
+`one_shl_getLsbD`, `and_mask_ne_zero`, `test_bit`, `or_mask_getLsbD`,
+`andn_mask_getLsbD` and `bitOf_set`. They are proved bit by bit with
+`BitVec` lemmas, without `bv_decide`. `max_getLsbD` says that every bit of
+`u64::MAX` is set. The hypothesis `W * 64 ≤ Usize.max` says that
+`Bitmap::<W>::BITS` does not overflow. Rust evaluates `BITS` at compile time,
+so the hypothesis holds for every instantiation that compiles (the kernel uses
+`W = 4096`).
+
+**The model is a checked copy.** This project uses Lean v4.36.0, the version
+of the Aeneas library, while `specs/lean4` uses v4.29.1, and the model's proofs
+do not compile under v4.36.0. So `KcoreProofs/FramesModel.lean` restates the
+six definitions that the proofs use (`Map`, `isUsed`, `release`, `reserve`,
+`freeCount`, `init`), word for word and, like the original, without any
+import. `scripts/aeneas/check_model_copy.py` runs in the CI job `aeneas` and
+fails when a definition differs from the model or is missing from it, or when
+the copy contains anything else (an `open`, an attribute, a theorem).
+The theorems proved about the model in `specs/lean4` (`double_release`,
+`reserve_release`, `out_of_range_refused`, `init_all_used`, `freeCount_init`)
+therefore reach the Rust code through this textual identity, not through a
+Lean proof. Unifying the two toolchains would remove that gap. This step
+added `init` (with `init_all_used` and `freeCount_init`) to the model; no
+other model definition changed.
+
 ## What is not covered
 
-No theorem covers the following, although they are in the three modules:
+No theorem covers the following, although they are in the four modules:
 
 - `linux.rs`: `build_stack` (the initial process stack: argv, envp, auxv);
   the generic `Files<T, N>` table (`new`, `open`, `get`, `retain`,
@@ -106,6 +156,16 @@ No theorem covers the following, although they are in the three modules:
   `ignores` outside `1..=64` (`action 0` underflows; Aeneas reports it as a
   failure and the theorem excludes it).
 - The constants (except `HEADERS`) and the `Debug`/`Clone`/`PartialEq` impls.
+- `bitmap.rs`: `alloc`, `alloc_from`, `alloc_contiguous`, `scan_free` and
+  the `Default` impl are not translated. `alloc` calls `u64::trailing_zeros`,
+  which the Aeneas library does not model, so its translation would contain
+  an `axiom`. `alloc_from` and `alloc_contiguous` use a closure, `find` and
+  `Range` iterators, and `scan_free` an iterator and `count_zeros`. The
+  refinement is sequential. It assumes that nothing else changes the bitmap
+  during a call: an unlocked concurrent access (a lost update) breaks the
+  `free` part of `R`. The kernel's wrapper in `kernel/x86_64/src/frames.rs`
+  (the ticket lock, `with_state`, the copy-on-write `Shares`) and its
+  callers are outside the proofs.
 
 ## Rust changes this needed, and the tests that pin them
 
@@ -135,7 +195,9 @@ has a host test that compares it with the old version:
    Rust nightly named in `$AENEAS_DIR/rust-toolchain` with the `rustc-dev`,
    `llvm-tools` and `rust-src` components.
 2. Run `AENEAS_DIR=... scripts/aeneas/translate_kcore.sh --check` to re-run
-   the translation. It fails if the result differs from the committed
+   the translation, and `python3 scripts/aeneas/check_model_copy.py
+   specs/aeneas/KcoreProofs/FramesModel.lean specs/lean4/RunuxSpec/Frames.lean`
+   to compare the model copy with the model. It fails if the result differs from the committed
    `Kcore.lean` or contains an `axiom`. (`translate_checksum.sh` is the
    former name and runs the same script.)
 3. In `specs/aeneas/`, run `lake exe cache get` to fetch Mathlib.
@@ -148,6 +210,8 @@ has a host test that compares it with the old version:
    standard three or if `AXIOMS.txt` is out of date.
 
 The CI job `aeneas` (`.github/workflows/ci.yml`) runs steps 2 to 4.
+`python3 scripts/aeneas/coverage.py` prints the share of functions at each
+level (N2, N3) and the list of N3 functions.
 
 ## `int8`: INT8 matrix product and integer attention (G2, G3)
 
