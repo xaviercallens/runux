@@ -106,8 +106,9 @@ bornes, ni panique) et ce résultat vérifie l'énoncé.
 | `alloc` | `alloc_refines` | `Frames.alloc m = some (i, m')` (`i` = `Frames.lowest m`, le plus bas libre) : rend `Some(i)` et `R b' m'` ; `none` : rend `None`, état inchangé |
 
 Vingt-cinq théorèmes en tout (avec les lemmes sur les masques de bits, prouvés bit à
-bit, sans `bv_decide`), axiomes standard seulement (`AXIOMS.txt`, 88 théorèmes),
-`lake build --wfail` vert, traduction sans `axiom`.
+bit, sans `bv_decide`), axiomes standard seulement (`AXIOMS.txt`, 88 théorèmes à ce
+stade, 127 avec le gabarit de la section 4 bis), `lake build --wfail` vert,
+traduction sans `axiom`.
 
 Choix faits, à connaître :
 
@@ -154,11 +155,62 @@ appel, et la marge actuelle est grande (Rust 23,7 % plus rapide que son jumeau C
 sur KVM local, limite +5 %). Le jumeau C (`kernel/x86_64/c/twins.c`) garde
 `__builtin_ctzll` : la comparaison ne favorise pas Rust.
 
+## 4 bis. Gabarit et lemmes sur les mots de 64 bits (étape 2 de l'industrialisation)
+
+Dans le lot R1, chaque fonction refaisait le même raisonnement (masque de bit, accès au
+mot, compteur, découpe selon le modèle). Ce qui est commun est maintenant écrit une fois,
+dans deux fichiers de `specs/aeneas/KcoreProofs/` :
+
+- `Word64.lean` (espace de noms `kcore.word64.proof`) : tester, mettre et effacer un
+  bit (`test_bit`, `set_bit_getLsbD`, `clear_bit_getLsbD`), le bit `i` d'un tableau de
+  mots (`bitOf`, `bitOf_set_bit`, `bitOf_clear_bit`, `test_bitOf`), le plus bas bit
+  nul ou non nul d'un mot, et `leading_zeros` / `trailing_zeros`. La bibliothèque
+  d'Aeneas modélise `leading_zeros` et pas `trailing_zeros` : `trailingZeros` est la
+  définition écrite à la main de `u64::trailing_zeros` (indice du plus bas bit à 1, 64
+  pour 0) ; c'est une spécification, pas une preuve sur la bibliothèque standard.
+  `trailingZeros_eq_clz` et `trailingZeros_not_eq_clz` prouvent que
+  `63 - (x & -x).leading_zeros()` et `63 - (!x & (x + 1)).leading_zeros()` la
+  calculent, et `alloc_index_eq_trailing_zeros` l'applique aux valeurs de la
+  traduction de `Bitmap::alloc` : l'équivalence que le test hôte
+  `alloc_matches_trailing_zeros` vérifiait par échantillon est maintenant un théorème
+  (sur la spécification, pas sur `core`). Deux tactiques : `word_ext`, `bit_cases`.
+- `Refinement.lean` (espace de noms `kcore.refinement`) : le gabarit. Une étape de
+  simulation a trois obligations : l'appel rend un résultat (c'est ce que dit
+  `f x ⦃ r => … ⦄` : ni débordement, ni indice hors bornes, ni panique), le résultat est
+  celui du modèle, et l'état final est lié à l'état final du modèle par `R`. `Rel`,
+  `Transition` (postcondition des deux dernières pour un pas du modèle qui peut être
+  refusé), `transition_spec` (un but par cas du modèle) et la tactique `as_transition`
+  (qui transforme le `match` d'un énoncé `*_refines` en `Transition`).
+
+Ce qui reste propre à un module : la relation `R`, les bornes d'arithmétique (indice
+dans le mot, compteur sans débordement) et le lemme qui dit ce qu'une écriture fait à
+`R` (`R_write`, `R_set_bit`, `R_clear_bit` pour le bitmap).
+
+Réexpression : `is_used_refines`, `reserve_refines` et `release_refines` passent par le
+gabarit et les lemmes, **sans changer leurs énoncés** (même type, même nom). Longueur
+de chaque théorème, énoncé compris, lignes non vides : 16 → 11, 50 → 25 et 58 → 34. Les
+lemmes partagés coûtent environ 90 lignes dans `Bitmap.lean`, et `Word64.lean` (343
+lignes, dont des lemmes neufs sur `trailing_zeros` et sur les écritures de bits) et
+`Refinement.lean` (87 lignes) sont neufs : le total augmente, c'est le coût par fonction
+qui baisse. Les neuf lemmes de mots que `Bitmap.lean` contenait sont gardés sous leur
+nom (chacun est maintenant le lemme générique de `Word64.lean`) : aucune ligne de
+`AXIOMS.txt` n'a disparu (les 88 lignes d'avant, avec les mêmes axiomes, y sont
+encore ; 39 s'y ajoutent).
+
+**Ce qui n'est pas mesuré** : le gain en itérations d'agent sur la fonction suivante
+(`alloc_from` ou une fonction d'un autre module). Il faut le mesurer sur le prochain lot
+(R2 ou les quatre fonctions restantes de `bitmap.rs`) avant de dire que le gabarit
+« coûte nettement moins ». Il n'a servi, pour l'instant, qu'à des fonctions qui avaient
+déjà une preuve ; le code Rust et `Kcore.lean` n'ont pas changé, `coverage.py` donne le même
+résultat qu'avant (6/194, soit 3,09 %), et une mutation de la traduction de `reserve`
+(`|||` remplacé par `&&&`) fait échouer `reserve_refines`.
+
 ## 5. Ordre de travail proposé
 
 | Lot | Contenu | Résultat attendu |
 |---|---|---|
 | R1 | `bitmap.rs` : relation `words ↔ List Bool`, `is_used`, `reserve`, `release`, `new`, `free_count`, `alloc` raffinent `Frames` | **fait pour 6 fonctions** (6/194, soit 3,09 % N3) ; reste `alloc_from`, `alloc_contiguous`, `scan_free`, `default` |
+| gabarit | `Word64.lean` et `Refinement.lean`, trois preuves de `bitmap.rs` réexprimées | fait (section 4 bis) ; le gain par fonction reste à mesurer sur R2 |
 | R2 | `ticket.rs`, `queue.rs`, `timer.rs`, `workq.rs` contre `Deferred` et `Smp` | N3 sur les structures de contrôle |
 | R3 | `elf.rs`, `linux.rs` (descripteurs, tubes, signaux) contre `ElfLoader`, `LinuxAbi`, `Process` | N3 sur la frontière appel système |
 | R4 | `heap.rs`, `cow.rs`, `usermem.rs` : spécification neuve, puis raffinement | mémoire et isolation |
