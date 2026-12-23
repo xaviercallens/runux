@@ -49,7 +49,13 @@ impl<const WORDS: usize> Bitmap<WORDS> {
         while w < WORDS {
             let word = self.words[w];
             if word != u64::MAX {
-                let i = w * 64 + (!word).trailing_zeros() as usize;
+                // The lowest clear bit of `word`, the value of
+                // `(!word).trailing_zeros()`: `!word & (word + 1)` keeps only
+                // that bit, and `word + 1` cannot overflow here. Written with
+                // `leading_zeros` because the Aeneas library models it and has
+                // no model of `trailing_zeros` (`alloc_refines` is proved on
+                // this code; the test `alloc_matches_trailing_zeros` compares).
+                let i = w * 64 + (63 - (!word & (word + 1)).leading_zeros()) as usize;
                 self.reserve(i);
                 return Some(i);
             }
@@ -166,5 +172,32 @@ mod tests {
         assert_eq!(m.alloc_from(71), None);
         assert_eq!(m.alloc_from(1000), None);
         assert_eq!((m.alloc_from(0), m.free_count()), (Some(3), 0));
+    }
+
+    /// `alloc` finds the lowest clear bit of a word without `trailing_zeros`
+    /// (see the comment in `alloc`). Compared with `(!word).trailing_zeros()`
+    /// on the 64 words with a single clear bit, the 64 words `2^k - 1` and
+    /// 10000 pseudo-random words, as the first and as the second word of a map.
+    #[test]
+    fn alloc_matches_trailing_zeros() {
+        let mut words: Vec<u64> = (0..64).map(|k| !(1u64 << k)).collect();
+        words.extend((0..64).map(|k| (1u64 << k) - 1));
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..10_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            words.push(x);
+        }
+        for word in words.into_iter().filter(|&w| w != u64::MAX) {
+            let want = (!word).trailing_zeros() as usize;
+            let free = word.count_zeros() as usize;
+            let mut one = Bitmap::<1> { words: [word], free };
+            assert_eq!(one.alloc(), Some(want), "word {word:#018x}");
+            assert!(one.is_used(want));
+            assert_eq!(one.free_count(), free - 1);
+            let mut two = Bitmap::<2> { words: [u64::MAX, word], free };
+            assert_eq!(two.alloc(), Some(64 + want), "word {word:#018x}");
+        }
     }
 }

@@ -30,6 +30,12 @@ def release (m : Map) (i : Nat) : Option Map :=
 def reserve (m : Map) (i : Nat) : Option Map :=
   if isUsed m i = false then some (m.set i true) else none
 
+/-- `Bitmap::alloc`: the lowest free frame, marked in use. -/
+def lowest (m : Map) : Nat := m.findIdx (fun b => !b)
+
+def alloc (m : Map) : Option (Nat × Map) :=
+  if lowest m < m.length then some (lowest m, m.set (lowest m) true) else none
+
 /-- Number of free frames (`Bitmap::scan_free`). -/
 def freeCount (m : Map) : Nat := m.count false
 

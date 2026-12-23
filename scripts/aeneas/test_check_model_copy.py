@@ -39,7 +39,8 @@ class CheckTest(unittest.TestCase):
         errors, names = check_model_copy.check(COPY.read_text(encoding="utf-8"),
                                                MODEL.read_text(encoding="utf-8"))
         self.assertEqual(errors, [])
-        self.assertEqual(names, ["Map", "isUsed", "release", "reserve", "freeCount", "init"])
+        self.assertEqual(names, ["Map", "isUsed", "release", "reserve", "lowest", "alloc",
+                                 "freeCount", "init"])
         self.assertEqual(check_model_copy.main(["x", str(COPY), str(MODEL)]), 0)
 
     def test_same_text_with_other_comments_and_spacing_passes(self) -> None:
