@@ -13,7 +13,9 @@ fonction Rust elle-même) ; N3 théorème de **raffinement** reliant la fonction
 traduite à un modèle Lean : un théorème `<fn>_refines` (en colonne 0) dans un fichier
 dont le premier espace de noms est `kcore.<module>...` ; il ne compte que pour la
 fonction `<fn>` de `<module>.rs`. Un tel nom n'est donné qu'à un énoncé de simulation
-(relation entre l'état Rust et l'état du modèle, même pas, même résultat).
+(relation entre l'état Rust et l'état du modèle, même pas, même résultat). Depuis l'étape 3
+de l'industrialisation (section 4 ter), le script ne se fie plus au nom : il lit l'énoncé et
+refuse un théorème qui n'a pas la forme d'une simulation.
 
 | Ensemble | Fonctions | N2 ou mieux | N3 |
 |---|---|---|---|
@@ -260,6 +262,51 @@ de R2). Le code Rust et `Kcore.lean` n'ont pas changé (`translate_kcore.sh --ch
 traduction (`reserve` avec `&&&` au lieu de `|||`, `reserve` sans décrément du compteur,
 `release` avec `|||` au lieu de `&&&`, `is_used` avec `==` au lieu de `!=`) font échouer
 les preuves réexprimées.
+
+## 4 ter. Vérification déterministe (étape 3 de l'industrialisation)
+
+`make verify` (`scripts/verify.sh`) lance tout ce qui se vérifie par machine, du moins cher au
+plus cher, et s'arrête au premier échec : tests des outils de contrôle, dette de preuve,
+couverture (`coverage.py --strict --check`), `lake build --wfail` de `specs/lean4`, les deux
+`translate_*.sh --check`, `lake build --wfail` de `specs/aeneas`, `check_axioms.sh --check`. C'est
+l'étape que la CI et les agents appellent ; 48 s à chaud sur la machine de ce lot.
+
+**Ce qui compte pour N3.** Un théorème `<fn>_refines` crédite la fonction `<fn>` seulement si son
+énoncé, lu dans le texte, est de la forme `f args ⦃ r => post ⦄` (ou `Initial`, `Observes`,
+`Refines` de `Refinement.lean`) avec `f` la fonction traduite de `Kcore.lean`, une relation `R` non
+triviale (définie par une `structure` ou un `def` de valeur `Prop` qui mentionne ses deux
+paramètres), une hypothèse `R b m` sur l'état passé à `f` (méthode) ou `R` appliquée au résultat
+(constructeur), une postcondition qui mentionne le résultat, l'état modèle et, quand la fonction rend
+le nouvel état, l'état final avec `R` appliquée à `r.2`, ni `True` ni `x = x`, et ni `sorry`, `admit`,
+`native_decide` ni `bv_decide`. Les 6 théorèmes de `bitmap.rs` passent ; la liste des fonctions N3
+est figée dans `scripts/aeneas/n3_baseline.json`. Le contrôle est textuel : nécessaire, pas suffisant.
+
+**Test de mutation** (`scripts/aeneas/mutation_test.py`, `make mutation`). Un changement de
+comportement de `bitmap.rs`, dans une copie, doit faire échouer une preuve. Mesuré le 2026-12-23,
+12 mutants sur 12 tués :
+
+| Mutant | Fonction | Changement | Preuve qui échoue |
+|---|---|---|---|
+| `new-counts-a-free-frame` | `new` | `free: 0` devient `free: 1` | `new_refines` |
+| `is-used-bound` | `is_used` | `i >= BITS` devient `i > BITS` | `is_used_refines` |
+| `is-used-inverted` | `is_used` | `!= 0` devient `== 0` | `is_used_refines` |
+| `reserve-clears-the-others` | `reserve` | `\|=` devient `&=` | `reserve_refines` |
+| `reserve-no-decrement` | `reserve` | `free -= 1` devient `free -= 0` | `reserve_refines` |
+| `reserve-takes-a-used-frame` | `reserve` | test `is_used` inversé | `reserve_refines`, `alloc_loop_spec`, `implements_frames` |
+| `release-sets-the-bit` | `release` | `&= !m` devient `\|= !m` | `release_refines` |
+| `release-counts-twice` | `release` | `free += 1` devient `free += 2` | `release_refines` |
+| `release-allows-double-free` | `release` | sans le test `!is_used` | `release_refines` |
+| `free-count-off-by-one` | `free_count` | `free` devient `free + 1` | `free_count_refines` |
+| `alloc-skips-a-word` | `alloc` | `w += 1` devient `w += 2` | `alloc_loop_spec` (boucle d'`alloc_refines`) |
+| `alloc-wrong-bit` | `alloc` | `63 - …` devient `62 - …` | `alloc_loop_spec` |
+
+Les mutations faites à la main en R1 sur des copies de la traduction (section 4 bis) sont ainsi
+reprises par un script qui retraduit depuis le Rust, sans rien écrire dans le source. Un test
+unitaire exige un mutant pour chaque fonction de
+`n3_baseline.json` : une fonction N3 de plus arrive avec le changement qui met son théorème à
+l'épreuve. Limite : seul `bitmap.rs` est muté, et un survivant n'est pas forcément un théorème trop
+faible (mutant équivalent possible). Hors de `make verify` (11 minutes) ; la CI le lance sur `main`
+et à la demande.
 
 ## 5. Ordre de travail proposé
 

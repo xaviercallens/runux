@@ -313,9 +313,69 @@ has a host test that compares it with the old version:
    for every theorem, and fails if a theorem uses an axiom outside the
    standard three or if `AXIOMS.txt` is out of date.
 
-The CI job `aeneas` (`.github/workflows/ci.yml`) runs steps 2 to 4.
+### One command: `make verify`
+
+`AENEAS_DIR=... make verify` (`scripts/verify.sh`) runs, cheapest first, and
+stops at the first failure: the unit tests of the checking tools; the proof
+debt gate (`scripts/proof_debt.py`: no more `sorry`, `admit` or `axiom` than
+the baseline); the N3 check of `coverage.py` (below); `lake build --wfail` in
+`specs/lean4`; steps 2 above for `Kcore.lean` and `KcoreInt8.lean`;
+`lake build --wfail` here; step 4. The output of each step is in
+`target/verify/<step>.log` and is printed when the step fails; the summary
+lists the time of each step. `--keep-going` runs the remaining steps after a
+failure; `--with-mutation` adds the mutation test; `--skip-translate` skips
+step 2 when no Aeneas is installed and ends with exit status 3 (partial, not a
+verification). The CI job `aeneas` runs `make verify`, with the Lean packages
+and the build cached.
+
+### What counts as N3
+
 `python3 scripts/aeneas/coverage.py` prints the share of functions at each
-level (N2, N3) and the list of N3 functions.
+level (N2, N3) and the list of N3 functions; `--explain` adds the verdict on
+each theorem named `*_refines`. A function is credited N3 only when such a
+theorem has the required shape, which the script reads from the statement, not
+from the name:
+
+- it is `f args ⦃ r => post ⦄` where `f` is the translated function itself (a
+  `def` of `Kcore.lean`), or an `Initial`, `Observes` or `Refines` statement of
+  `KcoreProofs/Refinement.lean` about it;
+- it uses a relation `R` declared in the proof files as a `Prop` whose
+  definition mentions both its state and its model parameter and is not
+  `True`: a hypothesis `R b m` on the state `b` passed to `f` (a method), or
+  `R` applied to the result (a constructor);
+- the postcondition mentions the result and the model state `m`, and, when the
+  function returns the new state, the post-state, with `R` applied to it; it is
+  not `True` and not `x = x`;
+- the theorem has no `sorry`, `admit`, `native_decide` or `bv_decide`.
+
+A theorem named `*_refines` without this shape is not counted and is listed on
+stderr; `--strict` makes it an error. `scripts/aeneas/n3_baseline.json` lists
+the N3 functions: `make verify` fails if a function leaves or enters the list
+without the file being updated (`coverage.py --write-baseline
+scripts/aeneas/n3_baseline.json`). `scripts/aeneas/test_coverage.py` shows
+honest theorems of each kind accepted and 29 fake or weak ones refused (`True`,
+`x = x`, no hypothesis, trivial relation, other function, commented out, with
+`sorry`, ...). The check is textual and **necessary, not
+sufficient**: a postcondition such as `r.1 = true ∨ R r.2 m` has the shape and
+says almost nothing. The mutation test is the semantic check.
+
+### Mutation test
+
+`AENEAS_DIR=... make mutation` (`scripts/aeneas/mutation_test.py`, about ten
+minutes; `make mutation-quick`, one mutant per function, about five). In a
+scratch copy of the tree (`target/mutation`, the real source is never written
+and its hash is checked), it applies one small change to `bitmap.rs` (for
+example `self.free -= 1` becomes `self.free -= 0` in `reserve`, or the scan of
+`alloc` skips every other word), translates it again, and builds the proofs.
+The build must fail with an error in `KcoreProofs/Bitmap.lean`. A build that
+passes is a survivor: the theorems do not constrain that behaviour (or the
+mutant is equivalent, which the host tests of `bitmap.rs` tell). A mutant that
+does not translate, or fails elsewhere than in the proof file, is invalid and
+fails the run. `python3 scripts/aeneas/mutation_test.py --list` shows the 12
+mutants and the behaviour each one changes. A unit test requires that every
+function in `n3_baseline.json` has at least one mutant, so a new N3 function
+comes with the change that tests its theorem. CI runs the whole test on pushes
+to `main` and by hand, not on pull requests.
 
 ## `int8`: INT8 matrix product and integer attention (G2, G3)
 

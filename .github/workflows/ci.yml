@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
@@ -135,36 +136,26 @@ jobs:
         working-directory: specs/lean4
         run: lake build --wfail
 
+  # Every deterministic check of the proofs: `make verify` (scripts/verify.sh).
+  # The Lean packages (Mathlib, the Aeneas library) and the build of the proofs
+  # are cached by the setup action; the job summary lists the time of each step.
   aeneas:
     runs-on: ubuntu-24.04
-    env:
-      AENEAS_RELEASE: https://github.com/AeneasVerif/aeneas/releases/download/nightly-2026.12.20-ab0f217
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Choose the Aeneas directory
-        run: echo "AENEAS_DIR=$RUNNER_TEMP/aeneas" >> "$GITHUB_ENV"
-      - name: Install elan
-        run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
-            | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - name: Download Charon and Aeneas (official release)
-        run: |
-          mkdir -p "$AENEAS_DIR"
-          curl -sSfL "$AENEAS_RELEASE/aeneas-linux-x86_64.tar.gz" | tar xz -C "$AENEAS_DIR"
-          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' "$AENEAS_DIR/rust-toolchain")" \
-            --profile minimal -c rustc-dev -c llvm-tools -c rust-src
-      - name: The committed translation of kcore (udp, elf, linux ABI, frame bitmap) is current and has no axiom
-        run: scripts/aeneas/translate_kcore.sh --check
-      - name: The committed translation of kcore::int8 is current
-        run: scripts/aeneas/translate_int8.sh --check
-      - name: Build the proofs about the translation and the specs/lean4 frame model they import (warnings, including sorry, fail)
-        working-directory: specs/aeneas
-        run: |
-          lake exe cache get
-          mkdir -p .lake/packages/aeneas/backends/lean/.lake/build
-          curl -sSfL "$AENEAS_RELEASE/lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar xz -C .lake/packages/aeneas/backends/lean/.lake/build
-          lake build --wfail
-      - name: Every theorem uses only propext, Classical.choice and Quot.sound (AXIOMS.txt is current)
-        run: scripts/aeneas/check_axioms.sh --check
+      - uses: ./.github/actions/setup-aeneas
+      - name: make verify (tool tests, proof debt, N3 shape of the theorems, Lean models, translation, proofs, axioms)
+        run: make verify
+
+  # A changed behaviour of bitmap.rs must break a proof. About ten minutes, so
+  # not on pull requests: on main and by hand (`make mutation` runs it locally).
+  aeneas-mutation:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-aeneas
+      - name: Mutants of bitmap.rs, each must make a proof fail
+        run: python3 scripts/aeneas/mutation_test.py

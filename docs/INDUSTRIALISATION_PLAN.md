@@ -1,7 +1,7 @@
 # Plan d'industrialisation des preuves de raffinement
 
-Statut au 2026-12-23 : étapes 1 et 2 faites (détail et limites sous chaque étape) ;
-étapes 3 à 6 non commencées. À poursuivre quand les paliers de
+Statut au 2026-12-23 : étapes 1, 2 et 3 faites (détail et limites sous chaque étape) ;
+étapes 4 à 6 non commencées. À poursuivre quand les paliers de
 [REFINEMENT_PLAN.md](REFINEMENT_PLAN.md) justifient d'aller plus loin.
 
 Vocabulaire : « certification » désigne ici des preuves vérifiées par machine
@@ -71,6 +71,89 @@ premier noyau vérifié (seL4, CertiKOS et Hyperkernel existent).
 - Test de mutation : casser volontairement une fonction Rust et vérifier que
   la preuve échoue ; échec attendu, sinon le théorème est trop faible.
 - Cache du `.lake` dans la CI pour tenir le job aeneas sous 5 minutes.
+- **Fait.**
+  - `make verify` (`scripts/verify.sh`) enchaîne, du moins cher au plus cher,
+    en s'arrêtant au premier échec : les tests des outils de contrôle ; la
+    dette de preuve (`proof_debt.py --check`) ; la couverture (`coverage.py
+    --strict --check`) ; `lake build --wfail` dans `specs/lean4` ; `translate_kcore.sh
+    --check` et `translate_int8.sh --check` ; `lake build --wfail` dans `specs/aeneas` ;
+    `check_axioms.sh --check`. Le journal de chaque étape est dans
+    `target/verify/<étape>.log` (affiché si l'étape échoue), un tableau des
+    durées termine l'exécution et est ajouté au résumé du job GitHub.
+    `--keep-going` poursuit après un échec, `--with-mutation` ajoute le test de
+    mutation, `--skip-translate` (sans Aeneas) termine par le code 3 : résultat
+    partiel, pas une vérification. Mesuré le 2026-12-23, machine à 8 cœurs,
+    caches Lake chauds : 48 s en tout (tests 5 s, dette 3 s, couverture 3 s, modèles
+    1 s, traduction 23 s, preuves 5 s, axiomes 8 s).
+  - `coverage.py` ne crédite N3 qu'à un théorème `<fn>_refines` dont l'énoncé a
+    la forme voulue, lue dans le texte (commentaires retirés) : (1) `f args ⦃ r
+    => post ⦄` où `f` est la fonction traduite elle-même (un `def` de
+    `Kcore.lean`, du module du fichier), ou un énoncé générique `Initial`,
+    `Observes`, `Refines` de `Refinement.lean` sur cette fonction ; (2) une
+    relation `R` déclarée dans les fichiers de preuve, de valeur `Prop`, dont la
+    définition mentionne ses deux paramètres et n'est pas `True` : hypothèse
+    `R b m` sur l'état `b` passé à `f` (méthode), ou `R` appliquée au résultat
+    (constructeur) ; (3) une postcondition qui mentionne le résultat, l'état
+    modèle `m` et, si la fonction rend le nouvel état (`Result (T × État)` dans
+    `Kcore.lean`), l'état final avec `R` appliquée à `r.2` ; ni `True` ni `x =
+    x` ; (4) ni `sorry`, `admit`, `native_decide`, `bv_decide` dans le théorème.
+    Un théorème nommé `*_refines` sans cette forme n'est pas compté et est
+    signalé sur stderr avec la raison ; `--strict` en fait une erreur. Le
+    fichier `scripts/aeneas/n3_baseline.json` liste les fonctions N3 : `make
+    verify` échoue si l'une sort de la liste ou y entre sans mise à jour du
+    fichier (`--write-baseline`). Une fonction sans état (ni `self` ni état
+    rendu) ne peut pas être créditée N3 : rien à relier par `R`. Un théorème
+    commenté, `private` ou indenté n'est pas vu.
+  - `scripts/aeneas/test_coverage.py` (46 tests) : un énoncé honnête de chaque
+    sorte (méthode qui rend résultat et état, observateur, constructeur, état
+    seul, motif en paire, énoncés génériques, relation écrite en `def`) est
+    accepté ; 29 énoncés faux ou faibles sont refusés, avec la raison attendue
+    (`True`, `x = x`, énoncé sans forme de spécification, aucune fonction, autre
+    fonction, fonction que `Kcore.lean` ne définit pas, autre module ou espace de
+    noms, pas d'hypothèse sur la relation, hypothèse sur un autre état, relation
+    non déclarée, triviale, ou qui ignore le modèle ou l'état, résultat, état
+    final ou modèle non mentionné, constructeur sans relation, fonction sans
+    état, relation générique triviale, `sorry`, `admit`, `native_decide`,
+    `bv_decide`, sans preuve, théorème commenté, `private`, indenté). Sur le dépôt, les 6
+    théorèmes de `bitmap.rs` sont acceptés et le total reste 6/194.
+  - `scripts/aeneas/mutation_test.py` (`make mutation`, `make mutation-quick`) :
+    dans une copie de travail (`target/mutation`), applique à `bitmap.rs`
+    un changement de comportement à la fois, retraduit avec Charon et Aeneas,
+    reconstruit les preuves et exige une erreur dans `KcoreProofs/Bitmap.lean`.
+    Un mutant qui passe est un survivant ; un mutant qui ne se traduit pas ou
+    casse ailleurs est invalide et fait échouer l'exécution. Le source réel
+    n'est jamais écrit (empreinte vérifiée avant et après). Douze mutants, au
+    moins un par fonction N3 (`new`, `is_used`, `reserve`, `release`,
+    `free_count`, `alloc`) ; un test unitaire exige un mutant pour chaque
+    fonction de `n3_baseline.json`, et que chaque mutant s'applique encore au
+    source. **Mesuré le 2026-12-23 : 12 mutants sur 12 tués**, aucun survivant ni
+    invalide, 48 à 52 s par mutant, un seul à 113 s (traduction 14 s, le reste est la
+    reconstruction de `Kcore.lean` et du fichier de preuve), 11 minutes en tout ; `--quick`
+    (un mutant par fonction) en demande environ 5. Tableau dans la section 4 ter
+    de [REFINEMENT_PLAN.md](REFINEMENT_PLAN.md).
+  - CI : le job `aeneas` appelle `make verify` (action locale
+    `.github/actions/setup-aeneas` : elan, Charon et Aeneas, Rust nightly, caches).
+    Cache des paquets Lean de `specs/aeneas/.lake/packages` (clé : manifeste,
+    chaîne d'outils, version d'Aeneas ; 7,8 Go sur disque, 2,15 Go compressés en
+    zstd) et du build des modèles et des preuves (clé : sources Lean, repli sur
+    le dernier build). Le job de mutation (`aeneas-mutation`) ne tourne que sur
+    `main` et à la demande, pas sur les demandes de fusion.
+  - **Limites.** (a) Le contrôle de forme est textuel, nécessaire et non
+    suffisant : un énoncé comme `r.1 = true ∨ R r.2 m` a la forme et ne dit
+    presque rien ; seul le test de mutation le détecte, et seulement pour les
+    comportements que les mutants changent (12 pour `bitmap.rs` ; aucun pour un
+    autre module tant qu'on n'en a pas ajouté). (b) Un survivant peut être un
+    mutant équivalent : les tests de l'hôte départagent. (c) Le temps de CI n'a
+    pas été mesuré sur un exécuteur GitHub : sur la machine locale à 8 cœurs, la
+    construction à froid des modules du dépôt (paquets présents) prend 2 min
+    11 s (10 min 51 s de processeur), donc probablement 4 à 5 minutes sur 4
+    cœurs sans le cache du build ; le critère « sous 5 minutes » est à vérifier
+    sur la première exécution, dont le résumé du job donne la durée de chaque
+    étape. (d) Les axiomes ne sont vérifiés par `#print axioms` que pour
+    `specs/aeneas` (`check_axioms.sh`) ; pour `specs/lean4`, la dette de preuve
+    compte `sorry`, `admit` et `axiom`, pas `native_decide` ni `bv_decide`
+    (aucun aujourd'hui). (e) `make verify` ne rejoue ni `cargo test` ni la
+    porte de performance.
 
 ## Étape 4 : registre des hypothèses et propriété transversale
 
