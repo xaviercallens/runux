@@ -1,0 +1,56 @@
+name: Set up Aeneas and Lean
+description: >-
+  Charon and Aeneas (official release), the Rust nightly they need, elan, and the
+  Lean packages of specs/aeneas (Mathlib, the Aeneas library), restored from the
+  cache when the manifest has not changed.
+inputs:
+  release:
+    description: URL of the Aeneas release (the Lean library of specs/aeneas/lakefile.lean is the same commit)
+    default: https://github.com/AeneasVerif/aeneas/releases/download/nightly-2026.12.20-ab0f217
+runs:
+  using: composite
+  steps:
+    - name: Choose the Aeneas directory
+      shell: bash
+      run: echo "AENEAS_DIR=$RUNNER_TEMP/aeneas" >> "$GITHUB_ENV"
+    - name: Install elan
+      shell: bash
+      run: |
+        curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+          | sh -s -- -y --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+    - name: Download Charon and Aeneas (official release) and install the Rust nightly they name
+      shell: bash
+      run: |
+        mkdir -p "$AENEAS_DIR"
+        curl -sSfL "${{ inputs.release }}/aeneas-linux-x86_64.tar.gz" | tar xz -C "$AENEAS_DIR"
+        rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' "$AENEAS_DIR/rust-toolchain")" \
+          --profile minimal -c rustc-dev -c llvm-tools -c rust-src
+    # The packages are fixed by the manifest and the release: the key changes only
+    # when one of them does. The build of the proofs changes with each commit, so its
+    # key follows the Lean sources and a miss restores the latest build (Lake rebuilds
+    # only what its hashes say changed).
+    - name: Cache the Lean packages (Mathlib, Aeneas library)
+      id: packages
+      uses: actions/cache@v4
+      with:
+        path: specs/aeneas/.lake/packages
+        key: lake-packages-${{ runner.os }}-${{ inputs.release }}-${{ hashFiles('specs/aeneas/lake-manifest.json', 'specs/aeneas/lean-toolchain') }}
+    - name: Fetch Mathlib and the compiled Aeneas library (cache miss only)
+      if: steps.packages.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: specs/aeneas
+      run: |
+        lake exe cache get
+        mkdir -p .lake/packages/aeneas/backends/lean/.lake/build
+        curl -sSfL "${{ inputs.release }}/lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz" \
+          | tar xz -C .lake/packages/aeneas/backends/lean/.lake/build
+    - name: Cache the build of the models and the proofs
+      uses: actions/cache@v4
+      with:
+        path: |
+          specs/aeneas/.lake/build
+          specs/lean4/.lake/build
+        key: lake-build-${{ runner.os }}-${{ hashFiles('specs/aeneas/*.lean', 'specs/aeneas/KcoreProofs/**/*.lean', 'specs/lean4/*.lean', 'specs/lean4/RunuxSpec/**/*.lean') }}
+        restore-keys: |
+          lake-build-${{ runner.os }}-

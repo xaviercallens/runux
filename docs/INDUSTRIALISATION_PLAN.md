@@ -76,3 +76,14 @@ Ordre : 1, 2, 3, puis 4, puis 5, 6 en continu.
 À décider par le propriétaire : dénominateur des « 20 % les plus
 importants » (194 fonctions critiques, ou mémoire et isolation seulement) ;
 nom d'auteur pour Zenodo ; relecteur externe.
+
+## État d'avancement
+
+- Étape 1 (un seul Lean) : faite. `specs/lean4` est en Lean 4.36, `specs/aeneas`
+  importe `RunuxSpec.Frames`, la copie du modèle est supprimée.
+- Étape 2 (gabarit de raffinement, lemmes sur mots de 64 bits) : faite.
+- Étape 3 (`make verify`) : livrée mais NON validée. Le contrôle qui lit
+  l'énoncé des théorèmes `_refines` crédite encore des énoncés affaiblis,
+  triviaux ou vides, et `make verify` passe avec eux. Le chiffre N3 doit donc
+  être relu à la main tant que ce contrôle n'est pas durci. Le test de mutation
+  tue 12 mutants sur 12 du code, mais pas ces trois cas d'énoncés faibles.

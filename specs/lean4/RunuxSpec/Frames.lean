@@ -42,7 +42,9 @@ theorem freeCount_init (n : Nat) : freeCount (init n) = 0 := by
 
 theorem lowest_free (m : Map) (hlt : lowest m < m.length) : isUsed m (lowest m) = false := by
   have h := List.findIdx_getElem (w := hlt) (p := fun b => !b)
-  have h2 : m[lowest m] = false := by simpa [lowest] using h
+  have h2 : m[lowest m] = false := by
+    simp at h
+    exact h
   simp [isUsed, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt, h2]
 
 theorem lowest_min (m : Map) (j : Nat) (hj : j < lowest m) : isUsed m j = true := by
