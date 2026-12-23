@@ -10,7 +10,10 @@
 #   artifacts/offload-server       G4 CPU server, static: the CPU baseline
 #   scripts/x86_64_boot_test.sh    the boot script CI runs (RUNUX_KERNEL=...)
 #   scripts/tpu/*                  VM-side scripts
-#   tools/tpu_offload/             the TPU server, if present in this tree
+#   tools/tpu_offload/             the TPU server, if present in this tree, with
+#                                  its resident-model mode (g4_resident.py, run
+#                                  by the JAX venv bootstrap.sh makes) and the
+#                                  host reference resident_reference.py
 #   SOURCE.txt, SHA256SUMS
 #
 # Usage: scripts/tpu/make_bundle.sh OUT_DIR
@@ -39,7 +42,8 @@ cp "$TARGET/x86_64-unknown-none/release/x86_64_qemu_harness" "$STAGE/artifacts/"
 cp "$TARGET/tpu-bundle/x86_64-unknown-linux-gnu/release/offload-guest" "$STAGE/artifacts/"
 cp "$TARGET/tpu-bundle/x86_64-unknown-linux-gnu/release/offload-server" "$STAGE/artifacts/"
 cp "$REPO/scripts/x86_64_boot_test.sh" "$STAGE/scripts/"
-for f in bootstrap.sh experiment.sh watchdog.sh tpu_selfcheck.py summarize.py build_qemu.sh tpu_bench.py tpu_bench_jax.py; do
+for f in bootstrap.sh experiment.sh watchdog.sh tpu_selfcheck.py summarize.py build_qemu.sh tpu_bench.py tpu_bench_jax.py \
+    resident_summary.py; do
     cp "$REPO/scripts/tpu/$f" "$STAGE/scripts/tpu/"
 done
 if [ -f "$REPO/tools/tpu_offload/server.py" ]; then

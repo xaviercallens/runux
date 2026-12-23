@@ -5,6 +5,19 @@
 #
 #   1. TorchTPU self-check (tpu_selfcheck.py): TPU present, INT8 products
 #      exact on the device, round-trip time of each exact path.
+#   1c. Resident model (docs/G4_OFFLOAD.md, "Resident model"; skip with
+#      --skip-resident): for each --resident-shapes L:K:M (default
+#      8:4096:128,16:8192:256), the host reference digests first
+#      (tools/tpu_offload/resident_reference.py), then --resident-boots (2)
+#      pairs of boots alternated: the CPU server (artifacts/offload-server,
+#      every CPU but the guest's) then the JAX server
+#      (server.py --resident --device tpu, run by the JAX venv's python
+#      $VENV-jax; --device jax-cpu, the JAX CPU simulator, when --device cpu).
+#      The guest loads the model once (generated on the server from a seed),
+#      runs --resident-chains (3) chains, each sending only its M x K input,
+#      and compares a small chain (2:512:32) run layer by layer as ordinary
+#      products with the resident one. Every chain digest must equal the host
+#      reference. Results: resident.json and resident.md.
 #   2. RunuX default boot, the one CI runs (scripts/x86_64_boot_test.sh with
 #      the prebuilt kernel), under TCG; and once more under KVM if /dev/kvm is
 #      usable here (nested virtualisation is usually absent on TPU VMs).
@@ -44,6 +57,8 @@
 #          [--server PATH] [--device tpu|cpu] [--guest-cpus LIST] [--timeout S]
 #          [--listen-timeout S]
 #          [--skip-selfcheck] [--skip-bench] [--skip-default-boot]
+#          [--skip-resident] [--resident-shapes L:K:M,...] [--resident-boots N]
+#          [--resident-chains N]
 set -uo pipefail
 BUNDLE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT=""
@@ -62,6 +77,12 @@ LISTEN_TIMEOUT=600
 SELFCHECK=1
 BENCH=1
 DEFAULT_BOOT=1
+RESIDENT=1
+RESIDENT_SHAPES="8:4096:128,16:8192:256"
+RESIDENT_BOOTS=2
+RESIDENT_CHAINS=3
+RESIDENT_NAIVE=2:512:32
+RESIDENT_MODEL_SEED=1592590337
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
@@ -80,6 +101,10 @@ while [ $# -gt 0 ]; do
         --skip-selfcheck) SELFCHECK=0; shift ;;
         --skip-bench) BENCH=0; shift ;;
         --skip-default-boot) DEFAULT_BOOT=0; shift ;;
+        --skip-resident) RESIDENT=0; shift ;;
+        --resident-shapes) RESIDENT_SHAPES="$2"; shift 2 ;;
+        --resident-boots) RESIDENT_BOOTS="$2"; shift 2 ;;
+        --resident-chains) RESIDENT_CHAINS="$2"; shift 2 ;;
         *) echo "experiment: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -148,6 +173,108 @@ if [ "$BENCH" -eq 1 ]; then
     fi
 fi
 
+# The servers' CPUs: every CPU but the guest's.
+SERVER_CPUS="$(python3 -c '
+import os, sys
+used = set()
+for part in sys.argv[1].split(","):
+    lo, _, hi = part.partition("-")
+    used.update(range(int(lo), int(hi or lo) + 1))
+print(",".join(str(c) for c in sorted(os.sched_getaffinity(0) - used)))' "$GUEST_CPUS")"
+
+# 1c. Resident model. One process owns the TPU: the benchmarks above have
+# exited, and each JAX server is stopped before the next boot.
+JAX_PY="${VENV}-jax/bin/python"
+REF_PY="$PYTHON"
+[ -x "$JAX_PY" ] && REF_PY="$JAX_PY"
+RES_DEVICE=tpu
+[ "$DEVICE" = tpu ] || RES_DEVICE=jax-cpu
+# Wait until the server started as $2 prints "listening"; 1 if it exits or
+# times out (the cause goes to the log and to $1.verdict).
+wait_listening() {
+    local name="$1" spid="$2" waited=0
+    until grep -aq listening "$OUT/$name.server"; do
+        if ! kill -0 "$spid" 2> /dev/null; then
+            wait "$spid" 2> /dev/null
+            log "$name: FAIL (server exited before listening): $(tail -3 "$OUT/$name.server" | tr '\n' ' ')"
+            echo "FAIL (server exited before listening)" > "$OUT/$name.verdict"
+            return 1
+        fi
+        if [ "$waited" -ge $((LISTEN_TIMEOUT * 2)) ]; then
+            kill "$spid" 2> /dev/null; wait "$spid" 2> /dev/null
+            log "$name: FAIL (server not listening after $LISTEN_TIMEOUT s)"
+            echo "FAIL (server not listening after $LISTEN_TIMEOUT s)" > "$OUT/$name.verdict"
+            return 1
+        fi
+        sleep 0.5
+        waited=$((waited + 1))
+    done
+    log "$name: server up after ~$((waited / 2)) s: $(grep -a -m1 'self-check' "$OUT/$name.server" || echo 'no self-check line')"
+}
+# resident_boot NAME SHAPE SEED REFJSON SERVER...
+resident_boot() {
+    local name="$1" shape="$2" seed="$3" refjson="$4" status=0 spid layers k m
+    shift 4
+    IFS=: read -r layers k m <<< "$shape"
+    taskset -c "$SERVER_CPUS" "$@" > "$OUT/$name.server" 2>&1 &
+    spid=$!
+    if ! wait_listening "$name" "$spid"; then FAILED=1; return; fi
+    cut -d' ' -f1-3 /proc/loadavg > "$OUT/$name.load"
+    RUNUX_KERNEL="$KERNEL" RUNUX_SMP=1 RUNUX_MODULE="$GUEST" SERIAL_OUT="$OUT/$name.serial" \
+        RUNUX_CMDLINE="offload=$PORT,--resident,$shape,--chains,$RESIDENT_CHAINS,--seed,$seed,--model-seed,$RESIDENT_MODEL_SEED,--naive,$RESIDENT_NAIVE,--window,32" \
+        QEMU_EXTRA_ARGS="$ACCEL_ARGS -m 512" QEMU_PIN="$GUEST_CPUS" CARGO_TARGET_DIR="$OUT/target" TMPDIR="$OUT" \
+        timeout "$TIMEOUT" "$BUNDLE/scripts/x86_64_boot_test.sh" --timeout "$TIMEOUT" > "$OUT/$name.log" 2>&1 || status=$?
+    cut -d' ' -f1-3 /proc/loadavg >> "$OUT/$name.load"
+    sleep 1.5
+    kill "$spid" 2> /dev/null
+    wait "$spid" 2> /dev/null
+    local verdict=exact
+    if [ "$status" -ne 0 ] || ! grep -aq "G4R DONE ok=true chains=$RESIDENT_CHAINS/$RESIDENT_CHAINS naive=match" "$OUT/$name.log"; then
+        verdict="FAIL (exit $status)"
+    fi
+    if [ ! -f "$refjson" ] || ! "$REF_PY" "$BUNDLE/tools/tpu_offload/resident_reference.py" --layers "$layers" --k "$k" \
+        --m "$m" --model-seed "$RESIDENT_MODEL_SEED" --seed "$seed" --chains "$RESIDENT_CHAINS" \
+        --from-json "$refjson" --check "$OUT/$name.log" > "$OUT/$name.ref" 2>&1; then
+        verdict="FAIL (digest differs from the host reference)"
+    fi
+    echo "$verdict" > "$OUT/$name.verdict"
+    log "$name: $verdict; $(grep -a 'G4R BENCH' "$OUT/$name.log" | head -1 | sed 's/.*G4R BENCH //' | cut -c1-160)"
+    [ "$verdict" = exact ] || FAILED=1
+}
+if [ "$RESIDENT" -eq 1 ]; then
+    HAVE_JAX_SERVER=0
+    [ -x "$JAX_PY" ] && [ -f "$SERVER_PY" ] && HAVE_JAX_SERVER=1
+    [ "$HAVE_JAX_SERVER" -eq 1 ] || log "resident: no JAX venv ($JAX_PY) or no server.py: JAX boots skipped, CPU server only"
+    : > "$OUT/resident_boots.txt"
+    idx=0
+    for shape in ${RESIDENT_SHAPES//,/ }; do
+        idx=$((idx + 1))
+        IFS=: read -r rl rk rm <<< "$shape"
+        seed=$((0x7E00000 + idx))
+        refjson="$OUT/resident_ref_$idx.json"
+        log "resident $shape: host reference ($REF_PY)"
+        if ! timeout 1800 "$REF_PY" "$BUNDLE/tools/tpu_offload/resident_reference.py" --layers "$rl" --k "$rk" --m "$rm" \
+            --model-seed "$RESIDENT_MODEL_SEED" --seed "$seed" --chains "$RESIDENT_CHAINS" --json "$refjson" \
+            > "$OUT/resident_ref_$idx.log" 2>&1; then
+            log "resident $shape: reference FAILED (resident_ref_$idx.log)"
+            rm -f "$refjson"
+            FAILED=1
+        fi
+        for ((i = 1; i <= RESIDENT_BOOTS; i++)); do
+            echo "res${idx}_cpu$i $shape cpu $seed" >> "$OUT/resident_boots.txt"
+            resident_boot "res${idx}_cpu$i" "$shape" "$seed" "$refjson" "$CPU_SERVER" --listen "127.0.0.1:$PORT" --threads 0
+            if [ "$HAVE_JAX_SERVER" -eq 1 ]; then
+                echo "res${idx}_tpu$i $shape $RES_DEVICE $seed" >> "$OUT/resident_boots.txt"
+                resident_boot "res${idx}_tpu$i" "$shape" "$seed" "$refjson" \
+                    "$JAX_PY" "$SERVER_PY" --resident --device "$RES_DEVICE" --listen "127.0.0.1:$PORT"
+            fi
+        done
+    done
+    python3 "$BUNDLE/scripts/tpu/resident_summary.py" --out "$OUT" --manifest "$OUT/resident_boots.txt" \
+        > "$OUT/resident.md" 2>&1 || FAILED=1
+    tee -a "$OUT/experiment.log" < "$OUT/resident.md"
+fi
+
 # 2. Default boot(s).
 default_boot() {
     local name="$1" extra="$2" start status=0
@@ -166,13 +293,6 @@ if [ "$DEFAULT_BOOT" -eq 1 ]; then
 fi
 
 # 3. Offload boots.
-SERVER_CPUS="$(python3 -c '
-import os, sys
-used = set()
-for part in sys.argv[1].split(","):
-    lo, _, hi = part.partition("-")
-    used.update(range(int(lo), int(hi or lo) + 1))
-print(",".join(str(c) for c in sorted(os.sched_getaffinity(0) - used)))' "$GUEST_CPUS")"
 NLARGE="$(tr ':' '\n' <<< "$LARGE" | wc -l)"
 offload_boot() {
     local name="$1" seed="$2" status=0 spid
@@ -180,26 +300,7 @@ offload_boot() {
     taskset -c "$SERVER_CPUS" "$@" > "$OUT/$name.server" 2>&1 &
     spid=$!
     # The server self-checks before it binds: boot the guest only once it listens.
-    local waited=0
-    until grep -aq listening "$OUT/$name.server"; do
-        if ! kill -0 "$spid" 2> /dev/null; then
-            wait "$spid" 2> /dev/null
-            log "$name: FAIL (server exited before listening): $(tail -3 "$OUT/$name.server" | tr '\n' ' ')"
-            echo "FAIL (server exited before listening)" > "$OUT/$name.verdict"
-            FAILED=1
-            return
-        fi
-        if [ "$waited" -ge $((LISTEN_TIMEOUT * 2)) ]; then
-            kill "$spid" 2> /dev/null; wait "$spid" 2> /dev/null
-            log "$name: FAIL (server not listening after $LISTEN_TIMEOUT s): $(tail -3 "$OUT/$name.server" | tr '\n' ' ')"
-            echo "FAIL (server not listening after $LISTEN_TIMEOUT s)" > "$OUT/$name.verdict"
-            FAILED=1
-            return
-        fi
-        sleep 0.5
-        waited=$((waited + 1))
-    done
-    log "$name: server up after ~$((waited / 2)) s: $(grep -a -m1 'self-check' "$OUT/$name.server" || echo 'no self-check line') | $(grep -a -m1 listening "$OUT/$name.server")"
+    if ! wait_listening "$name" "$spid"; then FAILED=1; return; fi
     cut -d' ' -f1-3 /proc/loadavg > "$OUT/$name.load"
     RUNUX_KERNEL="$KERNEL" RUNUX_SMP=1 RUNUX_MODULE="$GUEST" SERIAL_OUT="$OUT/$name.serial" \
         RUNUX_CMDLINE="offload=$PORT,--seed,$seed,--window,32,--requests,$REQUESTS,--samples,3,--large,$LARGE,--large-samples,$LARGE_SAMPLES" \

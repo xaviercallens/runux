@@ -562,3 +562,228 @@ range of the per-boot medians in brackets.
   and this server on the same TPU VM, the server bound to 127.0.0.1.
 - Python 3.12 without torch (CI's interpreter) runs the protocol tests;
   torch was tested with Python 3.14 and torch 2.16.0+cpu only.
+
+## Resident model
+
+2026-12-22. The TPU sessions measured (docs/TPU_SESSION.md, fourth session)
+that a JAX int8 x int8 -> int32 product on a v6e is exact and fast (about
+1 POPS at 8192 x 4096 x 8192) when the data is already on the device, that
+moving operands in and the result out per product makes the TPU slower than
+the host CPU, and that the guest's UDP path carries about 5 MB/s. The
+resident-model mode is the use those numbers allow: the server keeps a stack
+of weight matrices on its device, and one request runs a whole chain of
+layers on one input, so only the input travels and a few hundred bytes come
+back.
+
+**What it is not.** The weights are not uploaded and not a trained model:
+both ends generate them from a seed with the generator below, standing for
+"load a model from storage". Only the input batch is sent by the guest, and
+only a digest of the final matrix, its first row and the server's timings
+come back. Nothing here has run on a TPU: the TPU path was run on JAX's CPU
+backend only (the JAX CPU simulator, below).
+
+### The chain
+
+A model is `L` matrices `W_0 .. W_{L-1}`, each `K x K` int8, and a shift `s`
+(1 to 30). For an input `x_0` (`M x K` int8):
+
+    acc     = x_l * W_l                    (int32: acc[i][j] = sum_p x_l[i][p] * W_l[p][j])
+    x_{l+1} = clamp((acc + 2^(s-1)) >> s, -128, 127)    (arithmetic shift on int32)
+
+The rounding is to nearest with ties towards plus infinity (`-2^(s-1)`
+rounds to 0). Exactness: every product is at most `2^14` in magnitude and
+`K <= 8192`, so `|acc| <= 2^27`; int32 holds it (and `2^27 + 2^29 < 2^31`, so
+adding the rounding term cannot overflow), and so does float64 (an integer
+below `2^53` at every partial sum, whatever the order of the additions).
+float32 does not (`2^27 > 2^24`). The default shift is
+`(13 + ceil(log2 K)) / 2`, about `log2(74 sqrt K)` (74 is the standard
+deviation of a uniform int8), so a layer neither saturates nor shrinks its
+input much: 10 at K = 256, 11 at 512, 12 at 4096, 13 at 8192.
+
+Implementations, compared with each other in the tests: `chain_threads`
+(Rust server: the G4 product generic over the weight type, rows split over
+threads) and `chain_reference` (Rust, `kcore::int8::matmul_i8` on the
+transposed weights, rounding in i64; the guest uses it to check small
+chains itself); `py_chain` (Python integers, g4_protocol.py); `NumpyEngine`
+(float64 BLAS) and `JaxEngine` (`lax.dot_general` int8 x int8 with
+`preferred_element_type=int32` inside one `jax.jit` of a `lax.scan` over the
+stacked weights) in g4_resident.py; and `resident_reference.py`, written
+without importing any of them.
+
+### Generator and digests
+
+SplitMix64, as in `lib.rs` and `g4_protocol.py`, all arithmetic mod 2^64:
+
+    state = state + 0x9e3779b97f4a7c15
+    z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    out = z ^ (z >> 31)
+
+and an int8 value is the top byte of an output (`out >> 56`, as a signed
+byte). Output number `e` (from 0) of the stream seeded with `S` is the mix of
+the state `S + (e + 1) * 0x9e3779b97f4a7c15`, so any block of the stream can
+be generated on its own (the servers generate in parallel; numpy
+vectorises it). Neither numpy's nor torch's generators are used.
+
+- weights: `W_l[p][j]` is value number `l*K*K + p*K + j` of the stream of
+  the model seed;
+- inputs: chain number `i` of a run with input seed `X` uses the first
+  `M*K` values (row-major) of the stream of `X + i`;
+- digest of a matrix with rows of `C` bytes: FNV-1a 64 (offset basis
+  `0xcbf29ce484222325`, prime `0x100000001b3`) of each row, then FNV-1a 64 of
+  the row hashes written as 8 little-endian bytes each. The chain digest is
+  that of `x_L` (int8 bytes, `C = K`), two-level so a server can hash rows in
+  parallel;
+- model digest: the same over the `L x K` matrix of the column sums
+  `sum_p W_l[p][j]` as int32 little-endian (`C = 4K`).
+
+Pinned values shared by the Rust and the Python tests: model seed 1, `L = 2`,
+`K = 8` gives model digest `0x1623bc712021a12f`; input `chain_input(2, 0)`
+with `M = 3`, shift 8, gives chain digest `0x213a10117ed075ad`.
+
+### Protocol
+
+Four kinds after the seven of G4; no existing message changes (the 20-byte
+header, `Request`, `Result`, `Poll`, `Missing`, `Refused` keep their layout and
+meaning; a G4 client and server behave as before):
+
+| kind | direction | header shape (`m`, `k`, `n`) | data |
+|---|---|---|---|
+| 8 `LoadModel` | client to server | `L`, `K`, model id | seed u64, shift u32, `warm_m` u32 (16 bytes) |
+| 9 `ModelReady` | server to client | as the request | model digest u64, load time us u64, then the 16 request bytes echoed |
+| 10 `ChainRequest` | client to server | `M`, `K`, model id | the input `M x K` int8 in 1400-byte chunks |
+| 11 `ChainResult` | server to client | as the request | digest u64, compute us u64, total us u64, model digest u64, `L` u32, row length u32, then the first `min(K, 1024)` bytes of `x_L`'s first row (one chunk) |
+
+All little-endian. `LoadModel` is idempotent: the same id with the same
+`L`, `K`, seed and shift is answered from the resident model without
+regenerating it (the client resends every 500 ms while the server is busy
+generating, uploading or compiling); the same id with other parameters
+replaces it; a server keeps at most 2 models (`MODEL_SLOTS`), the oldest
+dropped. Limits: `L <= 64`, `K <= 8192`, `L*K*K <= 2^31` bytes, `M <= 4096`,
+`M*K <= 4 MiB` (2997 chunks, a 375-byte bitmap). Invalid parameters, an
+unknown model, or a `K` that is not the model's: `Refused`. `warm_m` is an
+`M` the JAX server compiles and runs once at load time (0: none).
+
+`ChainRequest` travels exactly as `Request`: bursts of `window` chunks, the
+flagged last one answered by `Missing`, the client's `Poll` after a silent
+retry period, the 5 ms repeat rule, the same per-(client, id) memory and
+eviction, a late or reused-id datagram of the other kind ignored. A retried
+chain whose entry was evicted is recomputed (the result is deterministic).
+
+Timings in `ChainResult`: compute is the `L` layers with the input already in
+place until the result is ready (JAX: from after the input's upload to
+`block_until_ready`); total is from the complete request to the encoded
+result (the definition of G4's `computed` line), so it adds the conversion,
+the upload and read-back on a device, and the digest.
+
+### What runs
+
+| Part | File |
+|---|---|
+| Messages, chain, generator, digests, server and client, unit tests | `tools/offload/src/lib.rs` |
+| `offload-server`: `loaded` and `chain` lines | `tools/offload/src/bin/offload_server.rs` |
+| `offload-guest --resident L:K:M [--chains N] [--seed X] [--model-seed S] [--shift S] [--naive L:K:M] [--naive-chains N] [--verify-macs N]` | `tools/offload/src/bin/offload_guest.rs` |
+| Python port of the messages and server, `py_chain`, `PyChainEngine` | `tools/tpu_offload/g4_protocol.py` |
+| numpy and JAX engines, start-up self-check | `tools/tpu_offload/g4_resident.py` |
+| `server.py --resident [--device cpu\|tpu\|jax-cpu] [--engine numpy\|jax]` | `tools/tpu_offload/server.py` |
+| Independent host recomputation and log check | `tools/tpu_offload/resident_reference.py` |
+| Tests | `tools/tpu_offload/test_resident.py`, `cargo test -p runux-offload` |
+| Boots under QEMU, digests checked against the reference | `scripts/g4_resident.sh` |
+| TPU session stage | `scripts/tpu/experiment.sh` (resident stage), `scripts/tpu/resident_summary.py` |
+
+The guest prints, per run: `G4R LOAD` (model digest, load time, round trip,
+and `local_model=match` when it could regenerate the model itself, up to
+`2^24` weights), one `G4R CHAIN` per chain (`M`, `K`, `L`, digest, first 16
+bytes of the first row, server compute and total us, round trip us, and
+`local=match` when the chain has at most `--verify-macs` (`2^26`)
+multiply-adds and the guest recomputed it with `kcore`), `G4R BENCH`
+(medians), with `--naive` one `G4R NAIVE` line, and `G4R DONE ok=...`; exit
+status 0 only if every check passed. `--naive L:K:M` (`K, M <= 512`) loads a
+second model of that shape and runs the same chain twice per input: as `L`
+ordinary G4 product requests (the guest generates the weights, sends `x` and
+`W_l` transposed, gets the int32 product back and requantises) and as one
+resident chain; both digests and the guest's `chain_reference` must agree,
+and the line gives both round trips and the bytes each moves per chain
+(`L * (MK + K^2 + 4MK)` against `MK + 40 + min(K, 1024)`).
+
+The server in Python: `--resident` never imports torch (one process owns a
+TPU: the torch_tpu path of the server is not used in this mode). `--device
+cpu` uses the numpy engine (float64 BLAS; weights kept as float64 up to
+2 GiB, else int8 widened layer by layer at each chain); `--device tpu` the
+JAX engine, which refuses to start if JAX finds no TPU; the server must then
+be run by the JAX venv's python (`$VENV-jax`, made by bootstrap.sh). Before it
+listens, it compares its engine with independent references and exits with
+status 3 on any difference: a chain `L = 2`, `K = 256`, `M = 8` (two inputs)
+and its model digest against the plain-Python chain; a product at
+`K = 8192` whose sums are odd and above `2^24` (`(K-1) * 2^14 + 1`), which a
+float32 accumulation gets wrong, against an int64 product; and four G4
+products against the Python loop of `kcore`. The tests show that it refuses
+an engine summing in float32, an engine rounding ties down, and a JAX engine
+whose result is one value off.
+
+### JAX CPU simulator
+
+`server.py --resident --device jax-cpu` runs the TPU server's JAX code on
+JAX's CPU backend: the same `JaxEngine` class and the same jitted functions
+(`lax.dot_general` int8 x int8 -> int32, the shift and clamp, `lax.scan` over
+the weights kept as JAX device arrays, the warm-up at load, the self-check),
+with `JAX_PLATFORMS=cpu` forced before JAX is imported. One code path
+parameterised by the platform, so the simulator cannot drift from the TPU
+path. Anyone can run it without a TPU (`pip install jax numpy`; CI does, job
+`resident-jax-cpu`).
+
+What it proves: the integer arithmetic of the JAX program and the protocol
+around it are those of the CPU servers and of the independent reference,
+digest for digest, with losses; since `dot_general` with an int32 result is
+an exact integer operation by definition, a TPU that honours its specified
+semantics gives the same digests, and the TPU server's start-up self-check
+(the same as the simulator's) is what verifies that on the device before the
+first request. What it does not prove: any timing (CPU timings say nothing
+about the TPU's), TPU-specific compilation, tiling or memory layout, the HBM
+size limits for large models, host-to-device transfer costs, or that a given
+libtpu really computes int8 products exactly (the fourth TPU session measured
+that it did for `K` up to 4096).
+
+### Checked on the build host (2026-12-22)
+
+No TPU, GPU or cloud resource was used.
+
+- `cargo test -p runux-offload`: the earlier tests plus the resident ones
+  (known answers, rounding, the generator's block independence, server chain
+  against `kcore` chain on 10 shapes and 3 thread counts, `K = 8192` extremes
+  without overflow, message round trips and rejections, idempotent loads and
+  eviction, a chain driven through `Server::handle` with lost input chunks
+  and a lost result, refusals, loopback UDP with losses both ways and the
+  `LoadModel` itself lost, a load timing out against a silent server).
+- `python3 tools/tpu_offload/test_resident.py`: with the JAX CPU venv and
+  `OFFLOAD_SERVER`/`OFFLOAD_GUEST` set, all tests ran and passed, including
+  the Rust and Python servers giving the same model and chain digests, the
+  Rust guest on Linux against the Python numpy server and against the JAX CPU
+  simulator with every 13th datagram in and 17th out lost (digests equal to
+  `resident_reference.py`), and a server returning a self-consistent but wrong
+  chain caught by both the guest and the reference. Without numpy (CI's
+  `specs` job) the protocol tests run and the others are skipped.
+- Rust server on Linux at `8:4096:128` (2 chains, 4 threads, loaded host):
+  digests equal to `resident_reference.py`; 5.0 s compute per chain here.
+- `scripts/g4_resident.sh` (RunuX under QEMU/KVM, guest as boot module,
+  shape `4:512:32`, 3 chains per boot, `--naive 2:512:32`): with the Python
+  numpy server (one boot with every 13th datagram in and 17th out lost, one
+  without), with the JAX CPU simulator (the same two) and with the Rust
+  server (one boot with losses): **5 of 5 boots passed**, every chain's
+  digest, first row and model digest equal to `resident_reference.py`, the
+  guest's own `kcore` check `local=3/3` and `naive=match` in each, and the
+  three servers gave the same digests for the same seeds. Each run also
+  changed one bit of a digest in a copy of a log and checked that the
+  reference refuses it. Indicative only (one boot each, loaded shared host,
+  CPU servers): the 2-layer naive chain moved 688 128 bytes per chain against
+  16 936 for the resident one, and its round trip was 4 to 35 times longer
+  (138-322 ms against 7-39 ms).
+- `experiment.sh` from a bundle made by `make_bundle.sh`, run on this host
+  (`--device cpu --accel kvm --skip-selfcheck --skip-bench
+  --skip-default-boot --boots 0 --resident-shapes 2:512:32,3:1024:16
+  --resident-boots 1`, the JAX boots therefore on the JAX CPU simulator): 4
+  of 4 resident boots exact against the reference, `resident.json` and
+  `resident.md` written, failure status 0. The default shapes
+  (`8:4096:128,16:8192:256`) were not booted here; the Rust server on Linux
+  matched the reference at `8:4096:128`.

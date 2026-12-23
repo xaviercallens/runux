@@ -18,8 +18,23 @@
 //!    compared with the first local result, and the FNV-1a digest of that
 //!    result is printed, so the host can recompute it (`--digests`).
 //!
+//! 5. Resident model (only with `--resident L:K:M`, instead of 2-4): one
+//!    `LoadModel` (L layers K x K generated on the server from
+//!    `--model-seed`), then `--chains` (5) `ChainRequest`s, each sending one
+//!    input M x K (`chain_input(seed, index)`) and getting back the digest
+//!    of the final matrix, its first row and the server's timings. A chain
+//!    of at most `--verify-macs` (2^26) multiply-adds is also computed here
+//!    (`chain_reference`, kcore) and compared. With `--naive L:K:M` (K, M <=
+//!    512), the same chain is also run "naively": each layer an ordinary
+//!    product request with the weights (generated here) and the intermediate
+//!    matrices travelling both ways, against a resident model of that shape;
+//!    the digests of both and of the local reference must agree.
+//!
 //! Usage: offload-guest HOST PORT [--requests N] [--samples S] [--seed X]
 //!                     [--window W] [--large D:D:...] [--large-samples S]
+//!        offload-guest HOST PORT --resident L:K:M [--chains N] [--seed X]
+//!                     [--model-seed S] [--shift S] [--naive L:K:M]
+//!                     [--naive-chains N] [--verify-macs N] [--window W]
 //!        offload-guest --digests SEED D:D:...   (host side, no network)
 //!        offload-guest --job-digests D:D:...    (host side: the kernel's
 //!                                                `g4local=` products)
@@ -27,7 +42,11 @@
 //! the burst size in chunks (default 32; 0 for no bound).
 //! Exit status 0 only if every result was bit-exact.
 
-use runux_offload::{bench_inputs, digest, reference, Client, ClientStats, Shape, SplitMix64, SMALL_DIM};
+use runux_offload::{
+    bench_inputs, chain_input, chain_reference, default_shift, digest, model_digest, model_weights, reference, requant,
+    rows_digest, Client, ClientStats, ModelSpec, Shape, SplitMix64, MAX_CHAIN_K, MAX_CHAIN_M, MAX_DIM, MAX_LAYERS,
+    SMALL_DIM,
+};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -78,6 +97,222 @@ fn local(a: &[i8], b: &[i8], c: &mut [i32], shape: Shape, inner: usize) -> f64 {
     t.elapsed().as_secs_f64() * 1e6 / inner as f64
 }
 
+/// `L:K:M` of a chain, or exit 2.
+fn chain_shape(spec: &str, max_k: usize, max_m: usize) -> (usize, usize, usize) {
+    let v: Vec<usize> = spec.split(':').filter_map(|d| d.parse().ok()).collect();
+    match v[..] {
+        [l, k, m] if (1..=MAX_LAYERS).contains(&l) && (1..=max_k).contains(&k) && (1..=max_m).contains(&m) => (l, k, m),
+        _ => {
+            eprintln!("offload-guest: bad chain shape {spec} (L:K:M, K <= {max_k}, M <= {max_m})");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn hex(v: &[i8]) -> String {
+    v.iter().map(|&x| format!("{:02x}", x as u8)).collect()
+}
+
+/// Options of the resident mode.
+struct Resident {
+    shape: (usize, usize, usize),
+    chains: usize,
+    seed: u64,
+    model_seed: u64,
+    shift: Option<u32>,
+    naive: Option<(usize, usize, usize)>,
+    naive_chains: usize,
+    verify_macs: usize,
+}
+
+/// Longest wait for `LoadModel`: a TPU server generates, uploads and
+/// compiles first.
+const LOAD_WAIT: Duration = Duration::from_secs(900);
+
+/// Step 5: the resident model. True if every check passed.
+fn resident(client: &mut Client, r: &Resident) -> bool {
+    // A chain may compute for seconds on a CPU server: allow 10 minutes of
+    // polls (the server ignores repeats).
+    client.max_polls = 30_000;
+    let (layers, k, m) = r.shape;
+    let shift = r.shift.unwrap_or_else(|| default_shift(k));
+    let spec = ModelSpec { id: 1, layers, k, seed: r.model_seed, shift, warm_m: m };
+    let mut ok = true;
+    let (ready, load_rtt) = match client.load_model(&spec, LOAD_WAIT) {
+        Ok(x) => x,
+        Err(e) => {
+            println!("G4R ERROR load model=1 layers={layers} k={k}: {e}");
+            println!("G4R DONE ok=false chains=0/{} naive=none local=0/0", r.chains);
+            return false;
+        }
+    };
+    // The model digest is checked here when the model is small enough.
+    let local_model = if layers * k * k <= 1 << 24 {
+        let want = model_digest(&model_weights(r.model_seed, layers, k, 1), layers, k);
+        ok &= want == ready.digest;
+        if want == ready.digest { "match" } else { "MISMATCH" }
+    } else {
+        "skipped"
+    };
+    println!(
+        "G4R LOAD model=1 layers={layers} k={k} shift={shift} model_seed={} model_digest={:#018x} load_us={} rtt_us={:.1} local_model={local_model}",
+        r.model_seed,
+        ready.digest,
+        ready.load_us,
+        load_rtt.as_secs_f64() * 1e6
+    );
+    let macs = layers * m * k * k;
+    let (mut done, mut checked, mut matched) = (0usize, 0usize, 0usize);
+    let (mut compute, mut total, mut rtts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut all = ClientStats::default();
+    for index in 0..r.chains {
+        let x = chain_input(r.seed, index as u64, m, k);
+        let t = Instant::now();
+        match client.run_chain(1, &x, m, k) {
+            Ok((out, stats)) => {
+                let rtt = t.elapsed().as_secs_f64() * 1e6;
+                all.add(stats);
+                let local = if macs <= r.verify_macs {
+                    checked += 1;
+                    let want = chain_reference(r.model_seed, layers, k, shift, &x, m);
+                    let same = rows_digest(&runux_offload::i8s_to_bytes(&want), k) == out.digest
+                        && want[..out.first_row.len()] == out.first_row[..];
+                    matched += usize::from(same);
+                    if same { "match" } else { "MISMATCH" }
+                } else {
+                    "skipped"
+                };
+                let model_ok = out.model_digest == ready.digest && out.layers as usize == layers;
+                ok &= local != "MISMATCH" && model_ok;
+                done += usize::from(model_ok);
+                println!(
+                    "G4R CHAIN index={index} m={m} k={k} layers={layers} shift={shift} seed={} digest={:#018x} first={} \
+                     compute_us={} server_total_us={} rtt_us={rtt:.1} model_digest={:#018x} local={local} polls={} request_chunks_resent={}",
+                    r.seed,
+                    out.digest,
+                    hex(&out.first_row[..out.first_row.len().min(16)]),
+                    out.compute_us,
+                    out.total_us,
+                    out.model_digest,
+                    stats.polls,
+                    stats.request_chunks_resent
+                );
+                compute.push(out.compute_us as f64);
+                total.push(out.total_us as f64);
+                rtts.push(rtt);
+            }
+            Err(e) => {
+                println!("G4R ERROR chain index={index} m={m} k={k} layers={layers}: {e}");
+                ok = false;
+            }
+        }
+    }
+    if !rtts.is_empty() {
+        let input = m * k;
+        let (cmed, tmed, rmed) = (median(&mut compute), median(&mut total), median(&mut rtts));
+        let (rmin, rmax) = range(&rtts);
+        println!(
+            "G4R BENCH m={m} k={k} layers={layers} chains={} compute_us_median={cmed:.0} server_total_us_median={tmed:.0} \
+             rtt_us_median={rmed:.0} min={rmin:.0} max={rmax:.0} input_bytes={input} input_mbytes_per_s={:.2} \
+             server_gops={:.2} polls={} request_chunks_resent={} stale={}",
+            rtts.len(),
+            input as f64 / rmed,
+            2.0 * macs as f64 / cmed.max(1.0) / 1e3,
+            all.polls,
+            all.request_chunks_resent,
+            all.stale
+        );
+    }
+    let naive = match r.naive {
+        None => "none",
+        Some(shape) => {
+            if naive_vs_resident(client, r, shape) {
+                "match"
+            } else {
+                ok = false;
+                "MISMATCH"
+            }
+        }
+    };
+    ok &= done == r.chains;
+    println!("G4R DONE ok={ok} chains={done}/{} naive={naive} local={matched}/{checked}", r.chains);
+    ok
+}
+
+/// The chain `shape` run both ways: each layer as an ordinary product (the
+/// weights, generated here, and the intermediate matrices both ways), and
+/// as one chain on a resident model (id 2) of the same weights. True if the
+/// two digests and the local `chain_reference` agree on every input.
+fn naive_vs_resident(client: &mut Client, r: &Resident, (layers, k, m): (usize, usize, usize)) -> bool {
+    let shift = default_shift(k);
+    let spec = ModelSpec { id: 2, layers, k, seed: r.model_seed, shift, warm_m: m };
+    let ready = match client.load_model(&spec, LOAD_WAIT) {
+        Ok((ready, _)) => ready,
+        Err(e) => {
+            println!("G4R ERROR load model=2 layers={layers} k={k}: {e}");
+            return false;
+        }
+    };
+    let weights = model_weights(r.model_seed, layers, k, 1);
+    let mut ok = model_digest(&weights, layers, k) == ready.digest;
+    // W_l is K x K with acc = x * W_l; a product request takes b as n x k,
+    // that is W_l transposed.
+    let wt: Vec<Vec<i8>> = weights
+        .chunks(k * k)
+        .map(|w| {
+            let mut t = vec![0i8; k * k];
+            for p in 0..k {
+                for j in 0..k {
+                    t[j * k + p] = w[p * k + j];
+                }
+            }
+            t
+        })
+        .collect();
+    let shape = Shape { m, k, n: k };
+    let (mut naive_rtt, mut resident_rtt) = (Vec::new(), Vec::new());
+    let (mut nd, mut rd, mut ld) = (0, 0, 0);
+    for index in 0..r.naive_chains {
+        let x0 = chain_input(r.seed, index as u64, m, k);
+        let t = Instant::now();
+        let mut x = x0.clone();
+        for w in &wt {
+            match client.matmul(&x, w, shape) {
+                Ok((acc, _)) => x = acc.iter().map(|&a| requant(a, shift)).collect(),
+                Err(e) => {
+                    println!("G4R ERROR naive layer: {e}");
+                    return false;
+                }
+            }
+        }
+        naive_rtt.push(t.elapsed().as_secs_f64() * 1e6);
+        nd = rows_digest(&runux_offload::i8s_to_bytes(&x), k);
+        let t = Instant::now();
+        match client.run_chain(2, &x0, m, k) {
+            Ok((out, _)) => {
+                resident_rtt.push(t.elapsed().as_secs_f64() * 1e6);
+                rd = out.digest;
+            }
+            Err(e) => {
+                println!("G4R ERROR resident chain (naive comparison): {e}");
+                return false;
+            }
+        }
+        ld = rows_digest(&runux_offload::i8s_to_bytes(&chain_reference(r.model_seed, layers, k, shift, &x0, m)), k);
+        ok &= nd == rd && rd == ld;
+    }
+    let naive_bytes = layers * (m * k + k * k + 4 * m * k);
+    let resident_bytes = m * k + runux_offload::ChainOutcome::len_for(k);
+    let (nmed, rmed) = (median(&mut naive_rtt), median(&mut resident_rtt));
+    println!(
+        "G4R NAIVE layers={layers} k={k} m={m} shift={shift} chains={} naive_digest={nd:#018x} resident_digest={rd:#018x} \
+         local_digest={ld:#018x} match={ok} naive_rtt_us_median={nmed:.0} resident_rtt_us_median={rmed:.0} \
+         naive_bytes={naive_bytes} resident_bytes={resident_bytes}",
+        r.naive_chains
+    );
+    ok
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 4 && args[1] == "--digests" {
@@ -114,6 +349,17 @@ fn main() {
     // SAFETY: RDTSC has no side effect; every x86-64 CPU has it.
     let (mut requests, mut samples, mut seed) = (100usize, 31usize, unsafe { core::arch::x86_64::_rdtsc() });
     let (mut window, mut large, mut large_samples) = (32usize, Vec::new(), 7usize);
+    let mut res: Option<(usize, usize, usize)> = None;
+    let mut opt = Resident {
+        shape: (0, 0, 0),
+        chains: 5,
+        seed: 0,
+        model_seed: 0x5EED_0001,
+        shift: None,
+        naive: None,
+        naive_chains: 3,
+        verify_macs: 1 << 26,
+    };
     let mut i = 3;
     while i + 1 < args.len() {
         let v = &args[i + 1];
@@ -124,6 +370,13 @@ fn main() {
             "--window" => window = v.parse().expect("--window"),
             "--large" => large = dims(v),
             "--large-samples" => large_samples = v.parse::<usize>().expect("--large-samples").max(1),
+            "--resident" => res = Some(chain_shape(v, MAX_CHAIN_K, MAX_CHAIN_M)),
+            "--chains" => opt.chains = v.parse().expect("--chains"),
+            "--model-seed" => opt.model_seed = v.parse().expect("--model-seed"),
+            "--shift" => opt.shift = Some(v.parse::<u32>().ok().filter(|s| (1..=30).contains(s)).expect("--shift 1..=30")),
+            "--naive" => opt.naive = Some(chain_shape(v, MAX_DIM, MAX_DIM)),
+            "--naive-chains" => opt.naive_chains = v.parse::<usize>().expect("--naive-chains").max(1),
+            "--verify-macs" => opt.verify_macs = v.parse().expect("--verify-macs"),
             other => {
                 eprintln!("offload-guest: unknown argument {other}");
                 std::process::exit(2);
@@ -140,6 +393,12 @@ fn main() {
     let mut hellos: Vec<f64> = (0..samples).map(|_| client.hello().expect("hello").as_secs_f64() * 1e6).collect();
     let (hmin, hmax) = range(&hellos);
     println!("G4 PING samples={samples} rtt_us_median={:.1} min={hmin:.1} max={hmax:.1}", median(&mut hellos));
+    if let Some(shape) = res {
+        opt.shape = shape;
+        opt.seed = seed;
+        let ok = resident(&mut client, &opt);
+        std::process::exit(if ok { 0 } else { 1 });
+    }
 
     // 2. Correctness.
     let mut rng = SplitMix64(seed);
