@@ -1,0 +1,192 @@
+% SPDX-License-Identifier: GPL-2.0-only
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{booktabs,array,hyperref,microtype}
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue,citecolor=black}
+\title{RunuX: a small memory-safe x86-64 kernel in Rust,\\
+measured against Linux, proved in part, and offloading INT8 products to a Cloud TPU}
+\author{The RunuX contributors\\{\small Repository: \url{https://github.com/xaviercallens/runux} (GPL-2.0-only)}}
+\date{23 December 2026 --- software release v0.7.3 (pre-release)}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+RunuX is an early-stage research kernel written in Rust (\texttt{no\_std}, x86-64)
+that boots under QEMU and on Google Compute Engine, runs small static Linux
+executables through a subset of the Linux system-call ABI, and starts secondary
+CPUs. This report states what has been built and measured up to release v0.7.3,
+and what has not. The kernel passes its own 50-item capability benchmark; six hot
+paths written in Rust cost within $+10\%$ of C twins; a subset of the kernel's
+data-structure code is proved with Lean~4 and Aeneas. A guest can send INT8
+matrix products over UDP to a host server; on one spot Cloud TPU v6e-1 virtual
+machine, five short paid sessions gave bit-exact results, and a resident chain of
+layers took 38.2\,ms from the guest against 204.5\,ms with our plain Rust CPU
+server ($\times5.4$), and 143.8\,ms against 2883\,ms ($\times20$) for a larger
+chain. The CPU baseline is not tuned, the model is synthetic and the guest runs
+under emulation, so these ratios are not a claim about production inference.
+RunuX is not production-grade: it has no disk filesystem, no full network stack
+and no multi-CPU scheduler.
+\end{abstract}
+
+\section{Introduction}
+Kernels written in C account for most memory-safety faults in operating systems.
+RunuX asks a narrow question: how much of a small, readable kernel can be written
+in safe-by-default Rust, checked by a public benchmark and partly proved, at an
+acceptable cost? It is a research and teaching kernel, not a Linux replacement.
+Every figure below comes from a script in the repository; where a number comes
+from a single shared host, we say so, and we treat gaps under about 30\% as noise
+unless the source document gives paired ranges.
+
+\section{System}
+\paragraph{Boot and core.} Multiboot2 through GRUB on BIOS or UEFI; COM1 console;
+\texttt{cpuid}; long mode; a physical frame allocator; a 1\,MiB kernel heap; paging
+with read-only and no-execute pages; IDT, PIC and a 100\,Hz PIT; kernel threads
+(cooperative and timer-preemptive round robin); mutexes, semaphores, channels; an
+in-memory filesystem; software timers and a work queue; ACPI discovery (RSDP,
+RSDT/XSDT, MADT; no AML).
+
+\paragraph{User mode.} Ring~3 with per-process address spaces, an ELF64 loader
+with W$\oplus$X, checked user pointers, \texttt{fork} with copy-on-write, and signals.
+At most 7 processes run at once, on CPU~0.
+
+\paragraph{Linux ABI subset.} About fifty system calls (file, directory, pipe,
+\texttt{mmap} private, \texttt{fork}, \texttt{execve}, signals,
+\texttt{clock\_gettime}) are enough for static freestanding executables, including
+an unmodified Ubuntu \texttt{busybox-static} (3 of 3 commands) and a test program
+with 83 checks that passes on Linux and on RunuX. Dynamic linking, libc support
+(\texttt{brk}, TLS), threads, sockets and a vDSO are absent.
+
+\paragraph{Devices and network.} Polled virtio block, SCSI and network drivers;
+ARP, IPv4, ICMP echo and UDP. There is no routing, no fragmentation and no TCP.
+
+\paragraph{Secondary CPUs.} Up to three CPUs start by INIT-SIPI-SIPI and run jobs
+posted by CPU~0. A ticket lock protects the frame allocator. The scheduler stays
+on CPU~0 and the heap and other globals are still unlocked, so kernel code must
+not run on more than one CPU.
+
+\section{Measurement}
+\paragraph{Capability benchmark.} Fifty tests (C01--C50) cover the subsystems above.
+The scorecard of 2026-12-20 is 50/50 under QEMU in BIOS, KVM and UEFI modes
+(\texttt{docs/benchmark/SCORECARD.md}). Passing tests is a statement about these
+tests, not about Linux compatibility.
+
+\paragraph{Rust versus C.} Six hot paths (frame allocation, heap, queue, page
+mapping, a memory read loop, a spinlock) exist as a Rust version and a C twin with
+the same algorithm, linked into one image and timed in one boot with interrupts
+off, 201 samples per side. The gate is $+5\%$ per operation; the recorded results
+are within $+10\%$, and \texttt{heap\_8alloc\_8free} is at $+5.8$ to $+6.0\%$, above
+the gate (\texttt{docs/PERFORMANCE.md}).
+
+\paragraph{Against Linux.} A lmbench-\emph{style} program (not lmbench; written
+from its methods, not comparable to published lmbench figures) runs as one binary
+on RunuX and on Linux~7.0 under KVM with both vCPUs on one host CPU. With
+\texttt{mitigations=off} the null system call is 148\,ns on RunuX against 209\,ns
+($0.71\times$), and a file \texttt{mmap} is $0.98\times$ Linux (pairs 0.95--1.05,
+noise as large as the effect); \texttt{read} and \texttt{write} are still 2.4 to
+$2.5\times$ Linux. A lower time does not make RunuX the better kernel: it does far
+less work per operation.
+
+\section{Formal verification}
+Specifications in Lean~4 model the ABI, ELF loader, processes, ACPI and virtio
+rules; they are models, not proofs about the Rust code. For the Rust code itself,
+Aeneas translates \texttt{kcore} functions to Lean. The repository holds 63 N2
+theorems on the ABI, ELF and UDP modules, an Aeneas proof of
+\texttt{udp::checksum}, and proofs that the INT8 matrix product is correct and
+panic-free and that integer attention is panic-free (not its output values).
+The proofs use only the standard axioms (\texttt{propext}, \texttt{Classical.choice},
+\texttt{Quot.sound}) and no \texttt{sorry}. Floating-point code is opaque to Aeneas
+and is not proved. The Aeneas CI job downloads a nightly release and breaks if that
+release disappears.
+
+\section{Distributed runs and Xavuntu}
+Two experiments use several RunuX virtual machines. A 256-point sweep of the
+Robertson stiff problem from the rusty-SUNDIALS library runs unmodified, bit-exact
+against Linux, on 1, 2 and 4 VMs: median 0.664, 0.358 and 0.204\,s (end to end
+35--41\,s, dominated by VM boot). Dead-VM detection, reassignment and checkpoint
+resume add 0.88\,s (VM killed) or 0.24\,s (coordinator restarted) over 7 rounds
+without losing a result. ``Xavuntu'' is the companion work on Ubuntu: a reproducible
+kernel build, a Rust hello module loaded 100 times without warning, a companion
+tool and a \texttt{.deb}. DKMS builds, Secure Boot and a signed attestation were not
+tested.
+
+\section{INT8 offload to a Cloud TPU}
+\paragraph{Design.} RunuX never drives the accelerator. A guest sends INT8 matrices
+by UDP to a server on the host; the server multiplies them (INT32 accumulation) and
+answers. Two servers implement the same protocol: a plain Rust CPU server and a
+Python server using JAX or TorchTPU. A \emph{resident} mode loads a model once
+(weights are generated on the server from a SplitMix64 seed) and then accepts a
+chain request: $x \leftarrow \mathrm{clamp}\bigl((x W + 2^{s-1}) \gg s,\,-128,\,127\bigr)$
+for each layer, returning a digest (FNV-1a of each row, then of the row hashes)
+and one output row. Only the digest travels back, so 17\,KB are exchanged per chain
+instead of 688\,KB in the per-layer (naive) mode. $K$ is at most 8192, which keeps
+$|{\rm acc}|\le 2^{27}$ in INT32.
+
+\paragraph{Setup.} One spot Cloud TPU v6e-1 VM (one Trillium chip), five paid
+sessions of about 10--13 minutes between 22 and 23 December 2026, with a price
+cap, a self-deleting watchdog and a final check that no node remained. QEMU 10.2.1
+was built on the VM (the distribution's QEMU~6.2 fails one guest test under TCG);
+there is no KVM on the TPU VM, so the guest runs under emulation. TorchTPU 0.3.0
+(torch 2.15.0, libtpu 0.0.55) lacks INT32 and \texttt{\_int\_mm} products and is
+exact only for $K\le512$ in float32; JAX 0.10.2 INT8 \texttt{dot\_general} to INT32
+was exact in every case tested ($K$ up to 4096).
+
+\paragraph{Results.} Each number comes from the session logs summarised in
+\texttt{docs/TPU\_SESSION.md}.
+\begin{center}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Chain (layers : $K$ : rows) & CPU server & TPU server & Ratio\\
+\midrule
+8 : 4096 : 128 & 204.5\,ms & 38.2\,ms & $5.4\times$\\
+16 : 8192 : 256 & 2883\,ms & 143.8\,ms & $20\times$\\
+\bottomrule
+\end{tabular}
+\end{center}
+Round trips are measured inside the guest; TPU compute alone is 0.4 and 1.1\,ms,
+about 1\% of the round trip, the rest being UDP transport. The digests of the CPU
+server, the TPU server and an independent host re-computation are identical in all
+8 boots. Without resident data, a single product up to about $512^3$ is slower on
+the TPU than on the CPU; compute alone on the TPU passes the 44-vCPU torch CPU from
+about $1024^2$ and reaches about 1072\,TOPS at $8192\times4096\times8192$.
+
+\paragraph{Caveats.} The CPU baseline is our simple SSE2 Rust server, not an
+optimised library; against torch on CPU we expect a gain of about $\times3$, which
+was \emph{not} measured. The model is synthetic. There was one VM, one zone, two
+boots per shape, and the guest ran under TCG. The spot price was not read from the
+bill; the cumulative cost, estimated at on-demand cap prices, is about 5 to
+6~dollars. JEPA-X and GWAYA models were not run. A JAX-on-CPU simulator reproduces
+the protocol and digests without a TPU and is part of continuous integration.
+
+\section{Limitations}
+RunuX has no disk filesystem, no TCP, no dynamic linking, no multi-CPU scheduler, no
+GPU compute path, and runs on one shared host for all measurements. The kernel is
+not audited for security. Several test results (the default boot under TCG on a
+loaded host, signal test C46) are flaky; the CI coverage job failed twice on a
+workspace test and passed when re-run.
+
+\section{Reproducibility and licensing}
+All scripts, logs and documents are in the repository; \texttt{docs/REPRODUCE.md}
+gives the commands, and \texttt{scripts/tpu/} and \texttt{tools/tpu\_offload/} hold
+the TPU session code. RunuX is licensed GPL-2.0-only. Releases v0.7.0 to v0.7.3 are
+marked pre-release.
+
+\section*{Acknowledgements and disclosure}
+This work was carried out with substantial assistance from an AI coding agent
+(Claude Code), which wrote code, scripts and documents; results were checked by
+running the tests and, for the TPU work, by an independent re-derivation of the
+digests. Responsibility for the claims rests with the repository owner.
+
+\begin{thebibliography}{9}
+\bibitem{lmbench} L.~McVoy and C.~Staelin, \emph{lmbench: Portable tools for
+performance analysis}, USENIX ATC, 1996.
+\bibitem{aeneas} S.~Ho and J.~Protzenko, \emph{Aeneas: Rust verification by
+functional translation}, Proc.\ ACM Program.\ Lang.\ 6 (ICFP), 2022.
+\bibitem{lean4} L.~de~Moura and S.~Ullrich, \emph{The Lean 4 theorem prover and
+programming language}, CADE, 2021.
+\bibitem{tpu} N.~P.~Jouppi et al., \emph{In-datacenter performance analysis of a
+tensor processing unit}, ISCA, 2017.
+\end{thebibliography}
+\end{document}

@@ -1,0 +1,9 @@
+{
+  "title": "RunuX: a small memory-safe x86-64 kernel in Rust, measured against Linux, proved in part, and offloading INT8 products to a Cloud TPU",
+  "upload_type": "publication",
+  "publication_type": "report",
+  "description": "Technical report on the RunuX research kernel up to release v0.7.3: design, capability benchmark, Rust-versus-C cost, Lean 4 / Aeneas proofs, distributed runs, and INT8 offload from a guest to a spot Cloud TPU v6e-1 VM, with limits.",
+  "license": "gpl-2.0-only",
+  "keywords": ["operating system", "Rust", "kernel", "formal verification", "TPU"],
+  "related_identifiers": [{"relation": "isSupplementTo", "identifier": "https://github.com/xaviercallens/runux", "scheme": "url"}]
+}
