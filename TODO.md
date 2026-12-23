@@ -45,7 +45,7 @@ son identifiant.
 
 - [ ] H3, H4 : balayage distribué, puis reprise après panne.
 - [ ] X7, X8 : compagnon ODE lancé par Xavuntu, puis attestation.
-- [ ] G4 : déport vsock vers GPU, puis TPU (TPU payante : accord explicite avant chaque lancement).
+- [ ] G4 : déport vsock vers GPU, puis TPU (TPU payante : accord explicite avant chaque lancement). TPU faite par UDP vers un serveur hôte (#27 à #32, voir `docs/TPU_SESSION.md`) ; reste le GPU et le transport vsock.
 - [ ] X5 : paquet DKMS.
 
 ## Vague 5 : étendre

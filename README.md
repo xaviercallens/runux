@@ -4,11 +4,14 @@ RunuX is an early-stage, open-source kernel written in Rust, with the goal of
 being a memory-safe, readable alternative to kernels that are written in C. It
 is **not production-grade**. It runs a small embedded ELF64 test program in ring
 3, with `fork` (copy-on-write) and signals, and starts secondary CPUs, but has no
-disk filesystem, network protocol stack, or SMP scheduling.
+disk filesystem, full network protocol stack (only ARP, ICMP echo and UDP), or SMP scheduling.
 
 The kernel is measured against a capability benchmark (see
 [docs/BENCHMARK.md](docs/BENCHMARK.md)). The current scorecard is in
 [docs/benchmark/SCORECARD.md](docs/benchmark/SCORECARD.md).
+
+A paper-style write-up of the work to date (LaTeX source and PDF, for Zenodo) is
+in [`paper/`](paper/).
 
 ## What the kernel does today
 
@@ -59,6 +62,7 @@ It runs under QEMU and on Google Compute Engine (UEFI VMs).
 | Secondary CPUs | Up to 3 started and run posted jobs; no SMP scheduling, no TLB shootdown | C47 |
 | Virtio block and network | Polled drivers over modern and legacy virtio PCI: virtio-blk and virtio-scsi sectors, DHCP offer and ARP on virtio-net; no interrupts, no IP stack. The GCE boot disk is only read | C48–C49 |
 | ARP and ICMP echo | Neighbour cache filled by ARP replies and received IPv4; echo requests answered; `ping` to QEMU's user-network gateway; UDP `send` resolves an unknown address by ARP. No routing, no fragments, no IP options | `[NET] PASS net_arp_icmp` at boot (not part of the score) |
+| TPU offload (INT8 matrix products and resident model chains) | A RunuX guest sends INT8 products, or a chain of layers kept resident on the server, over UDP to a host server. On one spot Cloud TPU v6e-1 VM (5 paid sessions, 2026-12-22 to 12-23): results bit-exact against an independent host reference; a resident chain of 8 layers (K=4096) takes 38.2 ms from the guest vs 204.5 ms with our plain Rust CPU server (x5.4), 16 layers (K=8192) 143.8 ms vs 2883 ms (x20). The CPU baseline is not tuned, the model is synthetic, the guest runs under TCG on that VM; [method, caveats and costs](docs/TPU_SESSION.md) | `scripts/tpu/`, `tools/tpu_offload/`; a JAX CPU simulator reproduces the protocol without a TPU (CI job `resident-jax-cpu`) |
 
 ## Linux programs
 

@@ -20,11 +20,13 @@ Cases cochées = fusionnées dans `main`, avec la PR (détail et limites dans
 - [ ] Vague 1 : X0 en partie (#8, SUNDIALS#98 script sans CI, SUNDIALS#99 README), X1 (#9), G0 rapport (#15), L0 en partie (#7, #13). Non faits : couverture des appels de L0, `heap_8alloc_8free` au-dessus du seuil, latences écrites en dur de G0.
 - [x] Vague 2 : H0, H1 (#6), G1 (#12, #14), X2 (#10), X4 (#11).
 - [ ] Vague 3 : faits H2 (#16), X3 (#17), G2 et G3 (#18). Non fait : valeurs de sortie d'`attention_i8` prouvées.
-- [ ] Vague 4 : faits H3 (#22), H4 (#23), X7 et X8 (#23), X5 paquet (#24), G4 vers un serveur CPU (#23) ; X9 (démonstration) prête dans la branche, pas encore fusionnée. Non faits : build DKMS, G4 vers un GPU ou une TPU.
+- [ ] Vague 4 : faits H3 (#22), H4 (#23), X7 et X8 (#23), X5 paquet (#24), G4 vers un serveur CPU (#23) ; X9 (démonstration) prête dans la branche, pas encore fusionnée. Non faits : build DKMS, G4 vers un GPU. G4 vers une TPU : fait ensuite (#27 à #32, v0.7.0 à v0.7.3), voir ci-dessous.
 - [ ] Vague 5 : faits H5 (#23, #24), H6a (#25), G5 (#24), G6a (#25), X6 en partie (SUNDIALS#100). Non faits : ordonnanceur multi-CPU, démonstration edge (H6), preuves sur les flottants, isolation IOMMU (G6).
 
 Limites : flottants opaques dans Aeneas ; build DKMS non testé ; pas d'ordonnanceur
 SMP ; aucun calcul GPU.
+
+- [x] G4 vers une TPU (#27 à #32, 2026-12-22/23) : cinq sessions payantes d'une VM spot v6e-1, résultats bit à bit égaux à une référence indépendante ; chaîne résidente de 8 couches (K=4096) 38,2 ms contre 204,5 ms avec notre serveur CPU simple (x5,4), 16 couches (K=8192) 143,8 ms contre 2883 ms (x20). Limites : base CPU non optimisée, modèle synthétique, invité sous TCG, coût estimé et non lu sur la facture. Détail : [`docs/TPU_SESSION.md`](docs/TPU_SESSION.md).
 
 ## Point de départ mesuré (2026-12-20, avant les vagues 3 à 5)
 
