@@ -44,6 +44,14 @@ What stays specific to a module: the relation `R`, the bounds that make the
 arithmetic of the translated code not overflow, and the lemma that says what a
 write does to `R` (for the bitmap, `R_write_bit` in `KcoreProofs/Bitmap.lean`).
 The 64-bit word facts are in `KcoreProofs/Word64.lean`.
+
+**Certificates of the relation.** The N3 count (`KcoreAudit.lean`, run by
+`scripts/aeneas/audit.py`) credits a `*_refines` theorem only if its relation `R`
+comes with two theorems: `Functional (R ps)` for all parameters `ps` (a concrete state
+represents one model state at most) and `Distinguishes (R ts)` for one instance (two
+concrete states represent two different model states). Together they rule out a
+relation that holds everywhere, that ignores either side, or that never holds. For the
+bitmap: `R_functional` and `R_distinguishes`.
 -/
 
 namespace kcore.refinement
@@ -81,6 +89,15 @@ def Initial (R : Rel C A) (f : Result C) (a₀ : A) : Prop := f ⦃ c => R c a�
 
 /-- A model step that returns no value, as a step that returns `()`. -/
 def accepts (step : Option A) : Option (Unit × A) := step.map fun a => ((), a)
+
+/-- `R` is the graph of an abstraction function: a concrete state represents at most one model
+state. A relation that ignores the model state, or that holds for every pair (`True`,
+`s = s ∧ n = n`), is not functional once the model has two states. -/
+def Functional (R : Rel C A) : Prop := ∀ c a a', R c a → R c a' → a = a'
+
+/-- Two concrete states represent two different model states: `R` can hold, and what it says
+depends on the concrete state. -/
+def Distinguishes (R : Rel C A) : Prop := ∃ c c' a a', R c a ∧ R c' a' ∧ a ≠ a'
 
 /-- The model accepts and returns `v` and `a'`: the call must return `u` with `Q u v` and a
 state that represents `a'`. -/

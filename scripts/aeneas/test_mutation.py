@@ -3,7 +3,9 @@
 """Tests of scripts/aeneas/mutation_test.py that need neither Aeneas nor Lean.
 
 They check that the mutants still apply to the source, that every function
-credited at level N3 has a mutant, and how a build log is classified.
+credited at level N3 has a quick mutant, how a build log is classified (a kill
+counts only in a declaration that a refinement theorem of the function uses),
+and which changes need the mutation test in CI.
 
     python3 scripts/aeneas/test_mutation.py
 """
@@ -37,14 +39,21 @@ Some required targets logged failures:
 - KcoreProofs.Bitmap
 error: build failed
 """
-PROOFS = """\
-theorem helper : True := trivial
+# The declarations of the proof modules and their lines, as the audit gives them.
+DECLS = [
+    {"name": "kcore.bitmap.proof.helper", "module": "KcoreProofs.Bitmap", "line": 1, "end_line": 1},
+    {"name": "kcore.bitmap.proof.reserve_refines", "module": "KcoreProofs.Bitmap", "line": 3,
+     "end_line": 7},
+    {"name": "kcore.bitmap.proof.unrelated_spec", "module": "KcoreProofs.Bitmap", "line": 9,
+     "end_line": 12},
+    {"name": "kcore.common.lemma", "module": "KcoreProofs.Common", "line": 4, "end_line": 8},
+]
+MODULES = ["KcoreProofs", "KcoreProofs.Bitmap", "KcoreProofs.Common"]
+CLOSURE = {"kcore.bitmap.proof.reserve_refines", "kcore.common.lemma"}
 
-/-- doc -/
-theorem reserve_refines (b : Nat) :
-    b = b := by
-  omega
-"""
+
+def classify(code: int, output: str) -> tuple[str, str]:
+    return mt.classify(code, output, CLOSURE, DECLS, MODULES)
 
 
 class MutantsApplyToTheSource(unittest.TestCase):
@@ -70,44 +79,134 @@ class MutantsApplyToTheSource(unittest.TestCase):
             mt.apply_mutation("c", m)
         self.assertEqual(mt.apply_mutation("c a c", m), "c b c")
 
-    def test_every_n3_function_has_a_mutant(self) -> None:
-        """N3 without a mutant would be a theorem nobody tried to break."""
+    def test_every_n3_function_has_a_quick_mutant(self) -> None:
+        """N3 without a mutant would be a theorem nobody tried to break. A change that raises N3
+        updates n3_baseline.json (coverage.py --check fails otherwise), so it must add mutants."""
         n3 = json.loads((HERE / "n3_baseline.json").read_text(encoding="utf-8"))["n3"]
-        have = {f"{m.module}::{m.function}" for m in mt.MUTANTS}
-        self.assertEqual(sorted(set(n3) - have), [], "add a mutant for each of these N3 functions")
+        self.assertEqual(mt.uncovered(n3), [], "add a quick mutant for each of these N3 functions")
+
+    def test_uncovered_names_the_functions_without_a_quick_mutant(self) -> None:
+        self.assertEqual(mt.uncovered(["bitmap::Bitmap::reserve", "linux::Pipe::len"]),
+                         ["linux::Pipe::len"])
+        slow_only = [mt.Mutant("x", "len", "a", "b", "", quick=False, module="linux", type="Pipe")]
+        self.assertEqual(mt.uncovered(["linux::Pipe::len"], slow_only), ["linux::Pipe::len"])
+
+    def test_keys_name_the_impl_type(self) -> None:
+        self.assertEqual(mt.Mutant("x", "reserve", "a", "b", "").key, "bitmap::Bitmap::reserve")
+        self.assertEqual(mt.Mutant("x", "err_ret", "a", "b", "", module="linux", type=None).key,
+                         "linux::err_ret")
 
     def test_the_quick_subset_has_one_mutant_per_function(self) -> None:
-        quick = [m.function for m in mt.MUTANTS if m.quick]
-        self.assertEqual(sorted(quick), sorted({m.function for m in mt.MUTANTS}))
+        quick = [m.key for m in mt.MUTANTS if m.quick]
+        self.assertEqual(sorted(quick), sorted({m.key for m in mt.MUTANTS}))
 
-    def test_every_module_has_a_proof_file(self) -> None:
-        for m in mt.MUTANTS:
-            self.assertTrue((ROOT / "specs/aeneas" / m.proof_file).is_file(), m.proof_file)
+    def test_selection_by_function(self) -> None:
+        self.assertEqual({m.function for m in mt.select(None, False, "reserve,alloc")},
+                         {"reserve", "alloc"})
+        self.assertEqual([m.name for m in mt.select(None, True, "bitmap::Bitmap::release")],
+                         ["release-counts-twice"])
+        with self.assertRaises(SystemExit):
+            mt.select(None, False, "no_such_function")
 
 
 class Classification(unittest.TestCase):
-    def test_error_in_the_proof_file_kills(self) -> None:
-        status, detail = mt.classify(1, FAILED, "KcoreProofs/Bitmap.lean", PROOFS)
+    def test_error_in_the_refinement_theorem_kills(self) -> None:
+        status, detail = classify(1, FAILED)
         self.assertEqual(status, "killed")
         self.assertIn("reserve_refines", detail)
 
+    def test_error_in_a_lemma_that_the_theorem_uses_kills(self) -> None:
+        """Lean keeps going after an error: the theorem that uses a broken lemma still builds,
+        so the error is only seen in the lemma."""
+        out = FAILED.replace("KcoreProofs/Bitmap.lean:6:12", "./KcoreProofs/Common.lean:5:2")
+        status, detail = classify(1, out)
+        self.assertEqual(status, "killed")
+        self.assertIn("kcore.common.lemma", detail)
+
+    def test_error_only_in_a_declaration_outside_the_closure_survives(self) -> None:
+        """A panic-freedom lemma that breaks says nothing about the refinement theorem."""
+        out = FAILED.replace("KcoreProofs/Bitmap.lean:6:12", "KcoreProofs/Bitmap.lean:10:4")
+        status, detail = classify(1, out)
+        self.assertEqual(status, "survived")
+        self.assertIn("unrelated_spec", detail)
+
     def test_a_passing_build_survives(self) -> None:
-        self.assertEqual(mt.classify(0, "Build completed successfully", "KcoreProofs/Bitmap.lean", PROOFS)[0],
-                         "survived")
+        self.assertEqual(classify(0, "Build completed successfully")[0], "survived")
 
     def test_error_elsewhere_or_without_lean_error_is_invalid(self) -> None:
         elsewhere = FAILED.replace("KcoreProofs/Bitmap.lean:6:12", "Kcore.lean:40:2")
-        self.assertEqual(mt.classify(1, elsewhere, "KcoreProofs/Bitmap.lean", PROOFS)[0], "invalid")
-        self.assertEqual(mt.classify(1, "lake: command not found", "KcoreProofs/Bitmap.lean", PROOFS)[0],
-                         "invalid")
-        self.assertEqual(mt.classify(124, "timeout after 5s", "KcoreProofs/Bitmap.lean", PROOFS)[0], "invalid")
+        self.assertEqual(classify(1, elsewhere)[0], "invalid")
+        self.assertEqual(classify(1, "lake: command not found")[0], "invalid")
+        self.assertEqual(classify(124, "timeout after 5s")[0], "invalid")
+
+    def test_module_of_a_file(self) -> None:
+        self.assertEqual(mt.module_of_file("KcoreProofs/Bitmap.lean", MODULES), "KcoreProofs.Bitmap")
+        self.assertEqual(mt.module_of_file("././KcoreProofs.lean", MODULES), "KcoreProofs")
+        self.assertIsNone(mt.module_of_file("Kcore.lean", MODULES))
+        self.assertIsNone(mt.module_of_file("XKcoreProofs.lean", MODULES))
 
     def test_enclosing_declaration(self) -> None:
-        self.assertEqual(mt.enclosing_decl(PROOFS, 6), "reserve_refines")
-        self.assertEqual(mt.enclosing_decl(PROOFS, 1), "helper")
-        self.assertEqual(mt.enclosing_decl("", 3), "?")
-        # a line of the doc comment of a theorem belongs to that theorem, not to the one before
-        self.assertEqual(mt.enclosing_decl("theorem a : True := trivial\n\n/-- doc\nmore -/\ntheorem b : True := trivial\n", 3), "b")
+        self.assertEqual(mt.enclosing_decl(DECLS, "KcoreProofs.Bitmap", 6),
+                         "kcore.bitmap.proof.reserve_refines")
+        self.assertEqual(mt.enclosing_decl(DECLS, "KcoreProofs.Bitmap", 1), "kcore.bitmap.proof.helper")
+        self.assertIsNone(mt.enclosing_decl(DECLS, "KcoreProofs.Bitmap", 8))
+
+
+class RelevantChange(unittest.TestCase):
+    """Which pull requests run the quick mutation test (CI)."""
+
+    def repo(self, d: str) -> Path:
+        root = Path(d)
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        (root / "scripts/aeneas").mkdir(parents=True)
+        (root / "scripts/aeneas/n3_baseline.json").write_text('{"n3": ["bitmap::Bitmap::new"]}\n')
+        (root / "specs/aeneas/KcoreProofs").mkdir(parents=True)
+        (root / "specs/aeneas/KcoreProofs/Bitmap.lean").write_text("theorem new_refines : True := trivial\n")
+        (root / "specs/aeneas/KcoreProofs/Udp.lean").write_text("theorem parse_spec : True := trivial\n")
+        (root / "crates/kcore/src").mkdir(parents=True)
+        (root / "crates/kcore/src/bitmap.rs").write_text("fn new() {}\n")
+        (root / "crates/kcore/src/udp.rs").write_text("fn parse() {}\n")
+        (root / "README.md").write_text("x\n")
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        subprocess.run([*git, "commit", "-qm", "base"], cwd=root, check=True)
+        subprocess.run(["git", "tag", "base"], cwd=root, check=True)
+        self.git = git
+        return root
+
+    def change(self, root: Path, path: str, text: str) -> list[str]:
+        subprocess.run(["git", "checkout", "-q", "base"], cwd=root, check=True)
+        subprocess.run(["git", "checkout", "-qB", f"pr{abs(hash(path + text))}"], cwd=root, check=True)
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+        subprocess.run(["git", "add", path], cwd=root, check=True)
+        subprocess.run([*self.git, "commit", "-qm", "pr"], cwd=root, check=True)
+        return mt.relevant_change(root, "base")
+
+    def test_which_changes_need_the_mutation_test(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = self.repo(d)
+            self.assertEqual(self.change(root, "README.md", "y\n"), [])
+            self.assertEqual(self.change(root, "crates/kcore/src/udp.rs", "fn parse() { }\n"), [])
+            self.assertEqual(self.change(root, "specs/aeneas/KcoreProofs/Udp.lean",
+                                         "theorem parse_spec : 1 = 1 := rfl\n"), [])
+            self.assertTrue(self.change(root, "scripts/aeneas/n3_baseline.json", '{"n3": []}\n'))
+            self.assertTrue(self.change(root, "crates/kcore/src/bitmap.rs", "fn new() { }\n"))
+            # the relation or a lemma of a file that holds a refinement theorem
+            self.assertTrue(self.change(root, "specs/aeneas/KcoreProofs/Bitmap.lean",
+                                        "theorem new_refines : 1 = 1 := rfl\n"))
+            # a new refinement theorem in another file
+            self.assertTrue(self.change(root, "specs/aeneas/KcoreProofs/Udp.lean",
+                                        "theorem parse_refines : True := trivial\n"))
+            self.assertTrue(self.change(root, "specs/aeneas/KcoreAudit.lean", "-- x\n"))
+
+    def test_cli_prints_the_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = self.repo(d)
+            self.change(root, "README.md", "y\n")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(mt.main(["--root", str(root), "--relevant-change", "base"]), 0)
+            self.assertEqual(out.getvalue().strip(), "run=false")
 
 
 class Scratch(unittest.TestCase):

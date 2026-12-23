@@ -10,12 +10,13 @@ fonction du noyau n'est reliée à un modèle par une preuve.
 
 Niveaux : N0 rien ; N2 traduit par Aeneas et nommé par un théorème (propriété de la
 fonction Rust elle-même) ; N3 théorème de **raffinement** reliant la fonction Rust
-traduite à un modèle Lean : un théorème `<fn>_refines` (en colonne 0) dans un fichier
-dont le premier espace de noms est `kcore.<module>...` ; il ne compte que pour la
-fonction `<fn>` de `<module>.rs`. Un tel nom n'est donné qu'à un énoncé de simulation
-(relation entre l'état Rust et l'état du modèle, même pas, même résultat). Depuis l'étape 3
-de l'industrialisation (section 4 ter), le script ne se fie plus au nom : il lit l'énoncé et
-refuse un théorème qui n'a pas la forme d'une simulation.
+traduite à un modèle Lean : un théorème `<fn>_refines` d'un module de preuve que Lake
+construit, sur la fonction traduite `kcore.<module>.….<fn>` ; il ne compte que pour la
+`fn <fn>` de `<module>.rs` (dans `impl … <Type>` quand le nom Lean porte le type). Un tel
+nom n'est donné qu'à un énoncé de simulation (relation entre l'état Rust et l'état du
+modèle, même pas, même résultat). Depuis l'étape 3 de l'industrialisation (section 4 ter),
+ce n'est plus le script qui lit l'énoncé dans le texte : Lean vérifie l'énoncé élaboré
+(`KcoreAudit.lean`), et le script compte ce que Lean accepte.
 
 | Ensemble | Fonctions | N2 ou mieux | N3 |
 |---|---|---|---|
@@ -28,10 +29,9 @@ fraction et arrondit le pourcentage à la baisse (il affiche « 6/194 (3.0%, rou
 pourcentages de ce document sont aussi arrondis à la baisse.
 
 Limites de la mesure : unité = fonction (ni lignes, ni risque) ; N2 se reconnaît au
-nom seul (peut surévaluer N2) ; N3 se reconnaît au couple (module, nom) : avec le nom
-seul, `new_refines` aurait aussi compté pour les trois `fn new` de `linux.rs`, soit
-8 fonctions N3 au lieu de 5 (mesuré avec l'ancien script) ; dans un même module la
-correspondance reste par nom (exacte pour `bitmap.rs`, qui n'a qu'un type) ; la liste
+nom seul (peut surévaluer N2) ; N3 se reconnaît au triplet (module, type de l'`impl`,
+nom) : avec le nom seul, `new_refines` aurait aussi compté pour les trois `fn new` de
+`linux.rs`, soit 8 fonctions N3 au lieu de 5 (mesuré avec l'ancien script) ; la liste
 « critique » est un choix humain, à valider ; les 750 fonctions du crate noyau
 (assembleur, `unsafe`, matériel) sont hors de portée d'Aeneas aujourd'hui et comptent
 dans le dénominateur « noyau entier ».
@@ -109,7 +109,8 @@ bornes, ni panique) et ce résultat vérifie l'énoncé.
 
 Vingt-cinq théorèmes en tout (avec les lemmes sur les masques de bits, prouvés bit à
 bit, sans `bv_decide`), axiomes standard seulement (`AXIOMS.txt`, 88 théorèmes à ce
-stade, 111 avec le gabarit de la section 4 bis), `lake build --wfail` vert,
+stade, 111 avec le gabarit de la section 4 bis, 140 depuis l'étape 3 qui compte aussi
+`KcoreInt8Proofs` et les certificats de la relation), `lake build --wfail` vert,
 traduction sans `axiom`.
 
 Choix faits, à connaître :
@@ -267,22 +268,32 @@ les preuves réexprimées.
 
 `make verify` (`scripts/verify.sh`) lance tout ce qui se vérifie par machine, du moins cher au
 plus cher, et s'arrête au premier échec : tests des outils de contrôle, dette de preuve,
-couverture (`coverage.py --strict --check`), `lake build --wfail` de `specs/lean4`, les deux
-`translate_*.sh --check`, `lake build --wfail` de `specs/aeneas`, `check_axioms.sh --check`. C'est
-l'étape que la CI et les agents appellent ; 48 s à chaud sur la machine de ce lot.
+`lake build --wfail` de `specs/lean4`, les deux `translate_*.sh --check`, `lake build --wfail` de
+`specs/aeneas`, les cas d'essai du vérificateur N3, l'audit, `check_axioms.sh --check`, la
+couverture (`coverage.py --strict --check`). C'est l'étape que la CI et les agents appellent ;
+59 s à chaud sur la machine de ce lot.
 
-**Ce qui compte pour N3.** Un théorème `<fn>_refines` crédite la fonction `<fn>` seulement si son
-énoncé, lu dans le texte, est de la forme `f args ⦃ r => post ⦄` (ou `Initial`, `Observes`,
-`Refines` de `Refinement.lean`) avec `f` la fonction traduite de `Kcore.lean`, une relation `R` non
-triviale (définie par une `structure` ou un `def` de valeur `Prop` qui mentionne ses deux
-paramètres), une hypothèse `R b m` sur l'état passé à `f` (méthode) ou `R` appliquée au résultat
-(constructeur), une postcondition qui mentionne le résultat, l'état modèle et, quand la fonction rend
-le nouvel état, l'état final avec `R` appliquée à `r.2`, ni `True` ni `x = x`, et ni `sorry`, `admit`,
-`native_decide` ni `bv_decide`. Les 6 théorèmes de `bitmap.rs` passent ; la liste des fonctions N3
-est figée dans `scripts/aeneas/n3_baseline.json`. Le contrôle est textuel : nécessaire, pas suffisant.
+**Ce qui compte pour N3.** Le verdict vient de Lean : `scripts/aeneas/audit.py` importe chaque
+module que Lake construit (les `lean_lib` de `lakefile.lean`) et `KcoreAudit.lean` examine
+l'énoncé élaboré de chaque théorème `<fn>_refines`. Il est crédité si sa preuve n'utilise que les
+trois axiomes standard ; si tout l'énoncé est `f args ⦃ r => post ⦄` (ou `Initial`, `Observes`,
+`Refines` de `Refinement.lean`) avec `f` la fonction traduite `kcore.<module>.….<fn>`, pas une
+boucle d'Aeneas, avec un état ; si la relation `R` a ses deux certificats, `Functional` (un état
+concret représente au plus un état modèle) et `Distinguishes` (deux états concrets représentent
+deux états modèles différents) — ici `R_functional` et `R_distinguishes` ; si une méthode a
+l'hypothèse `R ps self a` et que la postcondition mentionne `a`, contraint le résultat et relie
+le nouvel état par le même `R` (un constructeur relie son résultat par `R`) ; si l'étape du
+modèle utilise une définition de `RunuxSpec` ; et si rien n'est trivial (`simp`, `tauto` sans
+hypothèses ne prouvent pas la postcondition ni les relations de résultat ; `contradiction`,
+`simp_all`, `omega`, `decide` ne tirent pas `False` des hypothèses). Les 6 théorèmes de
+`bitmap.rs` passent ; 19 faux théorèmes de `specs/aeneas/tests/N3Fixtures.lean`, dont les cinq
+de la revue du 2026-12-23, sont refusés. La liste des fonctions N3 est figée dans
+`scripts/aeneas/n3_baseline.json`. Ces règles restent nécessaires, pas suffisantes.
 
 **Test de mutation** (`scripts/aeneas/mutation_test.py`, `make mutation`). Un changement de
-comportement de `bitmap.rs`, dans une copie, doit faire échouer une preuve. Mesuré le 2026-12-23,
+comportement de `bitmap.rs`, dans une copie, doit faire échouer le théorème de raffinement de la
+fonction : une erreur doit tomber dans une déclaration que ce théorème utilise (sa clôture,
+donnée par l'audit) ; une erreur ailleurs ne compte pas. Mesuré le 2026-12-23, avant cette règle,
 12 mutants sur 12 tués :
 
 | Mutant | Fonction | Changement | Preuve qui échoue |
@@ -300,13 +311,16 @@ comportement de `bitmap.rs`, dans une copie, doit faire échouer une preuve. Mes
 | `alloc-skips-a-word` | `alloc` | `w += 1` devient `w += 2` | `alloc_loop_spec` (boucle d'`alloc_refines`) |
 | `alloc-wrong-bit` | `alloc` | `63 - …` devient `62 - …` | `alloc_loop_spec` |
 
-Les mutations faites à la main en R1 sur des copies de la traduction (section 4 bis) sont ainsi
-reprises par un script qui retraduit depuis le Rust, sans rien écrire dans le source. Un test
-unitaire exige un mutant pour chaque fonction de
-`n3_baseline.json` : une fonction N3 de plus arrive avec le changement qui met son théorème à
-l'épreuve. Limite : seul `bitmap.rs` est muté, et un survivant n'est pas forcément un théorème trop
-faible (mutant équivalent possible). Hors de `make verify` (11 minutes) ; la CI le lance sur `main`
-et à la demande.
+Avec la règle de clôture, `--quick` (un mutant par fonction) : 6 sur 6 tués, chacun attribué au
+théorème de sa fonction (`alloc-skips-a-word` à `alloc_loop_spec`, de la clôture
+d'`alloc_refines`), 5 min 30 s. Les mutations faites à la main en R1 sur des copies de la
+traduction (section 4 bis) sont ainsi reprises par un script qui retraduit depuis le Rust, sans
+rien écrire dans le source. Toute fonction de `n3_baseline.json` doit avoir un mutant rapide
+(test unitaire, et l'exécution échoue sinon) : une fonction N3 de plus arrive avec le changement
+qui met son théorème à l'épreuve. Limite : seul `bitmap.rs` est muté, et un survivant n'est pas
+forcément un théorème trop faible (mutant équivalent possible). Hors de `make verify` ; la CI le
+lance en entier sur `main` et à la demande, et en `--quick` sur une demande de fusion qui touche
+N3 (base, fichier qui contient un `*_refines`, module Rust d'une fonction N3, outils de contrôle).
 
 ## 5. Ordre de travail proposé
 

@@ -1,10 +1,10 @@
 {
   "n3": [
-    "bitmap::alloc",
-    "bitmap::free_count",
-    "bitmap::is_used",
-    "bitmap::new",
-    "bitmap::release",
-    "bitmap::reserve"
+    "bitmap::Bitmap::alloc",
+    "bitmap::Bitmap::free_count",
+    "bitmap::Bitmap::is_used",
+    "bitmap::Bitmap::new",
+    "bitmap::Bitmap::release",
+    "bitmap::Bitmap::reserve"
   ]
 }

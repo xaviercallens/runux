@@ -2,31 +2,41 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Mutation test of the refinement proofs: a changed behaviour must break a proof.
 
-A refinement theorem that is too weak is accepted by Lean and by the statement
-checks of coverage.py. What it cannot do is notice a changed behaviour. So this
-script changes the behaviour, in a scratch copy, and requires the proofs to fail:
+A refinement theorem that is too weak is accepted by Lean and by the N3 check of
+KcoreAudit.lean. What it cannot do is notice a changed behaviour. So this script
+changes the behaviour, in a scratch copy, and requires the refinement proof to fail:
 
   1. copy the working tree (tracked files and untracked files that are not
      ignored) into a scratch directory; `.lake/packages` is shared by a link,
      the `.lake/build` directories are copied once;
-  2. control: `lake build --wfail` of the proofs in the scratch copy must pass;
+  2. control: build everything and run the audit (scripts/aeneas/audit.py) in
+     the scratch copy. It must pass; it gives the accepted `*_refines` theorems,
+     the declarations each one uses (its closure in the proof modules) and the
+     lines of every declaration;
   3. for each mutant in MUTANTS: apply one small change to a scratch copy of
-     crates/kcore/src/bitmap.rs, translate it again (translate_kcore.sh, in the
-     scratch copy), and build the proofs. The build must fail with an error in
-     the proof file (`KcoreProofs/Bitmap.lean`). A build that passes is a
-     SURVIVOR: the theorems do not constrain that behaviour (or the mutant is
-     equivalent to the original; the host tests tell which). A translation that
-     fails, or a build that fails elsewhere than in the proof file, is INVALID:
-     the mutant says nothing.
+     crates/kcore/src/<module>.rs, translate it again (translate_kcore.sh, in
+     the scratch copy), and build the modules that hold the refinement theorems
+     of the mutated function. The mutant is KILLED when an error lies in a
+     declaration that such a theorem uses (itself included): its proof no longer
+     holds. It SURVIVES when the build passes, or when the errors are all in
+     declarations that no refinement theorem of the function uses (they do not
+     constrain that behaviour; or the mutant is equivalent to the original, the
+     host tests tell which). A translation that fails, a build that fails
+     outside the proof modules, or a function with no accepted refinement
+     theorem make the mutant INVALID: it says nothing.
 
-The real source is never written: the script checks the hash of the mutated
-files before and after. Exit status 0 when every mutant is killed.
+Every function credited N3 needs a quick mutant (`--quick` runs one per
+function); a run fails when one has none, so a change that raises N3 also adds
+its mutants. The real source is never written: the script checks the hash of
+the mutated files before and after. Exit status 0 when every mutant is killed.
 
     AENEAS_DIR=<unpacked Aeneas release> python3 scripts/aeneas/mutation_test.py
     python3 scripts/aeneas/mutation_test.py --list
     python3 scripts/aeneas/mutation_test.py --dry-run          # mutants apply, no tool needed
     AENEAS_DIR=... python3 scripts/aeneas/mutation_test.py --only reserve-no-decrement
     AENEAS_DIR=... python3 scripts/aeneas/mutation_test.py --quick   # one mutant per function
+    AENEAS_DIR=... python3 scripts/aeneas/mutation_test.py --functions reserve,release
+    python3 scripts/aeneas/mutation_test.py --relevant-change origin/main   # run=true|false (CI)
 
 The scratch directory is `target/mutation` (ignored by git); it is kept between
 runs (`--scratch DIR` to move it). The log of each mutant is `logs/<mutant>.log`
@@ -49,8 +59,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LAKE_DIR = "specs/aeneas"
-# module of crates/kcore/src -> (its proof file under specs/aeneas, the Lake target that builds it)
-MODULES = {"bitmap": ("KcoreProofs/Bitmap.lean", "KcoreProofs.Bitmap")}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audit  # noqa: E402
+from coverage import lean_target  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -62,18 +73,16 @@ class Mutant:
     why: str       # the behaviour that changes
     quick: bool = False  # part of the one-per-function subset
     module: str = "bitmap"
+    type: str | None = "Bitmap"  # the type of the `impl` block, None for a free function
 
     @property
     def source(self) -> str:
         return f"crates/kcore/src/{self.module}.rs"
 
     @property
-    def proof_file(self) -> str:
-        return MODULES[self.module][0]
-
-    @property
-    def target(self) -> str:
-        return MODULES[self.module][1]
+    def key(self) -> str:
+        """The function as coverage.py and n3_baseline.json name it (`bitmap::Bitmap::reserve`)."""
+        return "::".join(x for x in (self.module, self.type, self.function) if x)
 
 
 MUTANTS = [
@@ -130,7 +139,6 @@ def apply_mutation(text: str, m: Mutant) -> str:
 
 
 ERROR = re.compile(r"^error: (\S+\.lean):(\d+):(\d+): ", re.M)
-DECL = re.compile(r"^(?:private\s+)?(?:theorem|lemma|def|structure)\s+([^\s:({\[]+)", re.M)
 
 
 def lean_errors(output: str) -> list[tuple[str, int]]:
@@ -138,32 +146,48 @@ def lean_errors(output: str) -> list[tuple[str, int]]:
     return [(m.group(1), int(m.group(2))) for m in ERROR.finditer(output)]
 
 
-def enclosing_decl(text: str, line: int) -> str:
-    """The name of the declaration that holds line `line` (1-based) of a Lean file.
-
-    A line inside a doc comment belongs to the declaration that follows it."""
-    lines = text.splitlines()
-    head = "\n".join(lines[:line])
-    depth = head.count("/-") - head.count("-/")
-    if depth > 0:  # inside a comment: the next declaration
-        found = DECL.search("\n".join(lines[line:]))
-        return found.group(1) if found else "?"
-    found = DECL.findall(head)
-    return found[-1] if found else "?"
+def module_of_file(path: str, modules: list[str]) -> str | None:
+    """The module among `modules` whose file is `path` (as lake prints it)."""
+    path = path.replace("\\", "/")
+    for mod in modules:
+        rel = mod.replace(".", "/") + ".lean"
+        if path == rel or path.endswith("/" + rel):
+            return mod
+    return None
 
 
-def classify(returncode: int, output: str, proof_file: str, proof_text: str) -> tuple[str, str]:
-    """('killed' | 'survived' | 'invalid', detail) for the build of one mutant."""
+def enclosing_decl(decls: list[dict], module: str, line: int) -> str | None:
+    """The declaration of `module` whose source holds line `line` (from the audit)."""
+    for d in decls:
+        if d["module"] == module and d["line"] <= line <= d["end_line"]:
+            return d["name"]
+    return None
+
+
+def classify(returncode: int, output: str, closure: set[str], decls: list[dict],
+             modules: list[str]) -> tuple[str, str]:
+    """('killed' | 'survived' | 'invalid', detail) for the build of one mutant.
+
+    `closure`: the declarations that the refinement theorems of the mutated function use
+    (themselves included); `decls`: the declarations of the proof modules `modules`, with lines."""
     if returncode == 0:
         return "survived", "the proofs still build"
     errors = lean_errors(output)
     if not errors:
         return "invalid", "the build failed without a Lean error (tool, timeout or environment)"
-    in_proofs = [(f, ln) for f, ln in errors if f.endswith(proof_file)]
+    located = [(module_of_file(f, modules), f, ln) for f, ln in errors]
+    in_proofs = [(m, ln) for m, _, ln in located if m is not None]
     if not in_proofs:
-        return "invalid", f"the build failed outside {proof_file}: " + ", ".join(sorted({f for f, _ in errors}))
-    names = sorted({enclosing_decl(proof_text, ln) for _, ln in in_proofs})
-    return "killed", f"proof fails in {', '.join(names)} (first error {proof_file}:{in_proofs[0][1]})"
+        return "invalid", "the build failed outside the proof modules: " + \
+            ", ".join(sorted({f for _, f, _ in located}))
+    names = [(enclosing_decl(decls, m, ln), m, ln) for m, ln in in_proofs]
+    hits = sorted({n for n, _, _ in names if n in closure})
+    if hits:
+        first = next((m, ln) for n, m, ln in names if n in closure)
+        return "killed", f"the proof of {', '.join(hits)} fails (first error {first[0]}:{first[1]})"
+    others = sorted({n or f"{m}:{ln}" for n, m, ln in names})
+    return "survived", "only declarations that no refinement theorem of the function uses fail: " + \
+        ", ".join(others)
 
 
 def sha256(path: Path) -> str:
@@ -223,17 +247,65 @@ def tool_env() -> dict[str, str]:
     return env
 
 
-def select(only: str | None, quick: bool) -> list[Mutant]:
+def select(only: str | None, quick: bool, functions: str | None = None) -> list[Mutant]:
     chosen = MUTANTS
     if only:
         names = [n for n in only.split(",") if n]
         unknown = sorted(set(names) - {m.name for m in MUTANTS})
         if unknown:
             raise SystemExit(f"unknown mutant: {', '.join(unknown)} (see --list)")
-        chosen = [m for m in MUTANTS if m.name in names]
+        chosen = [m for m in chosen if m.name in names]
+    if functions:
+        wanted = [f for f in functions.split(",") if f]
+        unknown = sorted(f for f in wanted if not any(f in (m.function, m.key) for m in MUTANTS))
+        if unknown:
+            raise SystemExit(f"no mutant of {', '.join(unknown)} (see --list)")
+        chosen = [m for m in chosen if m.function in wanted or m.key in wanted]
     if quick:
         chosen = [m for m in chosen if m.quick]
     return chosen
+
+
+def uncovered(n3: list[str], mutants: list[Mutant] = MUTANTS) -> list[str]:
+    """The N3 functions (`bitmap::Bitmap::reserve`) with no quick mutant."""
+    have = {m.key for m in mutants if m.quick}
+    return sorted(set(n3) - have)
+
+
+# Files whose change can change what the mutants say (beyond the proof files that hold a
+# `*_refines` theorem and the Rust modules with an N3 function, found from the baseline).
+RELEVANT = ("scripts/aeneas/n3_baseline.json", "scripts/aeneas/mutation_test.py",
+            "scripts/aeneas/audit.py", "scripts/aeneas/coverage.py",
+            "scripts/aeneas/translate_kcore.sh", "specs/aeneas/KcoreAudit.lean",
+            "specs/aeneas/lakefile.lean", "specs/aeneas/lake-manifest.json",
+            "specs/aeneas/KcoreProofs/Refinement.lean")
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
+
+
+def relevant_change(root: Path, ref: str) -> list[str]:
+    """Why the change from `ref` (merge base) to HEAD needs the mutation test; empty if it does not.
+
+    It does when it touches the baseline or the checking tools, a Rust module that has an N3
+    function, a proof file that holds a `*_refines` theorem (its relation may have changed),
+    or adds or removes a line that mentions `_refines`."""
+    changed = [p for p in git(root, "diff", "--name-only", f"{ref}...HEAD").splitlines() if p]
+    baseline = json.loads((root / "scripts/aeneas/n3_baseline.json").read_text(encoding="utf-8"))
+    n3_sources = {f"crates/kcore/src/{k.split('::')[0]}.rs" for k in baseline["n3"]}
+    why = []
+    for path in changed:
+        if path in RELEVANT or path in n3_sources:
+            why.append(path)
+        elif path.endswith(".lean") and path.startswith("specs/"):
+            now = root / path
+            if now.is_file() and "_refines" in now.read_text(encoding="utf-8", errors="replace"):
+                why.append(f"{path} (holds a *_refines theorem)")
+            elif any(line[:1] in "+-" and "_refines" in line
+                     for line in git(root, "diff", f"{ref}...HEAD", "--", path).splitlines()):
+                why.append(f"{path} (a line with _refines changed)")
+    return why
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -241,18 +313,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", type=Path, default=ROOT, help="repository root (for tests)")
     ap.add_argument("--scratch", type=Path, help="scratch directory (default: <root>/target/mutation)")
     ap.add_argument("--only", help="comma-separated mutant names")
+    ap.add_argument("--functions", help="comma-separated functions (`reserve` or `bitmap::Bitmap::reserve`)")
     ap.add_argument("--quick", action="store_true", help="one mutant per function")
     ap.add_argument("--list", action="store_true", help="list the mutants and exit")
     ap.add_argument("--dry-run", action="store_true",
                     help="check that every mutant applies to the source, without translating or building")
+    ap.add_argument("--relevant-change", metavar="REF",
+                    help="print run=true or run=false: does the change since REF need this test (CI)")
     ap.add_argument("--timeout", type=int, default=1800, help="seconds for one build (default 1800)")
     args = ap.parse_args(argv)
     root = args.root.resolve()
-    mutants = select(args.only, args.quick)
 
+    if args.relevant_change:
+        why = relevant_change(root, args.relevant_change)
+        for w in why:
+            print(f"mutation test needed: {w}", file=sys.stderr)
+        print(f"run={'true' if why else 'false'}")
+        return 0
+
+    mutants = select(args.only, args.quick, args.functions)
     if args.list:
         for m in mutants:
-            print(f"{m.name:28} {m.function:11} {m.why}")
+            print(f"{m.name:28} {m.key:28} {'quick ' if m.quick else '      '}{m.why}")
         return 0
 
     sources = {m.source: (root / m.source).read_text(encoding="utf-8") for m in mutants}
@@ -281,11 +363,6 @@ def main(argv: list[str] | None = None) -> int:
     prepare(root, scratch)
     work_kcore = scratch / LAKE_DIR / "Kcore.lean"
     pristine_kcore = (root / LAKE_DIR / "Kcore.lean").read_text(encoding="utf-8")
-    proofs = {m.module: (root / LAKE_DIR / m.proof_file).read_text(encoding="utf-8") for m in mutants}
-    targets = sorted({m.target for m in mutants})
-
-    def lake(target: list[str]) -> tuple[int, str]:
-        return run(["lake", "build", "--wfail", *target], scratch / LAKE_DIR, env, args.timeout)
 
     def restore() -> None:
         for s, text in sources.items():
@@ -296,29 +373,48 @@ def main(argv: list[str] | None = None) -> int:
           flush=True)
     restore()
     t0 = time.monotonic()
-    code, out = lake(targets)
-    print(f"control   unmutated proofs build: {'ok' if code == 0 else 'FAILED'} "
-          f"({time.monotonic() - t0:.0f}s)", flush=True)
-    if code != 0:
-        print(out[-4000:], file=sys.stderr)
-        print("mutation_test: the proofs do not build without a mutation; nothing to conclude",
-              file=sys.stderr)
+    try:
+        control = audit.run_audit(scratch, build=True)
+    except audit.AuditError as e:
+        print(str(e)[-4000:], file=sys.stderr)
+        print("mutation_test: the proofs do not build (or the audit fails) without a mutation; "
+              "nothing to conclude", file=sys.stderr)
         return 2
+    accepted = [r for r in control["refines"] if r["ok"]]
+    print(f"control   unmutated proofs build, audit passes: {len(accepted)} refinement theorems "
+          f"accepted ({time.monotonic() - t0:.0f}s)", flush=True)
+    n3 = sorted({"::".join(x for x in lean_target(r["function"]) if x) for r in accepted})
+    missing = uncovered(n3)
+    if missing:
+        print(f"mutation_test: no quick mutant for the N3 function(s) {', '.join(missing)}: "
+              f"add one to MUTANTS", file=sys.stderr)
 
     results = []
     for m in mutants:
         t0 = time.monotonic()
-        (scratch / m.source).write_text(apply_mutation(sources[m.source], m), encoding="utf-8")
-        code, out = run(["scripts/aeneas/translate_kcore.sh"], scratch, env, args.timeout)
-        if code != 0:
-            status, detail = "invalid", "the mutant does not translate: " + out.strip().splitlines()[-1][:200]
+        theorems = [r for r in accepted
+                    if "::".join(x for x in lean_target(r["function"]) if x) == m.key]
+        out = ""
+        if not theorems:
+            status, detail = "invalid", f"no accepted *_refines theorem for {m.key}"
         else:
-            code, out = lake([m.target])
-            status, detail = classify(code, out, m.proof_file, proofs[m.module])
+            (scratch / m.source).write_text(apply_mutation(sources[m.source], m), encoding="utf-8")
+            code, out = run(["scripts/aeneas/translate_kcore.sh"], scratch, env, args.timeout)
+            if code != 0:
+                status, detail = "invalid", "the mutant does not translate: " + \
+                    (out.strip().splitlines() or [""])[-1][:200]
+            else:
+                targets = sorted({r["module"] for r in theorems})
+                code, out = run(["lake", "build", "--wfail", *targets], scratch / LAKE_DIR, env,
+                                args.timeout)
+                closure = {d for r in theorems for d in r["deps"]}
+                status, detail = classify(code, out, closure, control["decls"],
+                                          control["proof_modules"])
+            restore()
         secs = time.monotonic() - t0
         (scratch / "logs").mkdir(exist_ok=True)
         (scratch / "logs" / f"{m.name}.log").write_text(out, encoding="utf-8")
-        results.append({"mutant": m.name, "function": m.function, "status": status, "detail": detail,
+        results.append({"mutant": m.name, "function": m.key, "status": status, "detail": detail,
                         "seconds": round(secs)})
         print(f"{status:9} {m.name:28} {m.function:11} {detail} ({secs:.0f}s)", flush=True)
         if status == "survived":
@@ -336,7 +432,9 @@ def main(argv: list[str] | None = None) -> int:
         with open(summary, "a", encoding="utf-8") as f:
             f.write(f"### Mutation test: {killed}/{len(results)} killed\n\n| mutant | function | result |\n|---|---|---|\n")
             f.writelines(f"| {r['mutant']} | {r['function']} | {r['status']} |\n" for r in results)
-    return 0 if killed == len(results) else 1
+            if missing:
+                f.write(f"\nNo quick mutant for: {', '.join(missing)}\n")
+    return 0 if killed == len(results) and not missing else 1
 
 
 if __name__ == "__main__":

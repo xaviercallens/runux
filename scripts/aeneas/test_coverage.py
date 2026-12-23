@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Tests of scripts/aeneas/coverage.py: N3 is credited from the statement, not from the name.
+"""Tests of scripts/aeneas/coverage.py: what a verdict of the audit credits.
 
-The theorems below are text: nothing here runs Lean. The point is the verdict of
-the statement check on honest theorems (they count) and on fake ones (they must
-not), plus one run on the real repository.
+The N3 verdicts come from Lean (specs/aeneas/KcoreAudit.lean, tested on honest
+and fake theorems by test_audit.py). Nothing here runs Lean: the audit results
+below are written by hand. The point is which Rust function a credited theorem
+counts for (module, `impl` type, name), what N2 reads (only the files that
+`lake build` compiles), and the baseline and --strict checks.
 
     python3 scripts/aeneas/test_coverage.py
 """
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import json
 import sys
@@ -21,385 +22,227 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-_spec = importlib.util.spec_from_file_location("n3_coverage", HERE / "coverage.py")
-cov = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = cov  # dataclasses look the module up
-_spec.loader.exec_module(cov)
+sys.path.insert(0, str(HERE))
+import coverage as cov  # noqa: E402
 
-KCORE = """
-namespace kcore
-structure bitmap.Bitmap (WORDS : Std.Usize) where
-  words : Array Std.U64 WORDS
-  free : Std.Usize
+BITMAP_RS = """\
+pub struct Bitmap<const WORDS: usize> { words: [u64; WORDS], free: usize }
 
-def bitmap.Bitmap.new (WORDS : Std.Usize) : Result (bitmap.Bitmap WORDS) := do
-  ok { words := a, free := 0#usize }
+impl<const WORDS: usize> Default for Bitmap<WORDS> {
+    fn default() -> Self { Self::new() }
+}
 
-def bitmap.Bitmap.is_used
-  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) (i : Std.Usize) :
-  Result Bool
-  := do
-  ok true
+impl<const WORDS: usize> Bitmap<WORDS> {
+    /// A brace in a comment: {
+    pub const fn new() -> Self {
+        Self { words: [u64::MAX; WORDS], free: 0 }
+    }
+    pub fn reserve(&mut self, i: usize) -> bool {
+        let s = "}{ not code";
+        let c = '}';
+        if i > 0 { return false; }
+        /* } */
+        true
+    }
+}
 
-def bitmap.Bitmap.reserve
-  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) (i : Std.Usize) :
-  Result (Bool × (bitmap.Bitmap WORDS))
-  := do
-  ok (false, self)
+pub fn helper() -> u32 { 1 }
 
-def bitmap.Bitmap.clear
-  {WORDS : Std.Usize} (self : bitmap.Bitmap WORDS) : Result (bitmap.Bitmap WORDS)
-  := do
-  ok self
-
-def linux.err_ret (e : Std.U64) : Result Std.U64 := do
-  ok e
-end kcore
+#[cfg(test)]
+mod tests {
+    fn not_counted() {}
+}
+"""
+LINUX_RS = """\
+pub fn err_ret(e: u64) -> u64 { e }
+impl FdTable {
+    pub fn len(&self) -> usize { 0 }
+}
+impl Pipe {
+    pub fn len(&self) -> usize { self.len }
+}
+impl Default for Pipe {
+    fn default() -> Self { Pipe { len: 0 } }
+}
+"""
+TRANSLATE = """\
+items=(
+  kcore::bitmap::Bitmap::new
+  kcore::bitmap::Bitmap::reserve
+  kcore::linux::err_ret
+  kcore::linux::Pipe::len
+  kcore::linux::Pipe::default
+)
+"""
+LAKEFILE = """\
+lean_lib «Kcore» {}
+lean_lib «KcoreProofs» {
+  globs := #[.andSubmodules `KcoreProofs]
+}
+lean_lib «KcoreAudit» {}
 """
 
-GOOD_R = """
-/-- The relation. -/
-structure R {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) : Prop where
-  len : m.length = 64 * W.val
-  free : b.free.val = Frames.freeCount m
-"""
-
-RESERVE = """
-theorem reserve_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m)
-    (i : Usize) :
-    kcore.bitmap.Bitmap.reserve b i ⦃ r =>
-      match Frames.reserve m i.val with
-      | some m' => r.1 = true ∧ R r.2 m'
-      | none => r.1 = false ∧ r.2 = b ⦄ := by
-  simp
-"""
-
-
-def verdicts(theorems: str, relation: str = GOOD_R, namespace: str = "kcore.bitmap.proof",
-             kcore: str = KCORE) -> list:
-    """The verdicts for the `*_refines` theorems of a proof file made of `relation` and `theorems`."""
-    text = f"import Kcore\nnamespace {namespace}\n{relation}\n{theorems}\nend {namespace}\n"
-    kdefs = cov.parse_kcore(kcore)
-    return cov.verdicts_of("Proofs.lean", text, kdefs, cov.parse_relations([text]))
-
-
-def reason(theorems: str, **kw) -> str:
-    """The reason the only `*_refines` theorem of `theorems` is refused ('' if accepted)."""
-    out = verdicts(theorems, **kw)
-    assert len(out) == 1, out
-    return out[0].reason
-
-
-class AcceptedShapes(unittest.TestCase):
-    """Honest statements of each kind of function count."""
-
-    def test_method_that_returns_a_result_and_the_state(self) -> None:
-        self.assertEqual(reason(RESERVE), "")
-
-    def test_observer(self) -> None:
-        self.assertEqual(reason("""
-theorem is_used_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m)
-    (i : Usize) :
-    kcore.bitmap.Bitmap.is_used b i ⦃ r => r = Frames.isUsed m i.val ⦄ := by
-  simp
-"""), "")
-
-    def test_constructor(self) -> None:
-        self.assertEqual(reason("""
-theorem new_refines (W : Usize) :
-    kcore.bitmap.Bitmap.new W ⦃ b => R b (Frames.init (64 * W.val)) ⦄ := by
-  simp
-"""), "")
-
-    def test_method_that_returns_only_the_state(self) -> None:
-        self.assertEqual(reason("""
-theorem clear_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m) :
-    kcore.bitmap.Bitmap.clear b ⦃ r => R r (Frames.clear m) ⦄ := by
-  simp
-"""), "")
-
-    def test_tuple_pattern(self) -> None:
-        self.assertEqual(reason("""
-theorem reserve_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m)
-    (i : Usize) :
-    kcore.bitmap.Bitmap.reserve b i ⦃ ⟨ok, b'⟩ =>
-      ok = true ∧ ∃ m', Frames.reserve m i.val = some m' ∧ R b' m' ⦄ := by
-  simp
-"""), "")
-
-    def test_generic_statements(self) -> None:
-        for name, stmt in {
-            "reserve": "∀ i : Usize, Refines (@R W) (fun u _ => u = true) (· = false) "
-                       "(kcore.bitmap.Bitmap.reserve · i) (fun m => accepts (Frames.reserve m i.val))",
-            "is_used": "∀ i : Usize, Observes (@R W) (· = ·) (kcore.bitmap.Bitmap.is_used · i) "
-                       "(Frames.isUsed · i.val)",
-            "new": "Initial (@R W) (kcore.bitmap.Bitmap.new W) (Frames.init (64 * W.val))",
-        }.items():
-            with self.subTest(name=name):
-                self.assertEqual(reason(f"theorem {name}_refines {{W : Usize}} :\n    {stmt} := by\n  simp"), "")
-
-    def test_relation_as_a_def(self) -> None:
-        rel = "def R {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) : Prop :=\n  b.free.val = Frames.freeCount m ∧ m.length = 64 * W.val\n"
-        self.assertEqual(reason(RESERVE, relation=rel), "")
-
-    def test_qualified_names_and_comments_in_the_statement(self) -> None:
-        text = RESERVE.replace("(i : Usize) :", "(i : Usize) : -- the call\n").replace(
-            "R r.2 m'", "kcore.bitmap.proof.R r.2 m'")
-        self.assertEqual(reason(text), "")
-
-
-class RefusedShapes(unittest.TestCase):
-    """A theorem named `*_refines` that does not say refinement does not count."""
-
-    def refused(self, theorems: str, needle: str, **kw) -> None:
-        got = reason(theorems, **kw)
-        self.assertNotEqual(got, "", "a fake theorem was credited")
-        self.assertIn(needle, got)
-
-    def test_true_postcondition(self) -> None:
-        self.refused("""
-theorem reserve_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m)
-    (i : Usize) : kcore.bitmap.Bitmap.reserve b i ⦃ r => True ⦄ := by
-  simp
-""", "True")
-
-    def test_postcondition_is_a_tautology(self) -> None:
-        self.refused(RESERVE.replace("r.1 = true ∧ R r.2 m'", "r.1 = r.1 ∧ R r.2 m'"), "r.1 = r.1")
-
-    def test_statement_is_not_the_specification_form(self) -> None:
-        self.refused("""
-theorem reserve_refines (b : kcore.bitmap.Bitmap W) (i : Usize) :
-    kcore.bitmap.Bitmap.reserve b i = ok (true, b) := by
-  simp
-""", "neither")
-
-    def test_trivial_statement_with_no_function(self) -> None:
-        self.refused("theorem reserve_refines : True := trivial\n", "neither")
-
-    def test_statement_about_another_function(self) -> None:
-        self.refused(RESERVE.replace("Bitmap.reserve b i", "Bitmap.is_used b i"), "is not about")
-
-    def test_function_that_kcore_does_not_define(self) -> None:
-        self.refused(RESERVE.replace("Bitmap.reserve b i", "Bitmap.reserve_fast b i").replace(
-            "theorem reserve_refines", "theorem reserve_fast_refines"), "not a translated function")
-
-    def test_function_of_another_module(self) -> None:
-        text = RESERVE.replace("kcore.bitmap.Bitmap.reserve", "kcore.linux.err_ret")
-        self.refused(text, "is not about")
-        self.refused(RESERVE, "is not about", namespace="kcore.linux.proof")
-
-    def test_namespace_is_not_a_kcore_module(self) -> None:
-        self.refused(RESERVE, "namespace", namespace="Other.proof")
-
-    def test_no_hypothesis_on_a_relation(self) -> None:
-        self.refused(RESERVE.replace(" (hR : R b m)", ""), "no hypothesis")
-
-    def test_hypothesis_is_about_another_state(self) -> None:
-        self.refused(RESERVE.replace("(hR : R b m)", "(c : kcore.bitmap.Bitmap W) (hR : R c m)"),
-                     "no hypothesis")
-
-    def test_relation_is_not_declared(self) -> None:
-        self.refused(RESERVE.replace("(hR : R b m)", "(hR : S b m)").replace("R r.2", "S r.2"), "no hypothesis")
-
-    def test_relation_is_true(self) -> None:
-        rel = "def R {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) : Prop := True\n"
-        self.refused(RESERVE, "trivial", relation=rel)
-
-    def test_relation_ignores_the_model(self) -> None:
-        rel = ("structure R {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) : Prop where\n"
-               "  free : b.free.val ≤ Usize.max\n")
-        self.refused(RESERVE, "does not mention `m`", relation=rel)
-
-    def test_relation_ignores_the_state(self) -> None:
-        rel = ("structure R {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) : Prop where\n"
-               "  len : m.length = 64 * W.val\n")
-        self.refused(RESERVE, "does not mention `b`", relation=rel)
-
-    def test_relation_with_one_parameter(self) -> None:
-        rel = "def R (m : Frames.Map) : Prop := m.length = 3\n"
-        self.refused(RESERVE, "fewer than two", relation=rel)
-
-    def test_result_not_mentioned(self) -> None:
-        self.refused(RESERVE.replace("r.1 = true ∧ ", "").replace("r.1 = false ∧ ", ""), "result")
-
-    def test_post_state_not_mentioned(self) -> None:
-        self.refused("""
-theorem reserve_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m)
-    (i : Usize) :
-    kcore.bitmap.Bitmap.reserve b i ⦃ r =>
-      match Frames.reserve m i.val with
-      | some _ => r.1 = true
-      | none => r.1 = false ⦄ := by
-  simp
-""", "post-state")
-
-    def test_relation_not_applied_to_the_post_state(self) -> None:
-        self.refused(RESERVE.replace("R r.2 m'", "R b m'"), "post-state")
-
-    def test_model_state_not_mentioned(self) -> None:
-        self.refused("""
-theorem reserve_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m)
-    (i : Usize) :
-    kcore.bitmap.Bitmap.reserve b i ⦃ r => r.1 = true ∨ r.1 = false ∧ r.2 = b ⦄ := by
-  simp
-""", "model state")
-
-    def test_observer_not_tied_to_the_model(self) -> None:
-        self.refused("""
-theorem is_used_refines {W : Usize} (b : kcore.bitmap.Bitmap W) (m : Frames.Map) (hR : R b m)
-    (i : Usize) :
-    kcore.bitmap.Bitmap.is_used b i ⦃ r => r = true ∨ r = false ⦄ := by
-  simp
-""", "model state")
-
-    def test_constructor_without_the_relation(self) -> None:
-        self.refused("""
-theorem new_refines (W : Usize) :
-    kcore.bitmap.Bitmap.new W ⦃ b => b.free.val = 0 ⦄ := by
-  simp
-""", "relation")
-
-    def test_function_without_state(self) -> None:
-        self.refused("""
-theorem err_ret_refines (e : Std.U64) (m : Frames.Map) :
-    kcore.linux.err_ret e ⦃ r => r.val = e.val ⦄ := by
-  simp
-""", "no state", namespace="kcore.linux.proof")
-
-    def test_generic_statement_with_a_trivial_result_relation(self) -> None:
-        self.refused("""
-theorem reserve_refines {W : Usize} :
-    ∀ i : Usize, Refines (@R W) (fun _ _ => True) (· = false)
-      (kcore.bitmap.Bitmap.reserve · i) (fun m => accepts (Frames.reserve m i.val)) := by
-  simp
-""", "trivial")
-
-    def test_generic_statement_on_an_undeclared_relation(self) -> None:
-        self.refused("""
-theorem new_refines {W : Usize} :
-    Initial (@S W) (kcore.bitmap.Bitmap.new W) (Frames.init (64 * W.val)) := by
-  simp
-""", "not a relation")
-
-    def test_generic_statement_on_another_function(self) -> None:
-        self.refused("""
-theorem new_refines {W : Usize} :
-    Initial (@R W) (kcore.bitmap.Bitmap.clear) (Frames.init (64 * W.val)) := by
-  simp
-""", "not about")
-
-    def test_proof_with_sorry_or_forbidden_tactics(self) -> None:
-        for word in ("sorry", "admit", "native_decide", "bv_decide"):
-            with self.subTest(word=word):
-                self.refused(RESERVE.replace("simp", word), word)
-
-    def test_statement_without_a_proof(self) -> None:
-        self.refused(RESERVE[:RESERVE.index(":= by")], "no proof")
-
-    def test_commented_out_theorem_is_not_seen(self) -> None:
-        self.assertEqual(verdicts(f"/-\n{RESERVE}\n-/\n"), [])
-        self.assertEqual(verdicts("-- " + RESERVE.strip().replace("\n", "\n-- ") + "\n"), [])
-        self.assertEqual(verdicts(f"/-- doc\n{RESERVE}\n-/\n"), [])
-
-    def test_indented_or_private_theorem_is_not_seen(self) -> None:
-        self.assertEqual(verdicts("private " + RESERVE.strip() + "\n"), [])
-        self.assertEqual(verdicts(RESERVE.replace("theorem", "  theorem", 1)), [])
-        self.assertEqual(verdicts(RESERVE.replace("reserve_refines", "reserve_spec")), [])
-
-
-class Reports(unittest.TestCase):
-    """The report credits N3 only for accepted theorems; run on a small repository."""
-
-    def make_repo(self, root: Path, theorems: str) -> None:
-        files = {
-            "crates/kcore/src/bitmap.rs": "pub struct B;\nimpl B {\n pub fn reserve(&mut self) {}\n"
-                                          " pub fn is_used(&self) {}\n}\n",
-            "scripts/aeneas/translate_kcore.sh": "  kcore::bitmap::Bitmap::reserve\n  kcore::bitmap::Bitmap::is_used\n",
-            "specs/aeneas/Kcore.lean": KCORE,
-            "specs/aeneas/KcoreProofs/Bitmap.lean":
-                f"import Kcore\nnamespace kcore.bitmap.proof\n{GOOD_R}\n{theorems}\nend kcore.bitmap.proof\n",
-        }
-        for name, text in files.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-
-    def run_cov(self, theorems: str, *flags: str) -> tuple[int, str, str]:
-        with tempfile.TemporaryDirectory() as tmp:
-            self.make_repo(Path(tmp), theorems)
-            out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                status = cov.main(["--root", tmp, "--quiet", *flags])
-            return status, out.getvalue(), err.getvalue()
-
-    def test_honest_theorem_counts(self) -> None:
-        status, out, _ = self.run_cov(RESERVE, "--strict")
-        self.assertEqual(status, 0)
-        self.assertIn("N3: ['bitmap::reserve']", out)
-
-    def test_fake_theorem_is_named_but_does_not_count(self) -> None:
-        fake = """
-theorem reserve_refines (b : kcore.bitmap.Bitmap W) : kcore.bitmap.Bitmap.reserve b 0#usize ⦃ r => True ⦄ := by
-  simp
-"""
-        status, out, err = self.run_cov(fake)
-        self.assertEqual(status, 0)
-        self.assertIn("N3: []", out)
-        self.assertIn("rejected: kcore.bitmap.proof.reserve_refines", err)
-        status, _, _ = self.run_cov(fake, "--strict")
-        self.assertEqual(status, 1)
-
-    def test_baseline_must_match(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            self.make_repo(Path(tmp), RESERVE)
-            base = Path(tmp) / "base.json"
-
-            def run(*flags: str) -> int:
-                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    return cov.main(["--root", tmp, "--quiet", *flags])
-
-            self.assertEqual(run("--write-baseline", str(base)), 0)
-            self.assertEqual(json.loads(base.read_text()), {"n3": ["bitmap::reserve"]})
-            self.assertEqual(run("--check", str(base)), 0)
-            base.write_text(json.dumps({"n3": ["bitmap::reserve", "bitmap::is_used"]}))
-            self.assertEqual(run("--check", str(base)), 1, "an N3 function was lost")
-            base.write_text(json.dumps({"n3": []}))
-            self.assertEqual(run("--check", str(base)), 1, "an N3 function is not recorded")
-
-
-class RealRepository(unittest.TestCase):
-    def test_every_refines_theorem_of_the_repository_is_accepted(self) -> None:
-        found = cov.analyse(ROOT)
-        self.assertEqual([(v.theorem, v.reason) for v in found if not v.ok], [])
-        names = {v.function for v in found if v.module == "bitmap"}
-        self.assertTrue({"new", "is_used", "reserve", "release", "free_count", "alloc"} <= names)
-
-    def test_the_real_relation_is_usable(self) -> None:
-        text = (ROOT / "specs/aeneas/KcoreProofs/Bitmap.lean").read_text(encoding="utf-8")
-        self.assertEqual(cov.parse_relations([text]).get("R"), [])
-
-    def test_kinds_of_the_translated_bitmap_functions(self) -> None:
-        kdefs = cov.parse_kcore((ROOT / "specs/aeneas/Kcore.lean").read_text(encoding="utf-8"))
-        kinds = {n.rsplit(".", 1)[1]: kdefs[n].kind for n in kdefs if n.startswith("kcore.bitmap.Bitmap.")}
-        self.assertEqual(kinds["new"], "init")
-        self.assertEqual(kinds["is_used"], "obs")
-        self.assertEqual(kinds["free_count"], "obs")
-        self.assertEqual(kinds["reserve"], "mut")
-        self.assertTrue(kdefs["kcore.bitmap.Bitmap.alloc"].has_result)
-
-
-class TextHelpers(unittest.TestCase):
-    def test_atoms(self) -> None:
-        self.assertEqual(cov.atoms("r.2 (m.set i.val v) ⟨a, b⟩.1 m' ∧ x"),
-                         ["r.2", "(m.set i.val v)", "⟨a, b⟩.1", "m'"])
-
-    def test_unwrap_only_removes_wrapping_parentheses(self) -> None:
-        self.assertEqual(cov.unwrap("((f x))"), "f x")
-        self.assertEqual(cov.unwrap("(f x) (g y)"), "(f x) (g y)")
-
-    def test_colon_is_not_assignment(self) -> None:
-        self.assertEqual(cov.find_colon("(x : Nat) : T := 1"), 10)
-        self.assertEqual(cov.find_colon("x := 1"), -1)
+
+def verdict(theorem: str, function: str, reason: str = "") -> dict:
+    return {"kind": "refines", "theorem": theorem, "module": "KcoreProofs.Bitmap", "line": 1,
+            "function": function if not reason else "", "ok": not reason, "reason": reason,
+            "deps": [theorem] if not reason else []}
+
+
+def make_tree(root: Path) -> None:
+    files = {
+        "crates/kcore/src/bitmap.rs": BITMAP_RS,
+        "crates/kcore/src/linux.rs": LINUX_RS,
+        "scripts/aeneas/translate_kcore.sh": TRANSLATE,
+        "specs/aeneas/lakefile.lean": LAKEFILE,
+        "specs/aeneas/Kcore.lean": "",
+        "specs/aeneas/KcoreProofs.lean": "-- reserve new err_ret\n",
+        "specs/aeneas/KcoreProofs/Linux.lean": "-- len\n",
+        # not built: its mention of `default` must not give N2
+        "specs/aeneas/Notes/Draft.lean": "theorem default_refines : (1 : Nat) = 2 := rfl\n",
+        "specs/lean4/lakefile.lean": "lean_lib «RunuxSpec»\n",
+        "specs/lean4/RunuxSpec.lean": "",
+    }
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+
+
+class RustFunctions(unittest.TestCase):
+    def test_functions_and_their_impl_type(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bitmap.rs"
+            p.write_text(BITMAP_RS)
+            self.assertEqual(cov.functions(p), [("Bitmap", "default"), ("Bitmap", "new"),
+                                                ("Bitmap", "reserve"), (None, "helper")])
+
+    def test_impl_headers(self) -> None:
+        for header, want in [(" FdTable ", "FdTable"),
+                             ("<T: Copy, const N: usize> Files<T, N> ", "Files"),
+                             ("<const WORDS: usize> Default for Bitmap<WORDS> ", "Bitmap"),
+                             (" core::fmt::Debug for crate::linux::Pipe ", "Pipe"),
+                             ("<T> From<Vec<T>> for Queue<T> ", "Queue")]:
+            with self.subTest(header=header):
+                self.assertEqual(cov.impl_type(header), want)
+
+    def test_comments_and_literals_are_not_code(self) -> None:
+        text = cov.strip_rust('a // { fn x\nb /* } \n fn y */ c "}\\"{" d \'{\' e \'a f')
+        self.assertNotIn("{", text)
+        self.assertNotIn("}", text)
+        self.assertEqual(text.count("\n"), 2)
+        self.assertIn("'a f", text)  # a lifetime is not a character literal
+
+    def test_lean_names_to_rust_functions(self) -> None:
+        self.assertEqual(cov.lean_target("kcore.bitmap.Bitmap.reserve"), ("bitmap", "Bitmap", "reserve"))
+        self.assertEqual(cov.lean_target("kcore.linux.Pipe.impl.len"), ("linux", "Pipe", "len"))
+        self.assertEqual(cov.lean_target("kcore.elf.Segment.Insts.CoreDefaultDefault.default"),
+                         ("elf", "Segment", "default"))
+        self.assertEqual(cov.lean_target("kcore.linux.err_ret"), ("linux", None, "err_ret"))
+
+    def test_the_real_crate(self) -> None:
+        """The counting unit has not moved: 343 functions, 194 in the critical modules, and no
+        two functions of a module share a type and a name."""
+        fns = cov.rust_functions(ROOT)
+        self.assertEqual(len(fns), 343)
+        self.assertEqual(sum(f.module in cov.CRITICAL for f in fns), 194)
+        keys = [f.key for f in fns]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertIn("linux::Pipe::len", keys)
+        self.assertIn("bitmap::Bitmap::reserve", keys)
+
+
+class Credit(unittest.TestCase):
+    def report(self, refines: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            make_tree(root)
+            rows, verdicts, _ = cov.report(root, {"refines": refines})
+        return {f.key: lvl for f, lvl in rows}, {v.theorem: v.reason for v in verdicts}
+
+    def test_an_accepted_verdict_credits_its_function_only(self) -> None:
+        levels, reasons = self.report([verdict("p.reserve_refines", "kcore.bitmap.Bitmap.reserve"),
+                                       verdict("p.len_refines", "kcore.linux.Pipe.impl.len")])
+        self.assertEqual(reasons, {"p.reserve_refines": "", "p.len_refines": ""})
+        self.assertEqual(levels["bitmap::Bitmap::reserve"], "N3")
+        self.assertEqual(levels["bitmap::Bitmap::new"], "N2")
+        self.assertEqual(levels["linux::Pipe::len"], "N3")
+        self.assertEqual(levels["linux::FdTable::len"], "N2")  # same name, other type: not credited
+
+    def test_a_refused_verdict_credits_nothing(self) -> None:
+        levels, reasons = self.report([verdict("p.reserve_refines", "", "the postcondition holds")])
+        self.assertEqual(levels["bitmap::Bitmap::reserve"], "N2")
+        self.assertEqual(reasons["p.reserve_refines"], "the postcondition holds")
+
+    def test_no_rust_function_or_not_translated_is_refused(self) -> None:
+        levels, reasons = self.report([
+            verdict("p.alloc_refines", "kcore.bitmap.Bitmap.alloc"),
+            verdict("p.helper_refines", "kcore.bitmap.helper"),
+            verdict("p.len2_refines", "kcore.linux.Files.len")])
+        self.assertIn("no `fn alloc` in `impl … Bitmap`", reasons["p.alloc_refines"])
+        self.assertIn("not translated", reasons["p.helper_refines"])
+        self.assertIn("no `fn len` in `impl … Files`", reasons["p.len2_refines"])
+        self.assertNotIn("N3", levels.values())
+
+    def test_n2_reads_only_the_built_proof_files(self) -> None:
+        levels, _ = self.report([])
+        self.assertEqual(levels["linux::Pipe::len"], "N2")       # KcoreProofs/Linux.lean
+        self.assertEqual(levels["linux::err_ret"], "N2")         # KcoreProofs.lean
+        self.assertEqual(levels["linux::Pipe::default"], "N0")   # only Notes/Draft.lean names it
+        self.assertEqual(levels["bitmap::helper"], "N0")         # not translated
+
+
+class Cli(unittest.TestCase):
+    def run_main(self, refines: list[dict], *args: str) -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            make_tree(root)
+            (root / "audit.json").write_text(json.dumps({"refines": refines}))
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                code = cov.main(["--root", d, "--audit", str(root / "audit.json"), "--quiet", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_report_lines(self) -> None:
+        code, out, _ = self.run_main([verdict("p.reserve_refines", "kcore.bitmap.Bitmap.reserve")],
+                                     "--explain")
+        self.assertEqual(code, 0)
+        self.assertIn("N3: ['bitmap::Bitmap::reserve']", out)
+        self.assertIn("critical kcore functions: 8; N2 or better 62.5%; N3 (refinement) 1/8", out)
+        self.assertIn("ACCEPT p.reserve_refines (KcoreProofs.Bitmap:1) -> kcore.bitmap.Bitmap.reserve", out)
+
+    def test_strict_fails_on_a_refused_theorem(self) -> None:
+        refused = [verdict("p.reserve_refines", "", "vacuous")]
+        self.assertEqual(self.run_main(refused)[0], 0)
+        code, _, err = self.run_main(refused, "--strict")
+        self.assertEqual(code, 1)
+        self.assertIn("rejected: p.reserve_refines", err)
+
+    def test_baseline_written_then_checked(self) -> None:
+        ok = [verdict("p.reserve_refines", "kcore.bitmap.Bitmap.reserve")]
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "b.json"
+            self.assertEqual(self.run_main(ok, "--write-baseline", str(base))[0], 0)
+            self.assertEqual(json.loads(base.read_text())["n3"], ["bitmap::Bitmap::reserve"])
+            self.assertEqual(self.run_main(ok, "--check", str(base))[0], 0)
+            code, _, err = self.run_main([], "--check", str(base))
+            self.assertEqual(code, 1)
+            self.assertIn("N3 lost for ['bitmap::Bitmap::reserve']", err)
+            more = ok + [verdict("p.len_refines", "kcore.linux.Pipe.impl.len")]
+            code, _, err = self.run_main(more, "--check", str(base))
+            self.assertEqual(code, 1)
+            self.assertIn("N3 gained for ['linux::Pipe::len']", err)
+            self.assertIn("add a mutant", err)
+
+    def test_a_missing_audit_is_an_error(self) -> None:
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(cov.main(["--root", d, "--audit", str(Path(d) / "none.json")]), 2)
+        self.assertIn("coverage:", err.getvalue())
+
+    def test_the_baseline_names_functions_of_the_crate(self) -> None:
+        keys = {f.key for f in cov.rust_functions(ROOT)}
+        n3 = json.loads((HERE / "n3_baseline.json").read_text(encoding="utf-8"))["n3"]
+        self.assertTrue(n3)
+        self.assertEqual(sorted(set(n3) - keys), [])
 
 
 if __name__ == "__main__":

@@ -507,4 +507,35 @@ theorem implements_frames {W : Usize} (hW : W.val * 64 ≤ Usize.max) :
     fun i b m hR => WP.spec_mono (release_refines hW b m hR i) (fun _ h => by sim_of_match h),
     fun b m hR => WP.spec_mono (alloc_refines hW b m hR) (fun _ h => by sim_of_match h)⟩
 
+/-! ## Certificates of `R` (asked by the N3 count, `KcoreAudit.lean`)
+
+`R` is a relation worth refining against: the map is a function of the bitmap, and two
+bitmaps represent two different maps. -/
+
+/-- The map is a function of the bitmap: same length, same flags. -/
+theorem R_functional {W : Usize} : Functional (@R W) := by
+  intro b m m' h h'
+  apply List.ext_getElem (by rw [h.len, h'.len])
+  intro i hi hi'
+  rw [h.bits i hi, h'.bits i hi']
+
+/-- With one word, `Bitmap::new` (every frame in use) and the word `0` with `free = 64` (every
+frame free) represent two different maps. -/
+theorem R_distinguishes : Distinguishes (@R 1#usize) := by
+  have h := new_refines 1#usize
+  unfold kcore.bitmap.Bitmap.new at h
+  simp only [WP.spec_ok] at h
+  refine ⟨_, ⟨Array.repeat 1#usize 0#u64, 64#usize⟩, _, List.replicate 64 false, h, ?_, ?_⟩
+  · refine ⟨by simp, ?_, by simp [Frames.freeCount]⟩
+    intro j hj
+    have hj' : j < 64 := by simpa using hj
+    simp only [List.getElem_replicate, bitOf, Array.repeat_val]
+    rw [List.getElem!_eq_getElem?_getD, List.getElem?_replicate]
+    have hw : j / 64 < (1#usize).val := by simp; omega
+    simp only [hw, ↓reduceIte, Option.getD_some]
+    have h0 : (U64.bv 0#u64).getLsbD (j % 64) = (0#u64).val.testBit (j % 64) := rfl
+    rw [h0]
+    simp
+  · simp [Frames.init]
+
 end kcore.bitmap.proof

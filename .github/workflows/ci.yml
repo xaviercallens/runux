@@ -145,17 +145,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-aeneas
-      - name: make verify (tool tests, proof debt, N3 shape of the theorems, Lean models, translation, proofs, axioms)
+      - name: make verify (tool tests, proof debt, models, translation, proofs, N3 checker and audit, axioms, coverage)
         run: make verify
 
-  # A changed behaviour of bitmap.rs must break a proof. About ten minutes, so
-  # not on pull requests: on main and by hand (`make mutation` runs it locally).
+  # A changed behaviour of an N3 function must break its refinement proof. The
+  # full run (12 mutants, about ten minutes) on main and by hand. On a pull
+  # request, the quick run (one mutant per N3 function, about six minutes) when
+  # the change can move N3: the baseline, a file that holds a *_refines theorem
+  # or a line that names one, the Rust module of an N3 function, or the checking
+  # tools (`mutation_test.py --relevant-change`). A separate job, next to
+  # `aeneas`, so it does not make that one longer.
   aeneas-mutation:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Does the change need the mutation test?
+        id: decide
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            python3 scripts/aeneas/mutation_test.py \
+              --relevant-change "origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: ./.github/actions/setup-aeneas
-      - name: Mutants of bitmap.rs, each must make a proof fail
-        run: python3 scripts/aeneas/mutation_test.py
+        if: steps.decide.outputs.run == 'true'
+      - name: Mutants of the N3 functions, each must make a refinement proof fail
+        if: steps.decide.outputs.run == 'true'
+        run: >-
+          python3 scripts/aeneas/mutation_test.py
+          ${{ github.event_name == 'pull_request' && '--quick' || '' }}

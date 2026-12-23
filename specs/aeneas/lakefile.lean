@@ -26,3 +26,8 @@ lean_lib «KcoreInt8» {}
 
 @[default_target]
 lean_lib «KcoreInt8Proofs» {}
+
+-- The checks that scripts/aeneas/audit.py runs on the elaborated proofs (axioms of every
+-- theorem, N3 verdicts). Lean code only, no theorem.
+@[default_target]
+lean_lib «KcoreAudit» {}

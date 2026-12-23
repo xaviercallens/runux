@@ -5,16 +5,23 @@
 #   AENEAS_DIR=<unpacked Aeneas release> scripts/verify.sh [options]
 #
 # Steps, cheapest first (the run stops at the first failure):
-#   tests       the unit tests of the checking tools (proof debt, coverage, mutation)
+#   tests       the unit tests of the checking tools (proof debt, audit, coverage,
+#               mutation), without Lean
 #   proof-debt  no more `sorry`, `admit` or `axiom` than scripts/proof_debt_baseline.json
-#   coverage    every theorem named *_refines has the shape N3 requires, and the
-#               set of N3 functions is the one of scripts/aeneas/n3_baseline.json
 #   lean-model  lake build --wfail in specs/lean4 (the models)
 #   translate   Kcore.lean and KcoreInt8.lean are what Charon and Aeneas produce
 #               from the Rust source today, with no `axiom` (needs AENEAS_DIR)
-#   lean-proofs lake build --wfail in specs/aeneas (the proofs about the translation)
-#   axioms      every theorem uses only propext, Classical.choice, Quot.sound,
-#               and specs/aeneas/AXIOMS.txt is current
+#   lean-proofs lake build --wfail in specs/aeneas (the proofs about the translation,
+#               and the N3 check KcoreAudit.lean)
+#   checker     the N3 check gives the expected verdict on the honest and fake
+#               theorems of specs/aeneas/tests/N3Fixtures.lean
+#   audit       the N3 check and the axioms of every theorem, on the elaborated
+#               proofs of every library that lake builds (target/aeneas/audit.json)
+#   axioms      every theorem (proofs and models) uses only propext,
+#               Classical.choice, Quot.sound, and specs/aeneas/AXIOMS.txt and
+#               specs/lean4/AXIOMS.txt are current
+#   coverage    every theorem named *_refines is credited N3, and the set of N3
+#               functions is the one of scripts/aeneas/n3_baseline.json
 #
 # Options:
 #   --keep-going      run the remaining steps after a failure
@@ -57,21 +64,30 @@ fi
 logs="$root/target/verify"
 mkdir -p "$logs"
 
+audit_json=target/aeneas/audit.json
 step_tests() {
   python3 scripts/test_proof_debt.py &&
+    python3 scripts/aeneas/test_audit.py &&
     python3 scripts/aeneas/test_coverage.py &&
     python3 scripts/aeneas/test_mutation.py
 }
 step_proof_debt() { python3 scripts/proof_debt.py --check scripts/proof_debt_baseline.json; }
-step_coverage() {
-  python3 scripts/aeneas/coverage.py --quiet --strict --check scripts/aeneas/n3_baseline.json
-}
 step_lean_model() { (cd specs/lean4 && lake build --wfail); }
 step_translate() {
   scripts/aeneas/translate_kcore.sh --check && scripts/aeneas/translate_int8.sh --check
 }
 step_lean_proofs() { (cd specs/aeneas && lake build --wfail); }
-step_axioms() { scripts/aeneas/check_axioms.sh --check; }
+step_checker() { AUDIT_LEAN_TESTS=1 python3 scripts/aeneas/test_audit.py LeanFixtures; }
+step_audit() { python3 scripts/aeneas/audit.py --no-build; }
+# The next two read the verdicts of this run's audit, never those of an earlier run.
+audit_status="not run"
+need_audit() { [ "$audit_status" = ok ] || { echo "no audit in this run ($audit_status)"; return 1; }; }
+step_axioms() { need_audit && scripts/aeneas/check_axioms.sh --check --audit "$audit_json"; }
+step_coverage() {
+  need_audit &&
+    python3 scripts/aeneas/coverage.py --quiet --strict --check scripts/aeneas/n3_baseline.json \
+      --audit "$audit_json"
+}
 step_mutation() { python3 scripts/aeneas/mutation_test.py; }
 
 names=() results=() times=() notes=()
@@ -102,7 +118,6 @@ run_step() {
 
 run_step tests step_tests
 run_step proof-debt step_proof_debt
-run_step coverage step_coverage
 run_step lean-model step_lean_model
 if [ "$skip_translate" = 0 ]; then
   run_step translate step_translate
@@ -110,7 +125,11 @@ else
   names+=(translate); results+=(skipped); times+=("-"); notes+=("--skip-translate")
 fi
 run_step lean-proofs step_lean_proofs
+run_step checker step_checker
+run_step audit step_audit
+audit_status=${results[${#results[@]}-1]}
 run_step axioms step_axioms
+run_step coverage step_coverage
 if [ "$mutation" = 1 ]; then
   run_step mutation step_mutation
 fi

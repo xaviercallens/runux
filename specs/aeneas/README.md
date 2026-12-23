@@ -17,10 +17,13 @@ gives the exact result.
 What the proofs rest on:
 
 - **Standard axioms only.** `specs/aeneas/AXIOMS.txt` is the `#print axioms`
-  output for every theorem (111). Each one depends on `propext`,
-  `Classical.choice` and `Quot.sound` at most. There is no `sorry`, `admit`,
-  `native_decide` or `bv_decide`. `scripts/aeneas/check_axioms.sh` checks
-  this.
+  output for every theorem of the proof libraries that `lake build` compiles
+  (140: `KcoreProofs` and its submodules, 113, and `KcoreInt8Proofs`, 27), and
+  `specs/lean4/AXIOMS.txt` the same for the models (`RunuxSpec`, 141, private
+  theorems included). Each one depends on `propext`, `Classical.choice` and
+  `Quot.sound` at most. There is no `sorry`, `admit`, `native_decide` or
+  `bv_decide`. `scripts/aeneas/check_axioms.sh` checks this on the elaborated
+  theorems (it lists them from Lean's environment, not from the text).
 - **No axiom in the translation.** `scripts/aeneas/translate_kcore.sh` fails
   if the generated `Kcore.lean` contains an `axiom` (Aeneas emits one for
   every Rust function or library item it cannot model).
@@ -309,18 +312,23 @@ has a host test that compares it with the old version:
    `.lake/packages/aeneas/backends/lean/.lake/build` to skip building the
    Aeneas library. Then run `lake build --wfail`; it also builds the model
    package `specs/lean4` (a path dependency, same toolchain).
-4. Run `scripts/aeneas/check_axioms.sh --check`. It prints `#print axioms`
-   for every theorem, and fails if a theorem uses an axiom outside the
-   standard three or if `AXIOMS.txt` is out of date.
+4. Run `scripts/aeneas/check_axioms.sh --check`. It lists every theorem of
+   the proof libraries and of the models from Lean's environment
+   (`scripts/aeneas/audit.py`, which runs `KcoreAudit.lean`), with its axioms
+   in the words of `#print axioms`, and fails if a theorem uses an axiom
+   outside the standard three or if one of the two `AXIOMS.txt` is out of
+   date.
 
 ### One command: `make verify`
 
 `AENEAS_DIR=... make verify` (`scripts/verify.sh`) runs, cheapest first, and
-stops at the first failure: the unit tests of the checking tools; the proof
-debt gate (`scripts/proof_debt.py`: no more `sorry`, `admit` or `axiom` than
-the baseline); the N3 check of `coverage.py` (below); `lake build --wfail` in
-`specs/lean4`; steps 2 above for `Kcore.lean` and `KcoreInt8.lean`;
-`lake build --wfail` here; step 4. The output of each step is in
+stops at the first failure: the unit tests of the checking tools (no Lean);
+the proof debt gate (`scripts/proof_debt.py`: no more `sorry`, `admit` or
+`axiom` than the baseline); `lake build --wfail` in `specs/lean4`; step 2
+above for `Kcore.lean` and `KcoreInt8.lean`; `lake build --wfail` here (the
+proofs and the checker `KcoreAudit.lean`); the checker's verdicts on the
+fixtures `tests/N3Fixtures.lean`; the audit (`scripts/aeneas/audit.py`); step
+4; the N3 count (`coverage.py --strict --check`). The output of each step is in
 `target/verify/<step>.log` and is printed when the step fails; the summary
 lists the time of each step. `--keep-going` runs the remaining steps after a
 failure; `--with-mutation` adds the mutation test; `--skip-translate` skips
@@ -330,52 +338,80 @@ and the build cached.
 
 ### What counts as N3
 
+The verdict comes from Lean, not from the text of the files.
+`scripts/aeneas/audit.py` reads the `lean_lib`s of `lakefile.lean` (Lake's
+glob rules), imports every module they build, and runs `KcoreAudit.lean` on
+the elaborated declarations. A file outside the libraries (a draft under
+`Notes/`, the fixtures under `tests/`) is never built, so it never counts. For
+each theorem named `<fn>_refines` the checker requires:
+
+- its proof uses only `propext`, `Classical.choice`, `Quot.sound`;
+- the whole statement, after its `∀` binders, is `f args ⦃ r => post ⦄` or an
+  `Initial`, `Observes` or `Refines` statement of
+  `KcoreProofs/Refinement.lean`; `f` is a definition of the translation whose
+  last name component is `<fn>` (any number of components before it:
+  `kcore.linux.Pipe.impl.len`, `kcore.elf.Segment.Insts.CoreDefaultDefault.default`),
+  not a loop that Aeneas generated (`_loop`, `.body`), and with a state (a
+  `self`, or it builds a translated type);
+- the relation `R` has two certificates in the proof modules:
+  `Functional (R ps)` for all its parameters (a concrete state stands for at
+  most one model state) and `Distinguishes (R ts)` for one instance (two
+  states stand for two different model states). A relation that holds
+  everywhere (`True`, `s = s ∧ n = n`) or ignores the model state fails one of
+  them. For `bitmap.rs`: `R_functional`, `R_distinguishes`;
+- a method has a hypothesis `R ps self a` (`a` a bound variable); the
+  postcondition mentions `a`, constrains the returned value, and relates the
+  new state by the same `R`; a constructor relates its result by `R`;
+- the model step uses a definition of `RunuxSpec` (not only its types);
+- nothing is trivial: `simp` and `tauto` do not prove the postcondition, the
+  result relation or the refusal predicate without hypotheses, and
+  `contradiction`, `simp_all`, `omega`, `decide` do not prove `False` from the
+  hypotheses (this catches `(h : False)`, also when it comes from
+  `variable … include`).
+
 `python3 scripts/aeneas/coverage.py` prints the share of functions at each
-level (N2, N3) and the list of N3 functions; `--explain` adds the verdict on
-each theorem named `*_refines`. A function is credited N3 only when such a
-theorem has the required shape, which the script reads from the statement, not
-from the name:
-
-- it is `f args ⦃ r => post ⦄` where `f` is the translated function itself (a
-  `def` of `Kcore.lean`), or an `Initial`, `Observes` or `Refines` statement of
-  `KcoreProofs/Refinement.lean` about it;
-- it uses a relation `R` declared in the proof files as a `Prop` whose
-  definition mentions both its state and its model parameter and is not
-  `True`: a hypothesis `R b m` on the state `b` passed to `f` (a method), or
-  `R` applied to the result (a constructor);
-- the postcondition mentions the result and the model state `m`, and, when the
-  function returns the new state, the post-state, with `R` applied to it; it is
-  not `True` and not `x = x`;
-- the theorem has no `sorry`, `admit`, `native_decide` or `bv_decide`.
-
-A theorem named `*_refines` without this shape is not counted and is listed on
-stderr; `--strict` makes it an error. `scripts/aeneas/n3_baseline.json` lists
-the N3 functions: `make verify` fails if a function leaves or enters the list
-without the file being updated (`coverage.py --write-baseline
-scripts/aeneas/n3_baseline.json`). `scripts/aeneas/test_coverage.py` shows
-honest theorems of each kind accepted and 29 fake or weak ones refused (`True`,
-`x = x`, no hypothesis, trivial relation, other function, commented out, with
-`sorry`, ...). The check is textual and **necessary, not
-sufficient**: a postcondition such as `r.1 = true ∨ R r.2 m` has the shape and
-says almost nothing. The mutation test is the semantic check.
+level (N2, N3) and the list of N3 functions (`--explain`: the verdict on each
+`*_refines` theorem). A credited theorem counts for one Rust function: the
+`fn <fn>` of `<module>.rs` inside `impl … <Type>` for a Lean name
+`kcore.<module>.<Type>.….<fn>`, the free function for `kcore.<module>.<fn>`.
+`--strict` makes a refused `*_refines` theorem an error.
+`scripts/aeneas/n3_baseline.json` lists the N3 functions (`bitmap::Bitmap::reserve`):
+`make verify` fails if a function leaves or enters the list without the file
+being updated (`coverage.py --write-baseline scripts/aeneas/n3_baseline.json`).
+`tests/N3Fixtures.lean` holds six honest statements (credited) and nineteen
+fakes, among them the five of the review of 2026-12-23 (`(h : False)`,
+`variable (hbad : False)` with `include`, `Observes … ∨ True`, a relation
+`s = s ∧ n = n`, a result relation `0 = 0`), each refused with the expected
+reason (`scripts/aeneas/test_audit.py`). These rules are **necessary, not
+sufficient**: they cannot tell that the model says the right thing, or that a
+hypothesis no tactic of the list refutes is satisfiable. The mutation test is
+the semantic check.
 
 ### Mutation test
 
 `AENEAS_DIR=... make mutation` (`scripts/aeneas/mutation_test.py`, about ten
-minutes; `make mutation-quick`, one mutant per function, about five). In a
+minutes; `make mutation-quick`, one mutant per N3 function, about six). In a
 scratch copy of the tree (`target/mutation`, the real source is never written
-and its hash is checked), it applies one small change to `bitmap.rs` (for
-example `self.free -= 1` becomes `self.free -= 0` in `reserve`, or the scan of
-`alloc` skips every other word), translates it again, and builds the proofs.
-The build must fail with an error in `KcoreProofs/Bitmap.lean`. A build that
-passes is a survivor: the theorems do not constrain that behaviour (or the
-mutant is equivalent, which the host tests of `bitmap.rs` tell). A mutant that
-does not translate, or fails elsewhere than in the proof file, is invalid and
-fails the run. `python3 scripts/aeneas/mutation_test.py --list` shows the 12
-mutants and the behaviour each one changes. A unit test requires that every
-function in `n3_baseline.json` has at least one mutant, so a new N3 function
-comes with the change that tests its theorem. CI runs the whole test on pushes
-to `main` and by hand, not on pull requests.
+and its hash is checked), it first builds everything and runs the audit (the
+control), then applies one small change to `bitmap.rs` (for example
+`self.free -= 1` becomes `self.free -= 0` in `reserve`, or the scan of `alloc`
+skips every other word), translates it again, and builds the modules that hold
+the refinement theorems of the mutated function. The mutant is killed only
+when an error lies in a declaration that such a theorem uses (its closure in
+the proof modules, from the audit): Lean keeps going after an error, so a
+broken lemma shows its error at the lemma, and an error in a lemma that no
+refinement theorem uses does not count. A build that passes, or that only
+breaks other declarations, is a survivor (or an equivalent mutant, which the
+host tests of `bitmap.rs` tell). A mutant that does not translate, breaks
+outside the proof modules, or targets a function with no accepted refinement
+theorem is invalid; both fail the run. `--list` shows the 12 mutants,
+`--functions reserve,alloc` selects some. Every N3 function needs a quick
+mutant: a unit test checks it against `n3_baseline.json`, and a run fails
+otherwise, so a change that raises N3 also adds the mutants that test it. CI
+runs the whole test on pushes to `main` and by hand, and the quick run on a
+pull request that touches the baseline, a file holding a `*_refines` theorem
+or a line naming one, the Rust module of an N3 function, or the checking
+tools (`--relevant-change`).
 
 ## `int8`: INT8 matrix product and integer attention (G2, G3)
 
