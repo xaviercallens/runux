@@ -8,3 +8,5 @@ import RunuxSpec.Deferred
 import RunuxSpec.LinuxAbi
 import RunuxSpec.VirtioLegacy
 import RunuxSpec.VirtioScsi
+import RunuxSpec.Frames
+import RunuxSpec.OffloadChain
