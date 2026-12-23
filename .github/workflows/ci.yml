@@ -141,11 +141,6 @@ jobs:
       AENEAS_RELEASE: https://github.com/AeneasVerif/aeneas/releases/download/nightly-2026.12.20-ab0f217
     steps:
       - uses: actions/checkout@v4
-      - name: The frame model restated for the bitmap proofs is the specs/lean4 model, word for word
-        run: |
-          python3 scripts/aeneas/test_check_model_copy.py
-          python3 scripts/aeneas/check_model_copy.py specs/aeneas/KcoreProofs/FramesModel.lean \
-            specs/lean4/RunuxSpec/Frames.lean
       - name: Choose the Aeneas directory
         run: echo "AENEAS_DIR=$RUNNER_TEMP/aeneas" >> "$GITHUB_ENV"
       - name: Install elan
@@ -163,7 +158,7 @@ jobs:
         run: scripts/aeneas/translate_kcore.sh --check
       - name: The committed translation of kcore::int8 is current
         run: scripts/aeneas/translate_int8.sh --check
-      - name: Build the proofs about the translation (warnings, including sorry, fail)
+      - name: Build the proofs about the translation and the specs/lean4 frame model they import (warnings, including sorry, fail)
         working-directory: specs/aeneas
         run: |
           lake exe cache get

@@ -118,12 +118,12 @@ theorem walk_tiles (mem : List Nat) (stop pos : Nat) (es : List Entry)
     (h : walk mem stop pos = some es) : Tiles stop pos es := by
   induction pos using walk.induct (mem := mem) (stop := stop) generalizing es with
   | case1 pos hd =>
-    rw [walk, dif_pos hd] at h; injection h with h; subst h; exact .nil hd
-  | case2 pos hd hh => rw [walk, dif_neg hd, dif_pos hh] at h; contradiction
+    rw [walk, dite_eq_left hd] at h; injection h with h; subst h; exact .nil hd
+  | case2 pos hd hh => rw [walk, dite_eq_right hd, dite_eq_left hh] at h; contradiction
   | case3 pos hd hh len hb =>
-    rw [walk, dif_neg hd, dif_neg hh, dif_pos hb] at h; contradiction
+    rw [walk, dite_eq_right hd, dite_eq_right hh, dite_eq_left hb] at h; contradiction
   | case4 pos hd hh len hb ih =>
-    rw [walk, dif_neg hd, dif_neg hh, dif_neg hb, Option.map_eq_some_iff] at h
+    rw [walk, dite_eq_right hd, dite_eq_right hh, dite_eq_right hb, Option.map_eq_some_iff] at h
     obtain ⟨rest, hr, rfl⟩ := h
     have hlen : ¬ (len < 2 ∨ stop < pos + len) := hb
     exact .cons (e := ⟨pos, _, len⟩) (by simp only; omega) (by simp only; omega) (ih rest hr)

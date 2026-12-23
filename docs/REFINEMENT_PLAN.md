@@ -111,16 +111,18 @@ bit, sans `bv_decide`), axiomes standard seulement (`AXIOMS.txt`, 88 théorèmes
 
 Choix faits, à connaître :
 
-- **Le modèle est une copie vérifiée.** `specs/aeneas/KcoreProofs/FramesModel.lean`
-  reprend mot pour mot, sans import, les huit définitions utiles de
-  `specs/lean4/RunuxSpec/Frames.lean` (dont `lowest` et `alloc`, copiées telles
-  quelles pour `alloc_refines`) ; `scripts/aeneas/check_model_copy.py` (CI,
-  job `aeneas`) échoue si une définition diffère, manque au modèle, ou si la copie
-  contient autre chose. Raison : deux chaînes d'outils (Lean 4.29.1 pour
-  `specs/lean4`, 4.36.0 pour Aeneas), et `Frames.lean` ne compile pas sous 4.36.0
-  (mesuré : `lowest_free`, erreur de type). Limite : les théorèmes du modèle
-  (`double_release`, `reserve_release`, …) atteignent le code par identité
-  textuelle, pas par une preuve Lean. Unifier les chaînes d'outils avant R5.
+- **Le modèle est importé, plus copié.** `specs/lean4` et `specs/aeneas` utilisent
+  la même chaîne d'outils (Lean 4.36.0) ; `specs/aeneas/lakefile.lean` exige
+  `specs/lean4` comme dépendance par chemin et `KcoreProofs/Bitmap.lean` importe
+  `RunuxSpec.Frames`. Les théorèmes du modèle (`double_release`, `reserve_release`,
+  …) atteignent donc le code par une preuve Lean, et non plus par identité
+  textuelle. La copie `FramesModel.lean`, le script `check_model_copy.py`, son
+  test et l'étape de CI qui les appelait sont supprimés. Migration de
+  `specs/lean4` vers 4.36.0 : `lowest_free` (`Frames.lean`) réécrit (`simp at h`
+  puis `exact h` au lieu de `simpa [lowest] using h`) et les lemmes dépréciés
+  `if_pos`, `if_neg`, `dif_pos`, `dif_neg` remplacés par `ite_eq_left`,
+  `ite_eq_right`, `dite_eq_left`, `dite_eq_right` (`Acpi.lean`, `Process.lean`) ;
+  aucun énoncé ni théorème n'a changé.
 - **Ajout au modèle** : `init` (`List.replicate n true`, l'état de `Bitmap::new`),
   avec `init_all_used` et `freeCount_init`. Aucune définition existante du modèle
   n'a changé.

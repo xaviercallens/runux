@@ -1,5 +1,5 @@
 import Kcore
-import KcoreProofs.FramesModel
+import RunuxSpec.Frames
 open Aeneas Aeneas.Std Result
 
 /-!
@@ -7,8 +7,7 @@ open Aeneas Aeneas.Std Result
 
 `R b m` relates the translated Rust state `b : Bitmap W` (the `words` array
 and the `free` counter) to the model state `m : Frames.Map` (one `Bool` per
-frame, `true` = in use, from `FramesModel.lean`, a checked copy of
-`specs/lean4/RunuxSpec/Frames.lean`):
+frame, `true` = in use, imported from `specs/lean4/RunuxSpec/Frames.lean`):
 
 - `m` has one flag per bit of `words` (`64 * W` flags);
 - flag `i` is bit `i % 64` of word `i / 64`;

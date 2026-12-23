@@ -122,23 +122,19 @@ frame of the words already scanned is in use". The hypothesis
 evaluates `BITS` at compile time, so the hypothesis holds for every
 instantiation that compiles (the kernel uses `W = 4096`).
 
-**The model is a checked copy.** This project uses Lean v4.36.0, the version
-of the Aeneas library, while `specs/lean4` uses v4.29.1, and the model's proofs
-do not compile under v4.36.0. So `KcoreProofs/FramesModel.lean` restates the
-eight definitions that the proofs use (`Map`, `isUsed`, `release`,
-`reserve`, `lowest`, `alloc`, `freeCount`, `init`), word for word and, like
-the original, without any import. `scripts/aeneas/check_model_copy.py` runs
-in the CI job `aeneas` and fails when a definition differs from the model or
-is missing from it, or when the copy contains anything else (an `open`, an
-attribute, a theorem).
-The theorems proved about the model in `specs/lean4` (`double_release`,
-`reserve_release`, `out_of_range_refused`, `init_all_used`, `freeCount_init`,
-`alloc_returns_free`, `alloc_marks_used`, `alloc_lowest`,
-`alloc_none_all_used`) therefore reach the Rust code through this textual
-identity, not through a Lean proof. Unifying the two toolchains would remove
-that gap. The first refinement step added `init` (with `init_all_used` and
-`freeCount_init`) to the model; `lowest` and `alloc` were already in it and
-are copied unchanged. No other model definition changed.
+**The model is imported, not copied.** `specs/lean4` and this project use the
+same Lean toolchain (v4.36.0, the version of the Aeneas library), and
+`lakefile.lean` requires `specs/lean4` as a path dependency (`require
+RunuxSpec from "../lean4"`). `KcoreProofs/Bitmap.lean` imports
+`RunuxSpec.Frames` directly, so the refinement theorems are stated about the
+model's own definitions (`Map`, `isUsed`, `release`, `reserve`, `lowest`,
+`alloc`, `freeCount`, `init`), and every theorem proved about the model in
+`specs/lean4` (`double_release`, `reserve_release`, `out_of_range_refused`,
+`init_all_used`, `freeCount_init`, `alloc_returns_free`, `alloc_marks_used`,
+`alloc_lowest`, `alloc_none_all_used`) applies to the Rust code through a Lean
+proof. There is one model, in one place. The first refinement step added
+`init` (with `init_all_used` and `freeCount_init`) to the model; no other model
+definition changed.
 
 ## What is not covered
 
@@ -213,16 +209,15 @@ has a host test that compares it with the old version:
    Rust nightly named in `$AENEAS_DIR/rust-toolchain` with the `rustc-dev`,
    `llvm-tools` and `rust-src` components.
 2. Run `AENEAS_DIR=... scripts/aeneas/translate_kcore.sh --check` to re-run
-   the translation, and `python3 scripts/aeneas/check_model_copy.py
-   specs/aeneas/KcoreProofs/FramesModel.lean specs/lean4/RunuxSpec/Frames.lean`
-   to compare the model copy with the model. It fails if the result differs from the committed
+   the translation. It fails if the result differs from the committed
    `Kcore.lean` or contains an `axiom`. (`translate_checksum.sh` is the
    former name and runs the same script.)
 3. In `specs/aeneas/`, run `lake exe cache get` to fetch Mathlib.
    Optionally, unpack the release's
    `lean-build-aeneas-x86_64-unknown-linux-gnu.tar.gz` into
    `.lake/packages/aeneas/backends/lean/.lake/build` to skip building the
-   Aeneas library. Then run `lake build --wfail`.
+   Aeneas library. Then run `lake build --wfail`; it also builds the model
+   package `specs/lean4` (a path dependency, same toolchain).
 4. Run `scripts/aeneas/check_axioms.sh --check`. It prints `#print axioms`
    for every theorem, and fails if a theorem uses an axiom outside the
    standard three or if `AXIOMS.txt` is out of date.

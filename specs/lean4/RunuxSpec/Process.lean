@@ -53,10 +53,10 @@ private theorem two_le_countP {α} (p : α → Bool) (xs : List α) (a b : α)
     · rcases List.mem_cons.mp hb with rfl | hb'
       · exact absurd rfl hne
       · have : 0 < xs.countP p := List.countP_pos_iff.mpr ⟨b, hb', pb⟩
-        rw [if_pos pa]; omega
+        rw [ite_eq_left pa]; omega
     · rcases List.mem_cons.mp hb with rfl | hb'
       · have : 0 < xs.countP p := List.countP_pos_iff.mpr ⟨a, ha', pa⟩
-        rw [if_pos pb]; omega
+        rw [ite_eq_left pb]; omega
       · have := ih ha' hb'
         omega
 
@@ -145,7 +145,7 @@ theorem fork_preserves_inv {s : Mem} (h : Inv s) (parent child : Nat)
       split at hw
       · cases hw
       · rename_i hp
-        rw [if_neg hp]
+        rw [ite_eq_right hp]
         have one := h.exclusive o ho hw
         have none : refs (ofPid s.maps parent) o.frame = 0 := by
           unfold refs
@@ -186,7 +186,7 @@ theorem fork_leaves_no_writable_page (s : Mem) (parent child : Nat)
     split
     · rfl
     · rename_i hne
-      rw [if_neg hne] at hp
+      rw [ite_eq_right hne] at hp
       rcases hp with hp | hp
       · exact absurd hp hne
       · exact absurd hp (fresh o ho)
@@ -257,10 +257,10 @@ theorem cowCopy_preserves_inv {s : Mem} (h : Inv s) (pre post : List Mapping) (m
     · have hg' : ¬ g = f := fun e => hg e.symm
       by_cases hm : f = m.frame
       · subst hm
-        rw [if_neg hg, if_pos rfl, old]
+        rw [ite_eq_right hg, ite_eq_left rfl, old]
         simp [hg']
       · have hm' : ¬ m.frame = f := fun e => hm e.symm
-        rw [if_neg hg, if_neg hm, old]
+        rw [ite_eq_right hg, ite_eq_right hm, old]
         simp [hg', hm']
   refine ⟨?_, counted, ?_⟩
   · have u := h.unique
@@ -272,7 +272,7 @@ theorem cowCopy_preserves_inv {s : Mem} (h : Inv s) (pre post : List Mapping) (m
       else s.rc x.frame) = 1
     by_cases hg : x.frame = g
     · simp [hg]
-    · rw [if_neg hg]
+    · rw [ite_eq_right hg]
       have old : x ∈ pre ∨ x ∈ post := by
         change x ∈ pre ++ { m with frame := g, writable := true, cow := false } :: post at hx
         rcases List.mem_append.mp hx with hx | hx
@@ -294,7 +294,7 @@ theorem cowCopy_preserves_inv {s : Mem} (h : Inv s) (pre post : List Mapping) (m
         simp only [refs, List.countP_append, List.countP_cons] at one this
         simp [e] at one this
         omega
-      rw [if_neg diff, h.counted]
+      rw [ite_eq_right diff, h.counted]
       exact one
 
 /-- The private copy starts with the shared page's contents, and the shared
@@ -414,7 +414,7 @@ theorem sigreturn_restores (lo hi : Nat) (p : Proc) (sig h : Nat) (nk : sig ≠ 
       (sigreturn lo hi (deliver p sig) frame).ctx = p.ctx ∧
       (sigreturn lo hi (deliver p sig) frame).saved = none := by
   refine ⟨p.ctx, (handler_runs_in_target p sig h nk idle reg).2.1, ?_⟩
-  simp only [sigreturn, if_pos range]
+  simp only [sigreturn, ite_eq_left range]
   refine ⟨?_, trivial⟩
   cases hc : p.ctx
   rw [hc] at user
@@ -437,7 +437,7 @@ theorem sigreturn_survivor_is_user (lo hi : Nat) (p : Proc) (frame : Context)
   unfold sigreturn at h ⊢
   split
   · rename_i hc; exact ⟨rfl, hc⟩
-  · rename_i hc; rw [if_neg hc] at h; cases h
+  · rename_i hc; rw [ite_eq_right hc] at h; cases h
 
 /-- Delivery never changes the privilege level, whatever handler was registered. -/
 theorem deliver_keeps_cpl (p : Proc) (sig : Nat) : (deliver p sig).ctx.cpl = p.ctx.cpl := by
