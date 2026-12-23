@@ -427,3 +427,57 @@ torch_tpu path is float32 (about 2x the data of int8 at the host link).
 Next step this suggests: a server that keeps matrices resident on the device
 and chains operations (an INT8 layer stack), driven from RunuX, measured end
 to end; not done.
+
+
+## Results of the fifth session (2026-12-23): resident model, end to end from a RunuX guest
+
+Capacity: asia-northeast1-b, us-east5-a, us-east5-b, us-east1-d, us-central1-a
+and us-central1-b refused the spot request ("no more capacity"); **europe-west4-a**
+accepted. The VM lived about 764 s (at most 0.63 USD at the 2.97 USD/h cap
+price; the six attempts together at most 1.48 USD at their cap prices; real
+spot charges not read from the bill). Deleted, no node left in any of the
+eight zones. QEMU 10.2.1 built on the VM; default boot 50 of 50; stage
+`resident: ok=true`, 8 boots, every one **exact**: the guest's digests equal
+the host reference recomputed independently (`resident_reference.py`), the
+CPU and TPU servers return identical digests, and the guest also checked the
+naive comparison (match).
+
+The guest (RunuX under QEMU TCG) loads an L-layer int8 model (weights generated
+server-side from a seed: a stand-in for loading a model from storage, not an
+upload), then sends only the M x K input and receives a 64-bit digest, the first
+row and the server timings. Medians of 2 boots x 3 chains:
+
+| shape L:K:M | server | server compute | server total | guest round trip | model load |
+|---|---|---|---|---|---|
+| 8:4096:128 | CPU (Rust, plain x86-64) | 176.9 ms | 177.6 ms | 204.5 ms | 0.0 s |
+| 8:4096:128 | TPU (JAX int8, v6e) | 0.4 ms | 11.1 ms | 38.2 ms | 1.2 s |
+| 16:8192:256 | CPU (Rust, plain x86-64) | 2780 ms | 2784 ms | 2883 ms | 0.2 s |
+| 16:8192:256 | TPU (JAX int8, v6e) | 1.1 ms | 34.8 ms | 143.8 ms | 5.1 s |
+
+End to end the TPU is **5.4x faster at 8:4096:128 and 20x faster at
+16:8192:256** than the CPU server, with the same digests. Of the TPU's round
+trip, the device compute is about 1 percent; the rest is the UDP transport
+through the emulated network, the host-side digest and the input upload
+(server total 11 to 35 ms, guest round trip 38 to 144 ms).
+The naive mode (each layer a separate product, intermediates sent both ways)
+moved 688 KB per chain against 17 KB resident and was 13 to 14 times slower
+than resident at a small shape (2 layers, K = 512, M = 32), with either server.
+
+Same session, compute only (torch_tpu float32, K = 512, microseconds; the
+host CPU column is torch on all 44 vCPUs, much faster than the Rust server
+above): 8192 x 512 x 8192: CPU 44745, TPU resident 478, TPU with transfers
+41458; 4096^2: 17241, 223, 27407; 512^3: 290, 188, 1350. JAX int8 again exact in
+all 10 cases. Compared with the optimised torch CPU path the TPU gain in the
+resident chain would be smaller than against the plain Rust server: the torch
+product at 8192 x 512 x 8192 is about 1.5 TFLOP/s, so 16:8192:256 (about 550
+GFLOP) would take of the order of 0.4 s on the host, still about 3x the TPU's
+144 ms round trip (an extrapolation, not measured).
+
+Caveats: one VM, one zone, 2 boots per shape and 3 chains each (ranges are
+narrow but this is not a statistical claim); the CPU baseline is our plain
+Rust server (SSE2 integer code), not a tuned library; the model is synthetic
+and its weights are generated on the server; only a digest and one row come
+back; the guest runs under TCG with no KVM. What it shows: with the model
+resident on the TPU, a RunuX guest gets bit-exact, verified results from a
+real TPU over UDP and the TPU's compute advantage survives the transport.
+JEPA-X and GWAYA were not part of this session.
