@@ -29,6 +29,17 @@ def alloc (m : Map) : Option (Nat × Map) :=
 /-- Number of free frames (`Bitmap::scan_free`). -/
 def freeCount (m : Map) : Nat := m.count false
 
+/-- `Bitmap::new`: every frame starts in use. -/
+def init (n : Nat) : Map := List.replicate n true
+
+theorem init_all_used (n i : Nat) : isUsed (init n) i = true := by
+  by_cases h : i < n
+  · simp [isUsed, init, List.getD_eq_getElem?_getD, h]
+  · simp [isUsed, init, List.getD_eq_getElem?_getD, h]
+
+theorem freeCount_init (n : Nat) : freeCount (init n) = 0 := by
+  simp [freeCount, init, List.count_replicate]
+
 theorem lowest_free (m : Map) (hlt : lowest m < m.length) : isUsed m (lowest m) = false := by
   have h := List.findIdx_getElem (w := hlt) (p := fun b => !b)
   have h2 : m[lowest m] = false := by simpa [lowest] using h
