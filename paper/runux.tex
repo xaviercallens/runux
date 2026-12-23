@@ -20,7 +20,7 @@ executables through a subset of the Linux system-call ABI, and starts secondary
 CPUs. This report states what has been built and measured up to release v0.7.3,
 and what has not. The kernel passes its own 50-item capability benchmark; six hot
 paths written in Rust cost within $+10\%$ of C twins; a subset of the kernel's
-data-structure code is proved with Lean~4 and Aeneas. A guest can send INT8
+code is modelled and proved with Lean~4 and Aeneas (133 theorems on models, 63 on translated Rust functions, standard axioms only), which is \emph{not} a certification of the kernel. A guest can send INT8
 matrix products over UDP to a host server; on one spot Cloud TPU v6e-1 virtual
 machine, five short paid sessions gave bit-exact results, and a resident chain of
 layers took 38.2\,ms from the guest against 204.5\,ms with our plain Rust CPU
@@ -36,36 +36,55 @@ Kernels written in C account for most memory-safety faults in operating systems.
 RunuX asks a narrow question: how much of a small, readable kernel can be written
 in safe-by-default Rust, checked by a public benchmark and partly proved, at an
 acceptable cost? It is a research and teaching kernel, not a Linux replacement.
+\paragraph{What this report does \emph{not} claim.} RunuX is \emph{not} a certified
+or fully verified kernel, and it is not the first formally verified operating-system
+kernel: seL4 proved functional correctness of its C implementation in 2009 and was
+followed by CertiKOS and Hyperkernel (Section~\ref{sec:related}). In RunuX, Lean~4
+checks \emph{models} of subsystems and, through Aeneas, properties of selected
+pure Rust functions; the kernel binary as a whole has no refinement proof.
+Section~\ref{sec:verif} states exactly what is and is not covered.
+
 Every figure below comes from a script in the repository; where a number comes
 from a single shared host, we say so, and we treat gaps under about 30\% as noise
 unless the source document gives paired ranges.
 
-\section{System}
-\paragraph{Boot and core.} Multiboot2 through GRUB on BIOS or UEFI; COM1 console;
-\texttt{cpuid}; long mode; a physical frame allocator; a 1\,MiB kernel heap; paging
-with read-only and no-execute pages; IDT, PIC and a 100\,Hz PIT; kernel threads
-(cooperative and timer-preemptive round robin); mutexes, semaphores, channels; an
-in-memory filesystem; software timers and a work queue; ACPI discovery (RSDP,
-RSDT/XSDT, MADT; no AML).
+\section{Features}
+\label{sec:features}
+Table~\ref{tab:features} lists what the kernel does at release v0.7.3, the check that
+backs each row, and the main limit. ``Lean model'' and ``Aeneas'' refer to
+Section~\ref{sec:verif}.
 
-\paragraph{User mode.} Ring~3 with per-process address spaces, an ELF64 loader
-with W$\oplus$X, checked user pointers, \texttt{fork} with copy-on-write, and signals.
-At most 7 processes run at once, on CPU~0.
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}p{2.6cm}p{6.3cm}p{5.4cm}@{}}
+\toprule
+Area & What exists & Main limit\\
+\midrule
+Boot & Multiboot2 via GRUB on BIOS and UEFI; GCE UEFI VMs; COM1 console with UART loopback; \texttt{cpuid}; long mode; FPU/SSE & x86-64 only; no real hardware tested\\
+Memory & Bitmap frame allocator (Lean model), 1\,MiB first-fit coalescing heap, 4-level paging, unmap, read-only and no-execute pages, W$\oplus$X in user space & Heap is not yet lock-protected\\
+Traps and time & IDT, breakpoint and page-fault recovery (\texttt{CR2}), \texttt{\#DE}, \texttt{\#UD}; PIC remap, 100\,Hz PIT, TSC, CMOS clock, kernel log ring; software timers and a work queue with a worker thread (Lean model) & Legacy PIC/PIT; no APIC timer\\
+Scheduling and sync & Kernel threads, cooperative and timer-preemptive round robin, sleep; spinlock, mutex, semaphore, bounded channel & One scheduler, on CPU~0\\
+SMP & ACPI MADT discovery; up to 3 APs by INIT-SIPI-SIPI on guarded stacks; jobs posted from CPU~0; ticket lock on the frame allocator (Lean model) & No SMP scheduling, no TLB shootdown\\
+User mode & Ring~3, per-process address spaces, TSS stacks, ELF64 loader with W$\oplus$X, checked user pointers, faults kill only the faulting process; \texttt{fork} with copy-on-write, \texttt{wait}, signals with handlers and \texttt{sigreturn} (Lean models; Aeneas for ELF and ABI helpers) & 7 processes, 16 descriptors each; programs run on CPU~0\\
+Linux ABI & About fifty system calls, enough for static executables, an unmodified \texttt{busybox-static} (3 of 3 commands) and an 83-check test program identical on Linux and RunuX & No dynamic linking, libc support, threads, sockets, vDSO\\
+Filesystem & In-memory filesystem with directories, descriptors, pipes; page-cache and GPT parsing helpers & No disk filesystem; files $\le$64\,KiB\\
+Devices & PCI enumeration; polled virtio block, SCSI, network and GPU (2D scan-out checked by a host screendump) drivers (Lean models for virtio rings, legacy transport, SCSI) & No interrupts for devices; no IOMMU\\
+Network & ARP, IPv4, ICMP echo, DHCP offer, UDP send/receive (Aeneas proofs for checksum, parse, build, ARP reply) & No routing, fragments, TCP\\
+Compute offload & INT8 matrix products and resident-model chains sent over UDP to a host server, CPU or Cloud TPU (Lean model of the INT8 bounds; Aeneas for \texttt{matmul\_i8}) & Guest never drives the accelerator\\
+Distribution & Multi-VM sweep with dead-VM detection and checkpoint resume & Coordinator is a host script\\
+\bottomrule
+\end{tabular}
+\caption{Features at v0.7.3 and their limits.}
+\label{tab:features}
+\end{table}
 
-\paragraph{Linux ABI subset.} About fifty system calls (file, directory, pipe,
-\texttt{mmap} private, \texttt{fork}, \texttt{execve}, signals,
-\texttt{clock\_gettime}) are enough for static freestanding executables, including
-an unmodified Ubuntu \texttt{busybox-static} (3 of 3 commands) and a test program
-with 83 checks that passes on Linux and on RunuX. Dynamic linking, libc support
-(\texttt{brk}, TLS), threads, sockets and a vDSO are absent.
-
-\paragraph{Devices and network.} Polled virtio block, SCSI and network drivers;
-ARP, IPv4, ICMP echo and UDP. There is no routing, no fragmentation and no TCP.
-
-\paragraph{Secondary CPUs.} Up to three CPUs start by INIT-SIPI-SIPI and run jobs
-posted by CPU~0. A ticket lock protects the frame allocator. The scheduler stays
-on CPU~0 and the heap and other globals are still unlocked, so kernel code must
-not run on more than one CPU.
+\paragraph{Structure.} The kernel is a standalone crate (\texttt{kernel/x86\_64}, own
+linker script). Pure logic lives in host-testable library crates
+(\texttt{crates/kcore} for the bitmap, heap, queue, log ring, filesystem, ELF,
+UDP/ICMP/DHCP, signals, copy-on-write, seccomp-style filters, timers, work queue,
+ticket lock, INT8 kernels and more; plus PCI crates), so that it can be unit-tested
+on the host, translated by Aeneas, and compared with a Lean model. Hardware access,
+assembly and \texttt{unsafe} code stay in the kernel crate.
 
 \section{Measurement}
 \paragraph{Capability benchmark.} Fifty tests (C01--C50) cover the subsystems above.
@@ -89,17 +108,99 @@ noise as large as the effect); \texttt{read} and \texttt{write} are still 2.4 to
 $2.5\times$ Linux. A lower time does not make RunuX the better kernel: it does far
 less work per operation.
 
-\section{Formal verification}
-Specifications in Lean~4 model the ABI, ELF loader, processes, ACPI and virtio
-rules; they are models, not proofs about the Rust code. For the Rust code itself,
-Aeneas translates \texttt{kcore} functions to Lean. The repository holds 63 N2
-theorems on the ABI, ELF and UDP modules, an Aeneas proof of
-\texttt{udp::checksum}, and proofs that the INT8 matrix product is correct and
-panic-free and that integer attention is panic-free (not its output values).
-The proofs use only the standard axioms (\texttt{propext}, \texttt{Classical.choice},
-\texttt{Quot.sound}) and no \texttt{sorry}. Floating-point code is opaque to Aeneas
-and is not proved. The Aeneas CI job downloads a nightly release and breaks if that
-release disappears.
+\section{Formal verification and what it covers}
+\label{sec:verif}
+We use three levels, from weakest to strongest, and say which subsystem is at which.
+
+\paragraph{Level 0: tests.} The 50-item benchmark, host unit tests, QEMU boots in BIOS,
+KVM and UEFI modes, and a coverage gate of 95\%. Tests show the presence of
+behaviours, not their absence.
+
+\paragraph{Level 1: Lean~4 models (\texttt{specs/lean4}).} Twelve Lean files model
+subsystems as state machines or functions and prove properties about the
+\emph{model}. They are written by hand from the Rust and C code; a mistake in the
+translation is not detected by Lean. Table~\ref{tab:models} gives the files and
+theorem counts (133 theorems in all; \texttt{lake build} succeeds; no \texttt{sorry},
+\texttt{admit} or user axiom; a CI gate forbids these counts from rising).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{@{}llr@{}}
+\toprule
+File & Model of & Theorems\\
+\midrule
+\texttt{UserMode} & ring-3 entry, address-space isolation rules & 11\\
+\texttt{ElfLoader} & ELF64 header and segment checks, W$\oplus$X & 9\\
+\texttt{Process} & process table, \texttt{fork}, \texttt{wait}, signals & 15\\
+\texttt{LinuxAbi} & system-call numbers, errors, directory rules & 17\\
+\texttt{Acpi} & RSDP, RSDT/XSDT, MADT parsing & 10\\
+\texttt{Smp} & AP start-up states, per-CPU stacks, cross-CPU lock & 12\\
+\texttt{Deferred} & timers and FIFO work queue & 7\\
+\texttt{Virtio}, \texttt{VirtioLegacy}, \texttt{VirtioScsi} & split virtqueues, legacy transport, SCSI READ(10)/WRITE(10) bounds & 16, 9, 9\\
+\texttt{Frames} (new) & bitmap frame allocator: lowest-free allocation, no double free & 9\\
+\texttt{OffloadChain} (new) & INT8 chain: $|\mathrm{acc}|\le2^{27}$, no INT32 overflow, INT8 outputs, monotone requantisation & 9\\
+\bottomrule
+\end{tabular}
+\caption{Lean~4 models.}
+\label{tab:models}
+\end{table}
+
+Two examples of what is stated. \texttt{Frames.alloc\_lowest}: if \texttt{alloc}
+returns frame $i$, every frame $j<i$ was in use; \texttt{double\_release}: a frame
+released once is refused the second time; \texttt{reserve\_release}: reserving a
+free frame and releasing it restores the map. \texttt{OffloadChain.layer\_safe}: for
+INT8 inputs and weights, $K\le8192$ and a shift $1\le s\le30$, the accumulator
+satisfies $|\mathrm{acc}|\le2^{27}$, the rounding addition stays inside INT32, and the
+output is INT8, so the bound holds again at the next layer, whatever the depth.
+
+\paragraph{Level 2: Aeneas on Rust code (\texttt{specs/aeneas}).} Charon and Aeneas
+translate functions of \texttt{kcore} to Lean; theorems are proved on the
+translation. A statement of the form ``$f\,x$ returns $r$ and $P\,r$ holds'' means that the
+translated function returns (no overflow, no out-of-bounds access, no panic) and
+that the result satisfies $P$. This covers 63 theorems on the UDP stack (\texttt{checksum},
+\texttt{parse}, \texttt{build}, \texttt{arp\_reply}), the ELF loader and the Linux ABI
+helpers, and a further file of theorems on the INT8 kernels (\texttt{matmul\_i8}
+correct and panic-free, \texttt{attention\_i8} panic-free but its output values are
+not proved). Every theorem depends only on \texttt{propext}, \texttt{Classical.choice}
+and \texttt{Quot.sound}, as recorded in \texttt{AXIOMS.txt}; the translation contains no
+axiom, which would otherwise mark an unmodelled Rust item. The Aeneas model of Rust
+is trusted; floating point is opaque to it, so float code is not proved.
+
+\paragraph{What is not covered (Level 3, not done).}
+\begin{itemize}\itemsep0pt
+\item No refinement proof links the Lean models to the kernel: the models and the
+Rust code are related by review and by tests only.
+\item The scheduler, context switch, paging code, interrupt entry, boot assembly,
+device drivers and every \texttt{unsafe} block are outside the Aeneas translation.
+\item The compiler (\texttt{rustc}/LLVM), the linker, GRUB, QEMU, the firmware and the
+hardware are in the trusted base.
+\item Concurrency across CPUs is modelled for lock-taking and start-up only; the heap
+and other globals are not lock-protected.
+\item No information-flow, timing or side-channel property is stated.
+\end{itemize}
+In short: parts are \emph{proved}, the kernel is not \emph{certified}. We do not use
+the word certification for these results; no external certification body or
+evaluation scheme (such as Common Criteria) has examined RunuX.
+
+\paragraph{Roadmap to a stronger claim.} The next steps, in order of cost: translate
+more of \texttt{kcore} with Aeneas (allocator, heap, queue, ramfs); state a
+refinement between the \texttt{Frames} model and the Rust bitmap by translating
+\texttt{bitmap.rs}; put locks on the heap and prove mutual exclusion; and model the
+page-table walk. Each step would be reported with its theorems and its axiom list.
+
+\section{Related work}
+\label{sec:related}
+seL4 \cite{sel4} proved that its C implementation (about 8,700 lines) refines an
+abstract specification, with later proofs of integrity, confidentiality and binary
+correctness. CertiKOS \cite{certikos} verified a concurrent kernel in Coq with a
+layered refinement method. Hyperkernel \cite{hyperkernel} verified a kernel
+interface with an SMT solver by restricting it to finite operations. These are far
+stronger results than ours: they relate a specification to the code of a whole
+kernel. RunuX differs in language (Rust, with Aeneas \cite{aeneas} and Lean~4
+\cite{lean4}), in aim (a readable teaching and research kernel with an open
+benchmark) and in assurance (models plus function-level proofs, no whole-kernel
+refinement). Rust kernels such as Redox and Theseus exist; we have not compared
+verification coverage with them.
 
 \section{Distributed runs and Xavuntu}
 Two experiments use several RunuX virtual machines. A 256-point sweep of the
@@ -180,6 +281,12 @@ running the tests and, for the TPU work, by an independent re-derivation of the
 digests. Responsibility for the claims rests with the repository owner.
 
 \begin{thebibliography}{9}
+\bibitem{sel4} G.~Klein et al., \emph{seL4: Formal verification of an OS kernel},
+SOSP, 2009.
+\bibitem{certikos} R.~Gu et al., \emph{CertiKOS: An extensible architecture for building
+certified concurrent OS kernels}, OSDI, 2016.
+\bibitem{hyperkernel} L.~Nelson et al., \emph{Hyperkernel: Push-button verification of an
+OS kernel}, SOSP, 2017.
 \bibitem{lmbench} L.~McVoy and C.~Staelin, \emph{lmbench: Portable tools for
 performance analysis}, USENIX ATC, 1996.
 \bibitem{aeneas} S.~Ho and J.~Protzenko, \emph{Aeneas: Rust verification by
